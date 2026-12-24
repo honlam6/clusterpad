@@ -207,4 +207,15 @@ public final class UiStyle {
         for (int id : WIDGET_IDS) f.add(geometryFrame(ctx, id));
         return f;
     }
+
+    /** Only customized (non-default) widget geometries — avoids flooding connect replay. */
+    public static List<byte[]> customGeometryFrames(Context ctx) {
+        List<byte[]> f = new ArrayList<>();
+        for (int id : WIDGET_IDS) {
+            if (!geometryIsDefault(ctx, id) || (id == Protocol.ID_LYRIC2B && !geometryIsDefault(ctx, Protocol.ID_LYRIC2))) {
+                f.add(geometryFrame(ctx, id));
+            }
+        }
+        return f;
+    }
 }

@@ -49,6 +49,7 @@
 .equ ACKOFF,      280             /* 24 bytes: 280..303 */
 .equ ST_BM_BYTES, 304             /* allocated RGB565 bitmap byte capacity */
 .equ ST_BACKOFF,  308             /* reconnect backoff ticks (500..4000) */
+.equ ST_RX_CNT,   312             /* rx packet counter for periodic hb under load */
 .equ ST_SIZE,     320
 .equ MAXFRAME,    1400000
 
@@ -496,6 +497,12 @@ rt_do_recv:
     add     r1, r1, r0
     str     r1, [r4, #ST_FILL]
     bl      parse_frames
+    ldr     r0, [r4, #ST_RX_CNT]
+    add     r0, r0, #1
+    cmp     r0, #8
+    movge   r0, #0
+    str     r0, [r4, #ST_RX_CNT]
+    bge     rt_send_hb
     b       rt_loop
 
 rt_send_hb:
@@ -680,12 +687,10 @@ rc_done:
 rev_free:
     push    {r4-r7, lr}
     ldrb    r5, [r0]
-    cmp     r5, #15
-    blt     rf_out
-    cmp     r5, #22
-    bgt     rf_out
-    mov     r0, #1
     sub     r1, r5, #15
+    cmp     r1, #7
+    bhi     rf_out
+    mov     r0, #1
     mov     r2, r0, lsl r1
     ldr     r3, [r4, #ST_ALLOC]
     tst     r3, r2
@@ -1064,8 +1069,6 @@ pf_have_cap:
     bl      process_frame
     b       pf_consume
 pf_sub9:
-    cmp     r7, #13
-    blt     pf_consume
     push    {r7}
     add     r0, r6, #16
     mov     r1, r7
@@ -1081,8 +1084,6 @@ pf_sub14:
     pop     {r7}
     b       pf_consume
 pf_sub20:
-    cmp     r7, #5
-    blt     pf_consume
     push    {r7}
     add     r0, r6, #16
     mov     r1, r7

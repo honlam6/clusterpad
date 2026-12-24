@@ -349,10 +349,11 @@ public class Protocol {
                     pending.clear();
                 }
 
-                // Reverse channel is the primary daily path: hand off atomically so a
-                // concurrent disconnect can never silently swallow frames while marking them sent.
+                // Default: keep the verified 10003 path active. Only switch daily frames to the
+                // reverse channel (10004) when the user explicitly opts in AND at least one real
+                // subtype-13 heartbeat has been received on the current connection.
                 ReverseChannel rev = ReverseChannel.get();
-                if (rev.sendBatchIfActive(batch.values())) {
+                if (rev.isPrimaryReady() && rev.sendBatchIfActive(batch.values())) {
                     framesSent.addAndGet(batch.size());
                     synchronized (lock) {
                         lastState.putAll(batch);

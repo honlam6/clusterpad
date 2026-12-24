@@ -46,8 +46,10 @@ public class ClusterBridgeService extends Service {
     private final ReverseChannel.Listener revListener = (connected, endpoint) -> {
         if (connected) {
             ui.post(() -> {
-                AppLog.log(this, "BRIDGE", "反向通道重连，执行全量状态重放: " + endpoint);
-                forceReplayAll("rev-connect");
+                if (ReverseChannel.get().isPreferReverse()) {
+                    AppLog.log(this, "BRIDGE", "反向通道重连，执行全量状态重放: " + endpoint);
+                    forceReplayAll("rev-connect");
+                }
                 // Only push custom reverse target over the ACTIVE reverse channel when non-default
                 SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
                 String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP).trim();
@@ -77,10 +79,11 @@ public class ClusterBridgeService extends Service {
             String theme = ThemeState.effectiveTheme(this);
             ThemeState.apply(sender, theme);
             syncDate(sender, true);
-            sender.sendAllForce(UiStyle.geometryFrames(this));
+            java.util.List<byte[]> customGeo = UiStyle.customGeometryFrames(this);
+            if (!customGeo.isEmpty()) sender.sendAllForce(customGeo);
             sender.sendAllForce(UiStyle.lyricStyleFrames(this));
             sender.sendAllForce(UiStyle.navStyleFrames(this));
-            AppLog.log(this, "BRIDGE", "全量重放完成 (" + reason + ", theme=" + theme + ")");
+            AppLog.log(this, "BRIDGE", "全量重放完成 (" + reason + ", theme=" + theme + ", geo=" + customGeo.size() + ")");
         } catch (Throwable t) {
             AppLog.log(this, "BRIDGE", "全量重放异常: " + t.getMessage());
         }

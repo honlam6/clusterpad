@@ -103,7 +103,7 @@ public class MainActivity extends Activity {
     private File lastZip;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
-    private static final int BUNDLE_BASE_VER = 13;
+    private static final int BUNDLE_BASE_VER = 16;
 
     private final AmapNavReceiver activityAmapReceiver = new AmapNavReceiver();
 
@@ -115,7 +115,7 @@ public class MainActivity extends Activity {
             String hhmm = String.format(Locale.US, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE));
             preview.setDateText(today);
             preview.setTimeText(hhmm);
-            if (sp.getBoolean(ThemeState.KEY_THEME_AUTO, false)) {
+            if (ThemeState.isFollowSystem(MainActivity.this)) {
                 String eff = ThemeState.effectiveTheme(MainActivity.this);
                 if (!eff.equals(previewTheme)) {
                     previewTheme = eff;
@@ -126,6 +126,7 @@ public class MainActivity extends Activity {
             if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) {
                 sendDate(today);
             }
+            refreshHealth();
             ui.postDelayed(this, 30000);
         }
     };
@@ -157,12 +158,7 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 setRevPill(connected, endpoint);
                 refreshHealth();
-                if (connected) {
-                    ThemeState.applyCurrent(sender, MainActivity.this);
-                    sendDate(ThemeState.todayLabel());
-                    GeometryStore.sendAllReplay(MainActivity.this, sender);
-                    UiStyle.sendAll(MainActivity.this);
-                }
+                // Full state replay is handled once by ClusterBridgeService.revListener
                 log(connected ? "反向通道已连接: " + endpoint
                         : "反向通道连接断开" + (endpoint == null || endpoint.isEmpty() ? "" : ": " + endpoint));
             });
@@ -689,6 +685,20 @@ public class MainActivity extends Activity {
         tvHealth = tv("链路统计：-", 12, 0xFF8FA6C0, false);
         addFull(l, tvHealth);
         refreshHealth();
+
+        CheckBox cbPreferRev = new CheckBox(this);
+        cbPreferRev.setText("优先使用反向通道 10004（实验；默认走稳定 10003）");
+        styleCheckBox(cbPreferRev);
+        cbPreferRev.setChecked(sp.getBoolean("prefer_reverse", false));
+        cbPreferRev.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (loadingUi) return;
+            sp.edit().putBoolean("prefer_reverse", isChecked).apply();
+            ReverseChannel.get().setPreferReverse(isChecked);
+            if (sender != null) sender.invalidateCache();
+            log("主通道偏好已切换: " + (isChecked ? "优先 10004 (收到心跳后切换)" : "稳定 10003"));
+            refreshHealth();
+        });
+        addFull(l, cbPreferRev);
 
         cbAmap = check("高德车机版广播导航联动", ThemeState.KEY_AMAP_NAV, true);
         cbBt = check("蓝牙 AVRCP / 媒体会话歌词联动", ThemeState.KEY_BT_LYRICS, true);
@@ -1480,18 +1490,22 @@ public class MainActivity extends Activity {
         ReverseChannel rev = ReverseChannel.get();
         String nl = PermissionAutoGrant.notificationStatusLabel(this);
         String rej = rev.getLastRejectedPeer();
+        String mode = rev.isPrimaryReady() ? "主:10004" : (rev.isPreferReverse() ? "主:10003(等10004心跳)" : "主:10003");
         if (sender == null) {
-            tvHealth.setText("链路统计：未初始化 · 通知监听 " + nl);
+            tvHealth.setText("链路统计：未初始化 · " + mode + " · 通知:" + nl);
             return;
         }
         StringBuilder sb = new StringBuilder();
-        sb.append("已发 ").append(sender.getFramesSent())
+        sb.append(mode)
+          .append(" · 已发 ").append(sender.getFramesSent())
           .append(" · 去重 ").append(sender.getFramesDeduped())
           .append(" · 丢弃 ").append(sender.getFramesDropped())
-          .append(" · 反向:").append(rev.isActive() ? ("在线(心跳" + rev.getHeartbeatCount() + ")") : "离线")
+          .append(" · 反向:").append(rev.isActive()
+                ? ("在线(b" + rev.getConnBeats() + " tx" + rev.getConnTxBytes() + " rx" + rev.getConnRxBytes() + ")")
+                : "离线")
           .append(" · 通知:").append(nl);
         if (!rej.isEmpty()) sb.append(" · 拒连:").append(rej);
-        if (!rev.isActive() && !sender.isConnected() && !sender.getLastError().isEmpty()) {
+        if (!rev.isPrimaryReady() && !sender.isConnected() && !sender.getLastError().isEmpty()) {
             sb.append(" · 10003:").append(sender.getLastError());
         }
         tvHealth.setText(sb.toString());
@@ -1503,11 +1517,7 @@ public class MainActivity extends Activity {
         sender.setListener((connected, endpoint) -> ui.post(() -> {
             setConnPill(connected, endpoint);
             refreshHealth();
-            if (connected) {
-                ThemeState.applyCurrent(sender, this);
-                sendDate(ThemeState.todayLabel());
-                GeometryStore.sendAllReplay(this, sender);
-            }
+            // Full state replay is handled once by ClusterBridgeService.senderListener
             log(connected ? "仪表连接成功: " + endpoint : "仪表连接断开/失败: " + endpoint
                     + (sender.getLastError().isEmpty() ? "" : " (" + sender.getLastError() + ")"));
         }));
@@ -1543,10 +1553,30 @@ public class MainActivity extends Activity {
             // default base = bundled full dynamic image so a single APK works end-to-end
             File base = new File(getFilesDir(), "base_update.bin");
             boolean baseCopied = false;
-            // Refresh the bundled base after an APK upgrade (skipped for user-imported bases).
+            // Refresh the bundled base after an APK upgrade or asset SHA mismatch (skipped for user-imported bases).
             boolean baseBundled = !sp.getBoolean("base_imported", false);
-            if (base.isFile() && (base.length() == 22444864L
-                    || (baseBundled && sp.getInt("bundled_base_ver", 0) < BUNDLE_BASE_VER))) {
+            boolean needRefresh = false;
+            if (base.isFile()) {
+                if (base.length() == 22444864L || (baseBundled && sp.getInt("bundled_base_ver", 0) < BUNDLE_BASE_VER)) {
+                    needRefresh = true;
+                } else if (baseBundled) {
+                    File checkTmp = new File(getCacheDir(), "base_asset_check.tmp");
+                    try {
+                        copyAssetToFile("base_full_update.bin", checkTmp);
+                        String curSha = BackupManager.sha256(base);
+                        String assetSha = BackupManager.sha256(checkTmp);
+                        if (!curSha.equals(assetSha)) {
+                            needRefresh = true;
+                            AppLog.log(this, "BASE", "内置动态包校验不一致 (本地=" + curSha.substring(0, 8) + " 新=" + assetSha.substring(0, 8) + ")，自动刷新");
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        //noinspection ResultOfMethodCallIgnored
+                        checkTmp.delete();
+                    }
+                }
+            }
+            if (needRefresh) {
                 //noinspection ResultOfMethodCallIgnored
                 base.delete();
                 AppLog.log(this, "BASE", "检测到旧版内置基础包，自动替换为最新内置动态包");
@@ -1711,7 +1741,8 @@ public class MainActivity extends Activity {
         try {
             preview.setStyle(UiStyle.lyricFont(this), UiStyle.navFont(this), UiStyle.lyricLines(this));
             UiStyle.sendAll(this);
-            GeometryStore.sendAllReplay(this, sender);
+            java.util.List<byte[]> customGeo = UiStyle.customGeometryFrames(this);
+            if (!customGeo.isEmpty() && sender != null) sender.sendAll(customGeo);
             sendDate(ThemeState.todayLabel());
         } catch (Throwable ignored) {}
         UpgradeService.setListener(upgradeListener);
@@ -2450,10 +2481,19 @@ public class MainActivity extends Activity {
         sb.append("host: ").append(sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST))
                 .append(":").append(sp.getInt(ThemeState.KEY_PORT, Protocol.DEFAULT_PORT))
                 .append(" src=").append(sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP)).append("\n");
-        sb.append("theme: ").append(previewTheme).append(" auto=").append(sp.getBoolean(ThemeState.KEY_THEME_AUTO, false))
+        ReverseChannel rev = ReverseChannel.get();
+        sb.append("theme: ").append(previewTheme).append(" auto=").append(ThemeState.isFollowSystem(this))
+                .append(" prefer_rev=").append(rev.isPreferReverse())
                 .append(" amap=").append(sp.getBoolean(ThemeState.KEY_AMAP_NAV, true))
                 .append(" bt=").append(sp.getBoolean(ThemeState.KEY_BT_LYRICS, true))
                 .append(" date=").append(sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)).append("\n");
+        sb.append("rev: active=").append(rev.isActive()).append(" ep=").append(rev.endpoint())
+                .append(" beats=").append(rev.getConnBeats())
+                .append(" totalBeats=").append(rev.getHeartbeatCount())
+                .append(" tx=").append(rev.getConnTxBytes())
+                .append(" rx=").append(rev.getConnRxBytes())
+                .append(" rejected=").append(rev.getRejectedPeers())
+                .append(" lastRej=").append(rev.getLastRejectedPeer()).append("\n");
         sb.append("backup: ").append(BackupManager.hasValidBackup(this) ? "OK " + BackupManager.backupFile(this).getAbsolutePath() : "MISSING").append("\n");
         if (lastReport != null) {
             sb.append("=== last safety report ===\n").append(lastReport.summary()).append("\n");

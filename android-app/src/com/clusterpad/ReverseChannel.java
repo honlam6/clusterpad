@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *    clearing on disconnect prevent stale replay or dropped-frame state desync.
  *  - Separate non-blocking control queue vs bounded video mirror writeDirect() so a slow
  *    video frame never starves date/nav/lyric updates.
- *  - Atomic health counters & heartbeat watchdog (15s timeout matching firmware 3s probe).
+ *  - Atomic health counters & heartbeat watchdog (45s timeout matching firmware 3s probe).
  */
 public final class ReverseChannel {
     public interface Listener {
@@ -40,8 +40,8 @@ public final class ReverseChannel {
     public static final int DEFAULT_PORT = 10004;
     private static final int MAX_PAYLOAD = 4096;
     private static final int MAX_QUEUE = 512;
-    private static final long HEARTBEAT_TIMEOUT_MS = 15_000L;
-    private static final int SO_TIMEOUT_MS = 20_000;
+    private static final long HEARTBEAT_TIMEOUT_MS = 45_000L;
+    private static final int SO_TIMEOUT_MS = 50_000;
 
     private static final ReverseChannel INSTANCE = new ReverseChannel();
 
@@ -56,6 +56,9 @@ public final class ReverseChannel {
 
     private final AtomicLong framesDropped = new AtomicLong();
     private final AtomicLong heartbeats = new AtomicLong();
+    private final AtomicLong connBeats = new AtomicLong();
+    private final AtomicLong connTxBytes = new AtomicLong();
+    private final AtomicLong connRxBytes = new AtomicLong();
     private final AtomicLong accepts = new AtomicLong();
     private final AtomicLong rejectedPeers = new AtomicLong();
     private volatile String lastRejectedPeer = "";
@@ -82,6 +85,7 @@ public final class ReverseChannel {
         if (ctx == null) return;
         appCtx = ctx.getApplicationContext();
         SharedPreferences sp = appCtx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        preferReverse = sp.getBoolean("prefer_reverse", false);
         allowedIp = sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST).trim();
         int port = sp.getInt("rev_port", DEFAULT_PORT);
         if (port < 1024 || port > 65535) port = DEFAULT_PORT;
@@ -148,9 +152,20 @@ public final class ReverseChannel {
     // ------------------------------------------------------------ health / ack accessors
     public long getFramesDropped() { return framesDropped.get(); }
     public long getHeartbeatCount() { return heartbeats.get(); }
+    public long getConnBeats() { return connBeats.get(); }
+    public long getConnTxBytes() { return connTxBytes.get(); }
+    public long getConnRxBytes() { return connRxBytes.get(); }
     public long getAcceptCount() { return accepts.get(); }
     public long getRejectedPeers() { return rejectedPeers.get(); }
     public String getLastRejectedPeer() { return lastRejectedPeer; }
+    /** true only if the user explicitly enabled reverse-channel primary routing AND a real heartbeat arrived. */
+    public boolean isPrimaryReady() {
+        if (!preferReverse) return false;
+        return isActive() && connBeats.get() > 0;
+    }
+    public boolean isPreferReverse() { return preferReverse; }
+    public void setPreferReverse(boolean on) { preferReverse = on; }
+    private volatile boolean preferReverse = false;
 
     public long heartbeatAgeMs() {
         long t = lastBeatAt;
@@ -281,6 +296,9 @@ public final class ReverseChannel {
             connOut = out;
             endpoint = peer;
             lastBeatAt = SystemClock.elapsedRealtime();
+            connBeats.set(0);
+            connTxBytes.set(0);
+            connRxBytes.set(0);
             unknownLogged.clear();
         }
         clearQueue(); // avoid replaying stale frames queued for the previous socket
@@ -304,7 +322,10 @@ public final class ReverseChannel {
                 if (buf.length - len <= 0) len = 0;
                 int n = in.read(buf, len, buf.length - len);
                 if (n < 0) break;
-                if (n > 0) len = consume(s, buf, len + n);
+                if (n > 0) {
+                    connRxBytes.addAndGet(n);
+                    len = consume(s, buf, len + n);
+                }
             }
         } catch (IOException ignored) {
         } catch (Throwable t) {
@@ -355,6 +376,7 @@ public final class ReverseChannel {
                     out.write(chunk);
                     out.flush();
                 }
+                connTxBytes.addAndGet(chunk.length);
             } catch (IOException e) {
                 framesDropped.addAndGet(framesInChunk);
                 closeConnection(c);
@@ -380,6 +402,7 @@ public final class ReverseChannel {
             try {
                 o.write(data);
                 o.flush();
+                connTxBytes.addAndGet(data.length);
                 return true;
             } catch (IOException e) {
                 closeConnection(c);
@@ -398,7 +421,8 @@ public final class ReverseChannel {
                 last = lastBeatAt;
             }
             if (c != null && SystemClock.elapsedRealtime() - last > HEARTBEAT_TIMEOUT_MS) {
-                AppLog.log(appCtx, "REV", "心跳超时 (>15s)，断开等待仪表重连: " + endpoint);
+                AppLog.log(appCtx, "REV", "心跳超时 (>45s)，断开等待仪表重连: " + endpoint
+                        + " beats=" + connBeats.get() + " tx=" + connTxBytes.get() + " rx=" + connRxBytes.get());
                 closeConnection(c);
             }
         }
@@ -466,6 +490,7 @@ public final class ReverseChannel {
             case 13: {
                 lastBeatAt = SystemClock.elapsedRealtime();
                 heartbeats.incrementAndGet();
+                connBeats.incrementAndGet();
                 break;
             }
             default: {
@@ -490,7 +515,8 @@ public final class ReverseChannel {
         }
         clearQueue();
         closeQuietly(expected);
-        AppLog.log(appCtx, "REV", "反向通道连接断开，等待仪表重连: " + oldEp);
+        AppLog.log(appCtx, "REV", "反向通道连接断开，等待仪表重连: " + oldEp
+                + " beats=" + connBeats.get() + " tx=" + connTxBytes.get() + " rx=" + connRxBytes.get());
         fireListeners(false, oldEp);
     }
 
