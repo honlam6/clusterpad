@@ -1,0 +1,370 @@
+package com.clusterpad;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Multi-source synced lyric lookup with strict title/artist/duration verification. */
+public class LyricProviders {
+    public static class Candidate {
+        public final String source, title, artist, lyric;
+        public final long durationMs;
+        public final int lines;
+        Candidate(String source, String title, String artist, long durationMs, String lyric) {
+            this.source = source; this.title = title; this.artist = artist;
+            this.durationMs = durationMs; this.lyric = lyric;
+            this.lines = countLines(lyric);
+        }
+    }
+
+    private static final Pattern TIME_LINE = Pattern.compile("\\[\\d+:\\d+(?:[.:]\\d+)?\\]");
+
+    public static int countLines(String raw) {
+        if (raw == null) return 0;
+        int n = 0;
+        for (String line : raw.split("\\r?\\n")) {
+            if (TIME_LINE.matcher(line.trim()).find()) n++;
+        }
+        return n;
+    }
+
+    public static boolean hasTimedLyric(String raw) {
+        return raw != null && countLines(raw) > 0;
+    }
+
+    public static String prefKey(String songKey) {
+        return "chosen_lrc_" + sha1(songKey == null ? "" : songKey).substring(0, 20);
+    }
+
+    private static String sha1(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] h = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : h) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    public static String cleanSongTitle(String s) {
+        if (s == null) return "";
+        return s.replace("\uD83C\uDD74", "").trim();
+    }
+
+    public static String stripParen(String s) {
+        if (s == null) return "";
+        return s.replaceAll("\\s*[(（\\[【].*?[)）\\]】]", "").trim();
+    }
+
+    public static String norm(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) b.append(Character.toLowerCase(c));
+            else if (c > 0x2E7F) b.append(c);
+        }
+        return b.toString();
+    }
+
+    public static int score(String wantTitle, String wantArtist, long wantDurMs,
+                            String candTitle, String candArtist, long candDurMs) {
+        String wt = norm(stripParen(wantTitle));
+        String ct = norm(stripParen(candTitle));
+        if (wt.isEmpty() || ct.isEmpty()) return 0;
+        int score = 0;
+        if (ct.equals(wt)) score += 100;
+        else if (ct.contains(wt) || wt.contains(ct)) {
+            int minL = Math.min(ct.length(), wt.length());
+            int maxL = Math.max(ct.length(), wt.length());
+            if (minL * 2 >= maxL) score += 60;
+        }
+        if (score == 0) return 0;
+        if (wantArtist != null && !wantArtist.isEmpty()) {
+            String wa = norm(wantArtist), ca = norm(candArtist == null ? "" : candArtist);
+            if (!ca.isEmpty() && (wa.contains(ca) || ca.contains(wa))) score += 40;
+        }
+        if (wantDurMs > 2000 && candDurMs > 2000 && Math.abs(wantDurMs - candDurMs) <= 2200) score += 25;
+        return score;
+    }
+
+    /** Best verified synced lyric for the song; tries NetEase, QQ Music and LRCLIB. */
+    public static String fetchBest(String title, String artist, long durationMs) {
+        String clean = cleanSongTitle(title);
+        String bare = stripParen(clean);
+        String[] titles = bare.equals(clean) ? new String[]{clean} : new String[]{clean, bare};
+        for (String t : titles) {
+            String raw = netEaseBest(t, artist, durationMs);
+            if (hasTimedLyric(raw)) return raw;
+            raw = qqBest(t, artist, durationMs);
+            if (hasTimedLyric(raw)) return raw;
+            if (!artist.isEmpty()) {
+                raw = qqBest(t, "", durationMs);
+                if (hasTimedLyric(raw)) return raw;
+            }
+            raw = lrclibBest(t, artist, durationMs);
+            if (hasTimedLyric(raw)) return raw;
+        }
+        return null;
+    }
+
+    /** Candidate list for manual selection in the app; sorted by confidence. */
+    public static List<Candidate> searchAll(String title, String artist, long durationMs) throws Exception {
+        String clean = cleanSongTitle(title);
+        String bare = stripParen(clean);
+        String wt = norm(stripParen(clean));
+        String wa = norm(artist);
+        List<Candidate> out = new ArrayList<>();
+        // NetEase
+        try {
+            String q = URLEncoder.encode((clean + " " + artist).trim(), "UTF-8");
+            JSONObject sr = new JSONObject(httpGet("https://music.163.com/api/search/get/web?s=" + q + "&type=1&limit=8", "https://music.163.com/"));
+            JSONObject res = sr.optJSONObject("result");
+            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+            if (songs != null) {
+                for (int i = 0; i < songs.length(); i++) {
+                    JSONObject so = songs.getJSONObject(i);
+                    String n = so.optString("name", "");
+                    StringBuilder arts = new StringBuilder();
+                    JSONArray arr = so.optJSONArray("artists");
+                    if (arr != null) for (int j = 0; j < arr.length(); j++) {
+                        if (arts.length() > 0) arts.append("/");
+                        arts.append(arr.getJSONObject(j).optString("name", ""));
+                    }
+                    int sc = score(wt, wa, durationMs, n, arts.toString(), so.optLong("duration", 0));
+                    if (sc > 0) {
+                        long id = so.optLong("id", -1);
+                        if (id > 0) {
+                            try {
+                                JSONObject lr = new JSONObject(httpGet("https://music.163.com/api/song/lyric?id=" + id + "&lv=1&kv=1&tv=-1", "https://music.163.com/"));
+                                JSONObject lrcObj = lr.optJSONObject("lrc");
+                                String raw = lrcObj == null ? "" : lrcObj.optString("lyric", "");
+                                if (hasTimedLyric(raw)) out.add(new Candidate("网易云", n, arts.toString(), so.optLong("duration", 0), raw));
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        // QQ Music
+        try {
+            String q = URLEncoder.encode((clean + " " + artist).trim(), "UTF-8");
+            String resp = httpGet("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=15&w=" + q + "&cr=1&g_tk=5381", "https://y.qq.com/");
+            JSONObject root = new JSONObject(jsonBody(resp));
+            JSONObject data = root.optJSONObject("data");
+            JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+            JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject so = list.optJSONObject(i);
+                    if (so == null) continue;
+                    String n = so.optString("songname", so.optString("name", ""));
+                    StringBuilder arts = new StringBuilder();
+                    JSONArray singers = so.optJSONArray("singer");
+                    if (singers != null) for (int j = 0; j < singers.length(); j++) {
+                        JSONObject sg = singers.optJSONObject(j);
+                        if (sg == null) continue;
+                        if (arts.length() > 0) arts.append("/");
+                        arts.append(sg.optString("name", ""));
+                    }
+                    long dur = so.optLong("interval", 0) * 1000L;
+                    int sc = score(wt, wa, durationMs, n, arts.toString(), dur);
+                    if (sc > 0) {
+                        String mid = so.optString("songmid", so.optString("mid", ""));
+                        String raw = qqLyricByMid(mid);
+                        if (hasTimedLyric(raw)) out.add(new Candidate("QQ音乐", n, arts.toString(), dur, raw));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        // LRCLIB
+        try {
+            String url = "https://lrclib.net/api/search?track_name=" + URLEncoder.encode(clean, "UTF-8")
+                    + "&artist_name=" + URLEncoder.encode(artist == null ? "" : artist, "UTF-8");
+            JSONArray arr = new JSONArray(jsonBody(httpGet(url, "https://lrclib.net/")));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String raw = o.optString("syncedLyrics", "");
+                if (!hasTimedLyric(raw)) continue;
+                String n = o.optString("trackName", "");
+                String a = o.optString("artistName", "");
+                long dur = (long) (o.optDouble("duration", 0) * 1000);
+                if (score(wt, wa, durationMs, n, a, dur) > 0) out.add(new Candidate("LRCLIB", n, a, dur, raw));
+            }
+        } catch (Throwable ignored) {}
+        // Sort: exact title/artist first, then more lyric lines; cap at 12
+        out.sort((x, y) -> {
+            int sx = score(wt, wa, durationMs, x.title, x.artist, x.durationMs);
+            int sy = score(wt, wa, durationMs, y.title, y.artist, y.durationMs);
+            if (sx != sy) return sy - sx;
+            return y.lines - x.lines;
+        });
+        if (out.size() > 12) return new ArrayList<>(out.subList(0, 12));
+        return out;
+    }
+
+    private static String netEaseBest(String title, String artist, long durationMs) {
+        try {
+            String wt = norm(stripParen(title));
+            if (wt.isEmpty()) return null;
+            String q = URLEncoder.encode((title + " " + artist).trim(), "UTF-8");
+            JSONObject sr = new JSONObject(httpGet("https://music.163.com/api/search/get/web?s=" + q + "&type=1&limit=5", "https://music.163.com/"));
+            JSONObject res = sr.optJSONObject("result");
+            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+            if (songs == null) return null;
+            long bestId = -1; int best = 0;
+            for (int i = 0; i < songs.length(); i++) {
+                JSONObject so = songs.getJSONObject(i);
+                StringBuilder arts = new StringBuilder();
+                JSONArray arr = so.optJSONArray("artists");
+                if (arr != null) for (int j = 0; j < arr.length(); j++) {
+                    if (arts.length() > 0) arts.append("/");
+                    arts.append(arr.getJSONObject(j).optString("name", ""));
+                }
+                int sc = score(wt, artist, durationMs, so.optString("name", ""), arts.toString(), so.optLong("duration", 0));
+                if (sc > best) { best = sc; bestId = so.optLong("id", -1); }
+            }
+            if (bestId <= 0) return null;
+            JSONObject lr = new JSONObject(httpGet("https://music.163.com/api/song/lyric?id=" + bestId + "&lv=1&kv=1&tv=-1", "https://music.163.com/"));
+            JSONObject lrcObj = lr.optJSONObject("lrc");
+            return lrcObj == null ? null : lrcObj.optString("lyric", null);
+        } catch (Throwable e) { return null; }
+    }
+
+    private static String qqBest(String title, String artist, long durationMs) {
+        try {
+            String wt = norm(stripParen(title));
+            if (wt.isEmpty()) return null;
+            String q = URLEncoder.encode((title + " " + artist).trim(), "UTF-8");
+            String resp = httpGet("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=15&w=" + q + "&cr=1&g_tk=5381", "https://y.qq.com/");
+            JSONObject root = new JSONObject(jsonBody(resp));
+            JSONObject data = root.optJSONObject("data");
+            JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+            JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+            if (list == null) return null;
+            String bestMid = null; int best = 0;
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject so = list.optJSONObject(i);
+                if (so == null) continue;
+                String name = so.optString("songname", so.optString("name", ""));
+                StringBuilder arts = new StringBuilder();
+                JSONArray singers = so.optJSONArray("singer");
+                if (singers != null) for (int j = 0; j < singers.length(); j++) {
+                    JSONObject sg = singers.optJSONObject(j);
+                    if (sg == null) continue;
+                    if (arts.length() > 0) arts.append("/");
+                    arts.append(sg.optString("name", ""));
+                }
+                int sc = score(wt, artist, durationMs, name, arts.toString(), so.optLong("interval", 0) * 1000L);
+                if (sc > best) {
+                    String mid = so.optString("songmid", so.optString("mid", ""));
+                    if (!mid.isEmpty()) { best = sc; bestMid = mid; }
+                }
+            }
+            return bestMid == null ? null : qqLyricByMid(bestMid);
+        } catch (Throwable e) { return null; }
+    }
+
+    private static String qqLyricByMid(String mid) {
+        try {
+            if (mid == null || mid.isEmpty()) return null;
+            String lr = httpGet("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
+                    + URLEncoder.encode(mid, "UTF-8") + "&format=json&nobase64=1&g_tk=5381",
+                    "https://y.qq.com/portal/player.html");
+            String body = jsonBody(lr);
+            if (!body.startsWith("{")) return null;
+            String lyric = new JSONObject(body).optString("lyric", "");
+            if (lyric == null || lyric.trim().isEmpty()) return null;
+            lyric = decodeEntities(lyric);
+            if (!lyric.contains("[")) {
+                try {
+                    byte[] dec = android.util.Base64.decode(lyric, android.util.Base64.DEFAULT);
+                    lyric = new String(dec, StandardCharsets.UTF_8);
+                } catch (Throwable ignored) {}
+            }
+            return lyric;
+        } catch (Throwable e) { return null; }
+    }
+
+    private static String lrclibBest(String title, String artist, long durationMs) {
+        try {
+            String url = "https://lrclib.net/api/search?track_name=" + URLEncoder.encode(title, "UTF-8")
+                    + "&artist_name=" + URLEncoder.encode(artist == null ? "" : artist, "UTF-8");
+            JSONArray arr = new JSONArray(jsonBody(httpGet(url, "https://lrclib.net/")));
+            String best = null; int bestScore = 0;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String synced = o.optString("syncedLyrics", "");
+                if (!hasTimedLyric(synced)) continue;
+                int sc = score(title, artist, durationMs, o.optString("trackName", ""),
+                        o.optString("artistName", ""), (long) (o.optDouble("duration", 0) * 1000));
+                if (sc > bestScore) { bestScore = sc; best = synced; }
+            }
+            return best;
+        } catch (Throwable e) { return null; }
+    }
+
+    private static String jsonBody(String resp) {
+        if (resp == null) return "";
+        String t = resp.trim();
+        if (t.startsWith("{") || t.startsWith("[")) return t;
+        int a = t.indexOf('{'), b = t.lastIndexOf('}');
+        if (a >= 0 && b > a) return t.substring(a, b + 1);
+        int a2 = t.indexOf('['), b2 = t.lastIndexOf(']');
+        if (a2 >= 0 && b2 > a2) return t.substring(a2, b2 + 1);
+        return t;
+    }
+
+    private static String decodeEntities(String s) {
+        if (s == null) return "";
+        String r = s.replace("&apos;", "'").replace("&quot;", "\"")
+                .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                .replace("&#39;", "'").replace("&#58;", ":").replace("&#10;", "\n");
+        try {
+            Matcher m = Pattern.compile("&#(\\d+);").matcher(r);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                int cp = Integer.parseInt(m.group(1));
+                if (cp > 0 && cp <= 0x10FFFF)
+                    m.appendReplacement(sb, Matcher.quoteReplacement(new String(Character.toChars(cp))));
+                else m.appendReplacement(sb, "");
+            }
+            m.appendTail(sb);
+            r = sb.toString();
+        } catch (Throwable ignored) {}
+        return r;
+    }
+
+    public static String httpGet(String url, String referer) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(3500);
+        c.setReadTimeout(4800);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 9) ClusterPad");
+        if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
+        try (InputStream is = c.getInputStream();
+             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            return sb.toString();
+        } finally {
+            c.disconnect();
+        }
+    }
+}

@@ -1,0 +1,788 @@
+package com.clusterpad;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.os.Bundle;
+import android.os.SystemClock;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Multi-source navigation bridge for the cluster nav card:
+ *  1) Built-in map (com.sgmw.psmap) NavigationAidlService TBT callback;
+ *  2) Amap Auto / OEM standard broadcasts (top-level extras or DATA_JSON);
+ *  3) Other map broadcasts (Baidu, CarPlay/HiCar, generic JSON);
+ *  4) Accessibility text reading fallback;
+ *  5) Android navigation notifications fallback.
+ * A priority/freshness arbiter prevents low-priority sources from overwriting a
+ * fresher higher-priority navigation session, and auto-hides stale cards.
+ */
+public class NavController {
+    public static final String AMAP_ACTION = "AUTONAVI_STANDARD_BROADCAST_SEND";
+    public static final String BAIDU_ACTION = "com.baidu.naviauto.action.send";
+    public static final String AUTONAVI_UPDATE_ACTION = "com.autonavi.navigation.NAVIGATION_UPDATES";
+    public static final String CARPLAY_ACTION = "com.clusterpad.CARPLAY_NAVI";
+
+    public static IntentFilter navIntentFilter() {
+        IntentFilter f = new IntentFilter();
+        f.addAction(AMAP_ACTION);
+        f.addAction(BAIDU_ACTION);
+        f.addAction(AUTONAVI_UPDATE_ACTION);
+        f.addAction(CARPLAY_ACTION);
+        return f;
+    }
+
+    private static final long NAV_TIMEOUT_MS = 45_000L;
+
+    public static final String SRC_PSMAP = "psmap";
+    public static final String SRC_AMAP = "amap";
+    public static final String SRC_OTHER = "other";
+    public static final String SRC_A11Y = "a11y";
+    public static final String SRC_NOTIF = "notif";
+
+    private static final Map<String, Integer> PRIORITY = new HashMap<>();
+    static {
+        PRIORITY.put(SRC_PSMAP, 4);
+        PRIORITY.put(SRC_AMAP, 4);
+        PRIORITY.put(SRC_OTHER, 4);
+        PRIORITY.put(SRC_A11Y, 3);
+        PRIORITY.put(SRC_NOTIF, 2);
+    }
+    private static final Map<String, Long> SOURCE_AT = new HashMap<>();
+    private static volatile String displayedSource = "";
+    private static volatile long lastStructuredNavAt = 0;
+    private static volatile long lastAnyNavAt = 0;
+    private static volatile boolean cardVisible = false;
+    private static volatile long lastRawAt = 0;
+    private static volatile String lastRawLog = "";
+    private static volatile String lastNotification = "";
+    private static volatile String lastLogKey = "";
+
+    private static final Pattern DIST_PATTERN =
+            Pattern.compile("(\\d+(?:\\.\\d+)?\\s*(?:公里|千米|米|km|m))", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ETA_PATTERN =
+            Pattern.compile("(?:剩余|还剩|共)?\\s*(\\d+(?:\\.\\d+)?\\s*(?:公里|km))\\s*[·\\s,，]*(\\d+\\s*(?:小时\\d+分(?:钟)?|分(?:钟)?))", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NUM_DIST = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(公里|千米|米|km|m)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NUM_TIME = Pattern.compile("(\\d+)\\s*(小时|分钟|分)");
+    private static final Pattern CLOCK_PATTERN = Pattern.compile("(\\d{1,2}:\\d{2})");
+    private static final Pattern ROAD_PATTERN = Pattern.compile("(?:进入|驶入|沿|走|前方)\\s*([^\\s,，。;；|]{2,18})");
+
+    private static void dumpRaw(Context ctx, Intent intent, int type, long now) {
+        try {
+            StringBuilder sb = new StringBuilder("AMAP_RAW type=").append(type).append(" {");
+            Bundle b = intent.getExtras();
+            if (b != null) {
+                List<String> keys = new ArrayList<>(b.keySet());
+                Collections.sort(keys);
+                for (String k : keys) {
+                    Object v = b.get(k);
+                    if (v == null) continue;
+                    String sv = String.valueOf(v).replace('\n', ' ');
+                    if (sv.length() > 90) sv = sv.substring(0, 90) + "…";
+                    sb.append(k).append('=').append(sv).append("; ");
+                }
+            }
+            sb.append('}');
+            String s = sb.toString();
+            if (s.equals(lastRawLog) && now - lastRawAt < 3000) return;
+            lastRawLog = s;
+            lastRawAt = now;
+            AppLog.log(ctx, "NAVDATA", s);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static JSONObject parseDataJson(Intent i) {
+        String raw = strExtra(i, null, "DATA_JSON", "KEY_DATA_JSON");
+        if (raw.isEmpty()) return null;
+        try { return new JSONObject(raw); } catch (Throwable ignored) { return null; }
+    }
+
+    private static Object extra(Intent i, String key) {
+        Bundle b = i.getExtras();
+        return b == null ? null : b.get(key);
+    }
+
+    private static int intExtra(Intent i, JSONObject dj, int def, String... keys) {
+        for (String key : keys) {
+            Object o = extra(i, key);
+            if (o instanceof Number) return ((Number) o).intValue();
+            if (o instanceof String) {
+                try { return Integer.parseInt(((String) o).trim()); } catch (Exception ignored) {}
+            }
+            if (dj != null && dj.has(key) && !dj.isNull(key)) {
+                try { return dj.getInt(key); } catch (Exception ignored) {
+                    try { return Integer.parseInt(dj.optString(key, "").trim()); } catch (Exception ignored2) {}
+                }
+            }
+        }
+        return def;
+    }
+
+    private static String strExtra(Intent i, JSONObject dj, String... keys) {
+        for (String key : keys) {
+            Object o = extra(i, key);
+            if (o != null) {
+                String v = String.valueOf(o).trim();
+                if (!v.isEmpty()) return v;
+            }
+            if (dj != null && dj.has(key) && !dj.isNull(key)) {
+                String v = dj.optString(key, "").trim();
+                if (!v.isEmpty()) return v;
+            }
+        }
+        return "";
+    }
+
+    /** Leading integer of a localized distance/time string, e.g. "1.2公里" -> 1200, "25分钟" -> 25. */
+    private static int leadingInt(String s) {
+        if (s == null) return -1;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(\\d+(?:\\.\\d+)?)\\s*(公里|千米|km|m|米|分钟|分|秒|小时|h)?").matcher(s.trim());
+        if (!m.find()) return -1;
+        double v;
+        try {
+            v = Double.parseDouble(m.group(1));
+        } catch (Exception e) {
+            return -1;
+        }
+        String unit = m.group(2);
+        if (unit == null) return (int) v;
+        switch (unit) {
+            case "公里": case "千米": case "km": return (int) Math.round(v * 1000);
+            default: return (int) v;
+        }
+    }
+
+    /** Merge intent extras and DATA_JSON into one map (extras win on conflict). */
+    private static Map<String, Object> collect(Intent intent) {
+        Map<String, Object> m = new HashMap<>();
+        Bundle b = intent.getExtras();
+        if (b != null) {
+            Object dj = b.get("DATA_JSON");
+            if (dj == null) dj = b.get("KEY_DATA_JSON");
+            if (dj != null) {
+                String raw = String.valueOf(dj).trim();
+                if (raw.startsWith("{")) {
+                    try {
+                        JSONObject jo = new JSONObject(raw);
+                        Iterator<String> it = jo.keys();
+                        while (it.hasNext()) {
+                            String k = it.next();
+                            Object v = jo.opt(k);
+                            if (v != null && v != JSONObject.NULL) m.put(k, v);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            for (String k : b.keySet()) {
+                Object v = b.get(k);
+                if (v != null) m.put(k, v);
+            }
+        }
+        return m;
+    }
+
+    private static int mapInt(Map<String, Object> m, int def, String... keys) {
+        for (String key : keys) {
+            Object o = m.get(key);
+            if (o instanceof Number) return ((Number) o).intValue();
+            if (o instanceof String) {
+                try { return Integer.parseInt(((String) o).trim()); } catch (Exception ignored) {}
+            }
+        }
+        return def;
+    }
+
+    private static String mapStr(Map<String, Object> m, String... keys) {
+        for (String key : keys) {
+            Object o = m.get(key);
+            if (o == null) continue;
+            String v = String.valueOf(o).trim();
+            if (!v.isEmpty() && !"null".equalsIgnoreCase(v)) return v;
+        }
+        return "";
+    }
+
+    // ------------------------------------------------------------ source arbiter
+    /** Friendly display name for a nav source id. */
+    public static String sourceName(String source) {
+        if (SRC_PSMAP.equals(source)) return "内置地图 AIDL";
+        if (SRC_AMAP.equals(source)) return "高德广播";
+        if (SRC_OTHER.equals(source)) return "其他地图广播";
+        if (SRC_A11Y.equals(source)) return "无障碍读屏";
+        if (SRC_NOTIF.equals(source)) return "通知兜底";
+        return source == null || source.isEmpty() ? "无" : source;
+    }
+
+    /** One-line live status of which nav source is currently winning, for the UI. */
+    public static String sourceSummary() {
+        long now = SystemClock.elapsedRealtime();
+        Map<String, Long> snap;
+        String cur;
+        synchronized (NavController.class) {
+            snap = new HashMap<>(SOURCE_AT);
+            cur = displayedSource;
+        }
+        StringBuilder sb = new StringBuilder();
+        String win = cur;
+        if (win == null || win.isEmpty() || !snap.containsKey(win) || now - snap.get(win) >= NAV_TIMEOUT_MS) {
+            win = "";
+            long best = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> e : snap.entrySet()) {
+                long age = now - e.getValue();
+                if (age < NAV_TIMEOUT_MS && age < best) { best = age; win = e.getKey(); }
+            }
+        }
+        if (win.isEmpty()) {
+            sb.append("当前源：无活跃导航（45 秒无更新自动隐藏导航卡）");
+        } else {
+            long age = (now - snap.get(win)) / 1000L;
+            sb.append("当前源：").append(sourceName(win)).append("（").append(age).append(" 秒前更新）");
+            for (Map.Entry<String, Long> e : snap.entrySet()) {
+                if (e.getKey().equals(win) || now - e.getValue() >= NAV_TIMEOUT_MS) continue;
+                sb.append(" · 备选:").append(sourceName(e.getKey()));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static synchronized boolean acceptSource(String source, long now) {
+        Long prev = SOURCE_AT.get(source);
+        boolean wasActive = prev != null && now - prev < NAV_TIMEOUT_MS;
+        SOURCE_AT.put(source, now);
+        String cur = displayedSource;
+        boolean curActive = false;
+        if (cur != null && !cur.isEmpty()) {
+            Long ct = SOURCE_AT.get(cur);
+            curActive = ct != null && now - ct < NAV_TIMEOUT_MS;
+        }
+        int ps = PRIORITY.containsKey(source) ? PRIORITY.get(source) : 0;
+        int pc = cur != null && PRIORITY.containsKey(cur) ? PRIORITY.get(cur) : -1;
+        if (cur == null || cur.isEmpty() || cur.equals(source) || !curActive
+                || ps > pc || (!wasActive && ps >= pc)) {
+            displayedSource = source;
+            lastAnyNavAt = now;
+            return true;
+        }
+        return false;
+    }
+
+    public static synchronized void clearSource(Context ctx, String source, String reason) {
+        if (source == null) return;
+        SOURCE_AT.remove(source);
+        if (source.equals(displayedSource)) {
+            displayedSource = "";
+            AppLog.log(ctx, "NAV", "导航源结束(" + source + "): " + reason + " -> 隐藏导航卡");
+            hideCard(ctx);
+        }
+    }
+
+    // ------------------------------------------------------------ tier 1: psmap AIDL
+    public static void handlePsmapTbt(Context ctx, int distNext, String nextRoad,
+                                      int remainDist, int remainTime) {
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+        if (distNext < 0 && remainDist <= 0 && (nextRoad == null || nextRoad.isEmpty())) return;
+
+        long now = SystemClock.elapsedRealtime();
+        boolean show = acceptSource(SRC_PSMAP, now);
+        lastStructuredNavAt = now;
+        if (!show) return;
+
+        String road = nextRoad == null ? "" : nextRoad.trim();
+        String icon = inferIconFromText(road);
+        String turn = distNext >= 0 ? fmtDist(distNext) : "";
+        String remain = "";
+        if (remainDist > 0) remain = "剩" + compactDist(remainDist);
+        if (remainTime > 0) remain += (remain.isEmpty() ? "" : "·") + compactDuration(remainTime);
+        String eta = "";
+        if (remainTime > 0) {
+            Calendar c = Calendar.getInstance();
+            c.add(Calendar.SECOND, remainTime);
+            eta = String.format(Locale.US, "%02d:%02d到达", c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE));
+        }
+
+        pushNavCard(ctx, icon, turn, road, remain, eta);
+        cardVisible = true;
+
+        String logKey = "PSMAP|" + distNext + "|" + road + "|" + remain + "|" + eta;
+        if (!logKey.equals(lastLogKey)) {
+            lastLogKey = logKey;
+            AppLog.log(ctx, "NAV", "PSMAP AIDL turn=" + turn + " road=" + road
+                    + " remain=" + remain + " eta=" + eta);
+        }
+    }
+
+    // ------------------------------------------------------------ tier 2/3: broadcasts
+    public static void handleBroadcast(Context ctx, Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (AMAP_ACTION.equals(action)) {
+            handleAmap(ctx, intent);
+        } else if (action != null && action.contains("CARPLAY_NAVI")) {
+            // CarPlay bridge feed (head-unit CarPlay host app or companion bridge);
+            // accepted for our own action and for widely-used bridge action names.
+            handleCarPlayNavi(ctx, intent);
+        } else {
+            handleGenericBroadcast(ctx, intent);
+        }
+    }
+
+    private static void handleCarPlayNavi(Context ctx, Intent intent) {
+        handleGenericBroadcast(ctx, intent);
+        Map<String, Object> m = collect(intent);
+        List<TrafficLights.DirLight> lights = TrafficLights.parse(mapStr(m, "lightsData", "LIGHTS_DATA"));
+        if (!lights.isEmpty()) DynInfo.updateTraffic(ctx, lights);
+        int limit = mapInt(m, 0, "LIMITED_SPEED", "limitSpeed", "speedLimit");
+        int speed = mapInt(m, -1, "CUR_SPEED", "currentSpeed", "speed");
+        DynInfo.updateSpeed(ctx, limit, speed);
+    }
+
+    public static void handleAmap(Context ctx, Intent intent) {
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+        if (intent == null) return;
+
+        JSONObject dj = parseDataJson(intent);
+        int type = intExtra(intent, dj, -1, "KEY_TYPE", "TYPE");
+        long now = SystemClock.elapsedRealtime();
+        dumpRaw(ctx, intent, type, now);
+
+        if (type == 10019) {
+            // Map state: 3 foreground, 4 background, 8 navigating, 9 navigation ended,
+            // 25 cruise ended, 50/51 window front/background.
+            int state = intExtra(intent, dj, -1, "EXTRA_STATE", "KEY_STATE", "STATE", "NAVI_STATE");
+            if (state == 9 || state == 25 || state == 0) {
+                AppLog.log(ctx, "NAV", "AMAP 10019 导航结束 state=" + state + " -> 隐藏导航卡");
+                clearSource(ctx, SRC_AMAP, "navigation ended state=" + state);
+            }
+            return;
+        }
+        if (type == 60073) {
+            // Traffic-light countdown broadcast: per-direction JSON objects.
+            List<TrafficLights.DirLight> lights = TrafficLights.parse(
+                    strExtra(intent, dj, "lightsData", "LIGHTS_DATA", "lights", "trafficLights"));
+            if (!lights.isEmpty()) {
+                DynInfo.updateTraffic(ctx, lights);
+                AppLog.log(ctx, "NAV", "AMAP 60073 红绿灯 " + TrafficLights.format(lights));
+            }
+            return;
+        }
+        boolean hasGuideFields = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME").length() > 0
+                || strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME").length() > 0
+                || intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON") >= 0
+                || intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS") >= 0
+                || intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS") >= 0;
+        if (type != 10001 && type != -1 && !hasGuideFields) return;
+
+        String nextRoad = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME");
+        if (nextRoad.isEmpty()) nextRoad = strExtra(intent, dj, "EXIT_NAME_INFO", "KEY_EXIT_NAME_INFO");
+        String curRoad = strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME");
+        int icon = intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON");
+        int segDis = intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "NEXT_SEG_REMAIN_DIS");
+        if (segDis < 0) segDis = leadingInt(strExtra(intent, dj, "SEG_REMAIN_DIS_AUTO", "KEY_SEG_REMAIN_DIS_AUTO"));
+        int routeDis = intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS");
+        if (routeDis < 0) routeDis = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_DIS_AUTO", "KEY_ROUTE_REMAIN_DIS_AUTO"));
+        int routeTime = intExtra(intent, dj, -1, "ROUTE_REMAIN_TIME", "KEY_ROUTE_REMAIN_TIME");
+        if (routeTime < 0) routeTime = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_TIME_AUTO", "KEY_ROUTE_REMAIN_TIME_AUTO"));
+        String etaText = strExtra(intent, dj, "ETA_TEXT", "KEY_ETA_TEXT");
+        int limit = intExtra(intent, dj, 0, "LIMITED_SPEED", "KEY_LIMITED_SPEED", "LIMIT_SPEED");
+        int curSpeed = intExtra(intent, dj, -1, "CUR_SPEED", "KEY_CUR_SPEED");
+        if (limit > 0 || curSpeed > 0) DynInfo.updateSpeed(ctx, limit, curSpeed);
+        List<TrafficLights.DirLight> guideLights = TrafficLights.parse(
+                strExtra(intent, dj, "lightsData", "LIGHTS_DATA"));
+        if (!guideLights.isEmpty()) DynInfo.updateTraffic(ctx, guideLights);
+
+        String road = !nextRoad.isEmpty() ? nextRoad : curRoad;
+        if (segDis < 0 && routeDis < 0 && road.isEmpty() && icon < 0) return;
+
+        boolean show = acceptSource(SRC_AMAP, now);
+        lastStructuredNavAt = now;
+        if (!show) return;
+
+        String iconRes = iconName(icon, segDis, road);
+        String turn = segDis >= 0 ? fmtDist(segDis) : "";
+        String remain = "";
+        if (routeDis >= 0) remain = "剩" + compactDist(routeDis);
+        if (routeTime >= 0) remain += (remain.isEmpty() ? "" : "·") + compactDuration(routeTime);
+        String eta = etaText;
+        if (eta.isEmpty() && routeTime >= 0) {
+            Calendar c = Calendar.getInstance();
+            c.add(Calendar.SECOND, routeTime);
+            eta = String.format(Locale.US, "%02d:%02d到达", c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE));
+        }
+
+        pushNavCard(ctx, iconRes, turn, road, remain, eta);
+        cardVisible = true;
+
+        String logKey = "AMAP|" + icon + "|" + segDis + "|" + road + "|" + remain + "|" + eta;
+        if (!logKey.equals(lastLogKey)) {
+            lastLogKey = logKey;
+            AppLog.log(ctx, "NAV", "AMAP icon=" + iconRes + " turn=" + turn
+                    + " road=" + road + " remain=" + remain + " eta=" + eta);
+        }
+    }
+
+    private static void handleGenericBroadcast(Context ctx, Intent intent) {
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+        String action = intent.getAction() == null ? "" : intent.getAction();
+        Map<String, Object> m = collect(intent);
+        long now = SystemClock.elapsedRealtime();
+        dumpRaw(ctx, intent, -2, now);
+
+        Object active = m.get("active");
+        if (active instanceof Boolean && !((Boolean) active)) {
+            clearSource(ctx, SRC_OTHER, "broadcast active=false (" + action + ")");
+            return;
+        }
+        String activeStr = mapStr(m, "active");
+        if ("false".equalsIgnoreCase(activeStr) || "0".equals(activeStr)) {
+            clearSource(ctx, SRC_OTHER, "broadcast active=false (" + action + ")");
+            return;
+        }
+
+        String nextRoad = mapStr(m, "NEXT_ROAD_NAME", "road", "roadName", "nextRoad", "nextRoadName", "road_name", "road_name_next");
+        String curRoad = mapStr(m, "CUR_ROAD_NAME", "curRoad", "currentRoad", "road_name_cur");
+        int rawIcon = mapInt(m, -1, "ICON", "NEW_ICON", "icon", "maneuver", "turnIcon");
+        String arrow = mapStr(m, "arrow", "direction", "guideText");
+        int segDis = mapInt(m, -1, "SEG_REMAIN_DIS", "seg_dist_m", "segDistM", "distance_m", "turnDistance");
+        int routeDis = mapInt(m, -1, "ROUTE_REMAIN_DIS", "route_dist_m", "routeDistM", "remaining_m", "remainingDistance");
+        int routeTime = mapInt(m, -1, "ROUTE_REMAIN_TIME", "route_time_s", "routeTimeS", "remaining_s", "etaSeconds");
+        String etaRaw = mapStr(m, "eta", "etaText", "arrivalTime");
+
+        String road = !nextRoad.isEmpty() ? nextRoad : curRoad;
+        String iconRes;
+        if (rawIcon >= 0) iconRes = iconName(rawIcon, segDis, road);
+        else if (!arrow.isEmpty()) iconRes = inferIconFromText(arrow);
+        else iconRes = inferIconFromText(road);
+        if (segDis < 0 && routeDis < 0 && road.isEmpty() && rawIcon < 0 && arrow.isEmpty()) return;
+
+        boolean show = acceptSource(SRC_OTHER, now);
+        lastStructuredNavAt = now;
+        if (!show) return;
+
+        String turn = segDis >= 0 ? fmtDist(segDis) : "";
+        String remain = "";
+        if (routeDis >= 0) remain = "剩" + compactDist(routeDis);
+        if (routeTime >= 0) remain += (remain.isEmpty() ? "" : "·") + compactDuration(routeTime);
+        String eta = formatEta(etaRaw, routeTime);
+        pushNavCard(ctx, iconRes, turn, road, remain, eta);
+        cardVisible = true;
+        AppLog.log(ctx, "NAV", "广播导航(" + action + ") icon=" + iconRes + " turn=" + turn
+                + " road=" + road + " remain=" + remain + " eta=" + eta);
+    }
+
+    // ------------------------------------------------------------ tier 4: accessibility
+    /** Parse navigation text nodes read from an accessibility service. */
+    public static boolean handleAccessibility(Context ctx, String pkg, List<String> texts) {
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return false;
+        if (texts == null || texts.isEmpty()) return false;
+        long now = SystemClock.elapsedRealtime();
+        StringBuilder joined = new StringBuilder();
+        for (String t : texts) {
+            if (t == null) continue;
+            String v = t.replace('\n', ' ').trim();
+            if (v.isEmpty()) continue;
+            if (joined.length() > 0) joined.append(" | ");
+            joined.append(v);
+        }
+        String all = joined.toString();
+        if (all.length() < 3) return false;
+
+        String iconRes = inferIconFromText(all);
+        boolean hasDir = !"NavTurn_Straight".equals(iconRes) || all.contains("直行") || all.contains("继续");
+
+        // Distances and duration
+        int segDis = -1, routeDis = -1, routeTime = -1;
+        List<int[]> dists = new ArrayList<>(); // [meters, start, end]
+        Matcher dm = NUM_DIST.matcher(all);
+        while (dm.find()) {
+            String num = dm.group(1), unit = dm.group(2);
+            double v;
+            try { v = Double.parseDouble(num); } catch (Exception e) { continue; }
+            if (unit.contains("公里") || unit.contains("千米") || unit.equalsIgnoreCase("km")) v *= 1000;
+            int meters = (int) Math.round(v);
+            if (meters <= 0) continue;
+            dists.add(new int[]{meters, dm.start(), dm.end()});
+        }
+        Matcher tm = NUM_TIME.matcher(all);
+        int totalSec = 0;
+        int bestTimeStart = -1;
+        while (tm.find()) {
+            try {
+                int n = Integer.parseInt(tm.group(1));
+                String u = tm.group(2);
+                if (u.startsWith("小时")) totalSec += n * 3600;
+                else totalSec += n * 60;
+                bestTimeStart = tm.start();
+            } catch (Exception ignored) {}
+        }
+        if (totalSec > 0) routeTime = totalSec;
+        if (!dists.isEmpty()) {
+            int[] mainDist = null;
+            for (int[] d : dists) {
+                String pre = all.substring(Math.max(0, d[1] - 4), d[1]);
+                if (pre.contains("随后")) continue;
+                mainDist = d;
+                break;
+            }
+            if (mainDist == null) mainDist = dists.get(0);
+            // route distance: prefer a distance that is followed by duration/剩余
+            int[] rdist = null;
+            for (int[] d : dists) {
+                if (d == mainDist) continue;
+                String around = all.substring(Math.max(0, d[1] - 6), Math.min(all.length(), d[2] + 14));
+                if (around.contains("剩余") || around.contains("·") || around.contains("共") || around.contains("全程")
+                        || (bestTimeStart >= 0 && Math.abs(bestTimeStart - d[2]) <= 16)) {
+                    rdist = d;
+                    break;
+                }
+            }
+            if (rdist == null && dists.size() >= 2) {
+                for (int i = dists.size() - 1; i >= 0; i--) if (dists.get(i) != mainDist) { rdist = dists.get(i); break; }
+            }
+            segDis = mainDist[0];
+            if (rdist != null) routeDis = rdist[0];
+        }
+        if (routeDis < 0 && routeTime < 0 && !hasDir && segDis < 0) return false;
+
+        String road = "";
+        Matcher rm = ROAD_PATTERN.matcher(all);
+        if (rm.find()) road = rm.group(1).trim();
+        if (road.isEmpty()) {
+            for (String t : texts) {
+                if (t == null) continue;
+                String v = t.trim();
+                if (v.length() < 2 || v.length() > 22) continue;
+                if (DIST_PATTERN.matcher(v).find() || ETA_PATTERN.matcher(v).find()) continue;
+                if (v.contains("路") || v.contains("大道") || v.contains("街") || v.contains("巷")
+                        || v.contains("桥") || v.contains("隧道") || v.contains("高速")) {
+                    road = v;
+                    break;
+                }
+            }
+        }
+        // ETA from screen clock text if present
+        String eta = "";
+        Matcher cm = CLOCK_PATTERN.matcher(all);
+        while (cm.find()) {
+            String pre = all.substring(Math.max(0, cm.start() - 4), cm.start());
+            String post = all.substring(cm.end(), Math.min(all.length(), cm.end() + 4));
+            if (pre.contains("到") || post.contains("到")) {
+                eta = cm.group(1) + "到达";
+                break;
+            }
+        }
+        if (eta.isEmpty() && routeTime > 0) eta = formatEta("", routeTime);
+
+        boolean show = acceptSource(SRC_A11Y, now);
+        lastStructuredNavAt = now;
+        if (!show) return true;
+        pushNavCard(ctx, iconRes, segDis >= 0 ? fmtDist(segDis) : "",
+                road, routeDis > 0 ? "剩" + compactDist(routeDis) : "", eta);
+        cardVisible = true;
+        String logKey = "A11Y|" + pkg + "|" + iconRes + "|" + segDis + "|" + road + "|" + routeDis + "|" + routeTime;
+        if (!logKey.equals(lastLogKey)) {
+            lastLogKey = logKey;
+            AppLog.log(ctx, "NAV", "无障碍导航(" + pkg + ") icon=" + iconRes
+                    + " seg=" + segDis + " road=" + road + " route=" + routeDis + " time=" + routeTime);
+        }
+        return true;
+    }
+
+    private static String formatEta(String etaRaw, int routeTimeSec) {
+        String s = etaRaw == null ? "" : etaRaw.trim();
+        if (!s.isEmpty()) {
+            if (s.contains("到达")) return s.startsWith("预计") ? s : "预计" + s;
+            if (s.startsWith("预计")) return s + " 到达";
+            Matcher m = CLOCK_PATTERN.matcher(s);
+            if (m.find()) return "预计 " + m.group(1) + " 到达";
+            return s;
+        }
+        if (routeTimeSec > 0) {
+            Calendar c = Calendar.getInstance();
+            c.add(Calendar.SECOND, routeTimeSec);
+            return String.format(Locale.US, "%02d:%02d到达", c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE));
+        }
+        return "";
+    }
+
+    // ------------------------------------------------------------ tier 5: notification
+    public static void applyNotification(Context ctx, String msg) {
+        if (msg == null) return;
+        msg = msg.replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        if (msg.length() < 2) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastStructuredNavAt < 5000) return;
+        if (msg.equals(lastNotification) && cardVisible) {
+            if (SRC_NOTIF.equals(displayedSource)) lastAnyNavAt = now;
+            return;
+        }
+        lastNotification = msg;
+
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+
+        boolean show = acceptSource(SRC_NOTIF, now);
+        if (!show) return;
+
+        String icon = inferIconFromText(msg);
+        String turnDist = "";
+        Matcher dm = DIST_PATTERN.matcher(msg);
+        if (dm.find()) turnDist = dm.group(1).replaceAll("\\s+", "");
+        String remain = "";
+        Matcher em = ETA_PATTERN.matcher(msg);
+        if (em.find()) remain = "剩" + em.group(1).replaceAll("\\s+", "") + "·" + em.group(2).replaceAll("\\s+", "");
+        String road = msg;
+        if (!turnDist.isEmpty()) {
+            road = road.replaceFirst("(?:前方)?\\s*" + Pattern.quote(turnDist) + "\\s*(?:后)?", "").trim();
+        }
+        if (road.isEmpty()) road = msg;
+
+        pushNavCard(ctx, icon, turnDist, road, remain, "");
+        cardVisible = true;
+        AppLog.log(ctx, "NAV", "通用通知导航: icon=" + icon + " dist=" + turnDist + " road=" + road);
+    }
+
+    private static void pushNavCard(Context ctx, String iconRes, String turn,
+                                    String road, String remain, String eta) {
+        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
+        List<byte[]> f = new ArrayList<>();
+        f.addAll(UiStyle.navStyleFrames(ctx));
+        f.add(Protocol.setBgColor(Protocol.ID_NAV_CARD, p.cardBg));
+        f.add(Protocol.setBorderColor(Protocol.ID_NAV_CARD, p.cardBorder));
+        f.add(Protocol.setColor(Protocol.ID_NAV_TURN, p.turn));
+        f.add(Protocol.setColor(Protocol.ID_NAV_ROAD, p.road));
+        f.add(Protocol.setColor(Protocol.ID_NAV_REMAIN, p.remain));
+        f.add(Protocol.setColor(Protocol.ID_NAV_ETA, p.eta));
+        f.add(Protocol.setImage(Protocol.ID_NAV_ICON, iconRes));
+        f.add(Protocol.setText(Protocol.ID_NAV_TURN, turn));
+        f.add(Protocol.setText(Protocol.ID_NAV_ROAD, road));
+        f.add(Protocol.setText(Protocol.ID_NAV_REMAIN, remain));
+        f.add(Protocol.setText(Protocol.ID_NAV_ETA, eta));
+        f.add(Protocol.setVisible(Protocol.ID_NAV_CARD, true));
+        Protocol.fromPrefs(ctx).sendAll(f);
+    }
+
+    private static String inferIconFromText(String s) {
+        if (s == null) return "NavTurn_Straight";
+        String t = s.toLowerCase(Locale.ROOT);
+        String[][] words = {
+                {"掉头", "NavTurn_Uturn"}, {"调头", "NavTurn_Uturn"},
+                {"到达目的地", "NavTurn_Arrive"}, {"目的地在", "NavTurn_Arrive"}, {"终点", "NavTurn_Arrive"},
+                {"环岛", "NavTurn_Uturn"},
+                {"左前方", "NavTurn_SlightLeft"}, {"左前", "NavTurn_SlightLeft"},
+                {"右前方", "NavTurn_SlightRight"}, {"右前", "NavTurn_SlightRight"},
+                {"左后方", "NavTurn_Uturn"}, {"左后", "NavTurn_Uturn"},
+                {"右后方", "NavTurn_Uturn"}, {"右后", "NavTurn_Uturn"},
+                {"靠左", "NavTurn_Left"}, {"左转", "NavTurn_Left"}, {"向左", "NavTurn_Left"}, {"左侧行驶", "NavTurn_Left"},
+                {"靠右", "NavTurn_Right"}, {"右转", "NavTurn_Right"}, {"向右", "NavTurn_Right"}, {"右侧行驶", "NavTurn_Right"},
+                {"直行", "NavTurn_Straight"}, {"继续前行", "NavTurn_Straight"}, {"继续行驶", "NavTurn_Straight"}
+        };
+        int bestPos = Integer.MAX_VALUE;
+        String best = null;
+        for (String[] pair : words) {
+            int from = 0;
+            while (true) {
+                int idx = t.indexOf(pair[0], from);
+                if (idx < 0) break;
+                String pre = idx >= 2 ? t.substring(idx - 2, idx) : t.substring(0, idx);
+                if (pre.contains("禁止") || pre.contains("不许")) { from = idx + pair[0].length(); continue; }
+                if (idx < bestPos) { bestPos = idx; best = pair[1]; }
+                break;
+            }
+        }
+        return best == null ? "NavTurn_Straight" : best;
+    }
+
+    public static void checkTimeout(Context ctx) {
+        long now = SystemClock.elapsedRealtime();
+        synchronized (NavController.class) {
+            List<String> stale = new ArrayList<>();
+            for (Map.Entry<String, Long> e : SOURCE_AT.entrySet()) {
+                if (now - e.getValue() > NAV_TIMEOUT_MS) stale.add(e.getKey());
+            }
+            for (String k : stale) SOURCE_AT.remove(k);
+            if (!displayedSource.isEmpty() && !SOURCE_AT.containsKey(displayedSource)) displayedSource = "";
+        }
+        if (cardVisible && now - lastAnyNavAt > NAV_TIMEOUT_MS) {
+            AppLog.log(ctx, "NAV", "导航超时无更新，自动隐藏导航卡");
+            hideCard(ctx);
+        }
+    }
+
+    public static void hideCard(Context ctx) {
+        cardVisible = false;
+        displayedSource = "";
+        lastNotification = "";
+        lastLogKey = "";
+        Protocol.fromPrefs(ctx).send(Protocol.setVisible(Protocol.ID_NAV_CARD, false));
+    }
+
+    public static String iconName(int icon, int segDis, String road) {
+        if (icon >= 11121 && icon <= 11130) return "NavTurn_Uturn";
+        if (icon >= 11171 && icon <= 11180) return "NavTurn_Straight";
+        switch (icon) {
+            case 2: return "NavTurn_Left";
+            case 3: return "NavTurn_Right";
+            case 4: return "NavTurn_SlightLeft";
+            case 5: return "NavTurn_SlightRight";
+            case 6:
+            case 7: return "NavTurn_Uturn";
+            case 8: return "NavTurn_SlightRight";
+            case 9: return "NavTurn_Straight";
+            case 10: return "NavTurn_Uturn";
+            case 11:
+            case 12:
+            case 15: return "NavTurn_Arrive";
+            case 21:
+            case 22:
+            case 24: return "NavTurn_Uturn";
+            default: return icon < 0 ? inferIconFromText(road) : "NavTurn_Straight";
+        }
+    }
+
+    public static String fmtDist(int meters) {
+        if (meters < 1000) return Math.max(0, meters) + "米";
+        double km = meters / 1000.0;
+        if (Math.abs(km - Math.rint(km)) < 0.05) return Math.round(km) + "公里";
+        return String.format(Locale.US, "%.1f公里", km);
+    }
+
+    public static String compactDist(int meters) {
+        if (meters < 1000) return Math.max(0, meters) + "米";
+        double km = meters / 1000.0;
+        if (Math.abs(km - Math.rint(km)) < 0.05) return Math.round(km) + "公里";
+        return String.format(Locale.US, "%.1fkm", km);
+    }
+
+    public static String compactDuration(int seconds) {
+        if (seconds < 60) return Math.max(1, seconds) + "秒";
+        int min = Math.round(seconds / 60.0f);
+        if (min < 60) return min + "分";
+        return (min / 60) + "h" + (min % 60) + "分";
+    }
+
+    public static String fmtDuration(int seconds) {
+        if (seconds < 60) return Math.max(1, seconds) + "秒";
+        int min = Math.round(seconds / 60.0f);
+        if (min < 60) return min + "分钟";
+        return (min / 60) + "小时" + (min % 60) + "分钟";
+    }
+}

@@ -1,0 +1,16 @@
+# OEM / reference material — not part of this project
+apks/
+car_dump/
+car_dump.tar.gz
+firmware/49def1b56610b7224544cd183f6e46d5.zip
+firmware/stock_original_*.zip
+
+# build outputs & transient
+android-app/build/
+android-app/ClusterPad.apk
+__pycache__/
+.DS_Store
+*.log
+.venv/
+/build/
+/custom_assets/

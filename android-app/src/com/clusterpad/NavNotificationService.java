@@ -1,0 +1,790 @@
+package com.clusterpad;
+
+import android.app.Notification;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * First-principles media & universal navigation listener:
+ *  1) Universal navigation: captures both known map packages AND any Android
+ *     CATEGORY_NAVIGATION notification (auto-hides on removal).
+ *  2) Smart Media Classification:
+ *     - Video / browser / non-music apps -> zero LRC lookup, shows clean single-line
+ *       "▶ <title>" with smooth marquee.
+ *     - Music / Bluetooth AVRCP -> strict title+artist LRC match (never shows random
+ *       wrong song lyrics for phone videos!), in-memory LRU + disk cache, borderless
+ *       3-line floating lyrics with smooth 280ms horizontal marquee.
+ *  3) Zero-freeze watchdog: actively re-polls active MediaSessions every 2s so
+ *     switching players or Bluetooth AVRCP reconnects never stall lyrics.
+ */
+public class NavNotificationService extends NotificationListenerService {
+    private static final Set<String> NAV_PKGS = new HashSet<>(Arrays.asList(
+            "com.autonavi.amapauto", "com.sgmw.psmap", "com.baidu.baidumap",
+            "com.baidu.navi", "com.tencent.map", "com.autonavi.minimap",
+            "com.amap.auto", "com.google.android.apps.maps"));
+
+    private static final Set<String> VIDEO_PKGS = new HashSet<>(Arrays.asList(
+            "tv.danmaku.bili", "com.bilibili.app.in", "com.ss.android.ugc.aweme",
+            "com.ss.android.ugc.aweme.lite", "com.smile.gifmaker", "com.kuaishou.nebula",
+            "com.google.android.youtube", "com.qiyi.video", "com.qiyi.video.pad",
+            "com.tencent.qqlive", "com.youku.phone", "com.hunantv.imgo.activity",
+            "com.android.chrome", "org.mozilla.firefox", "com.UCMobile",
+            "com.quark.browser", "com.sgmw.lingos.video", "com.mxtech.videoplayer.ad",
+            "com.mxtech.videoplayer.pro", "org.videolan.vlc", "com.netflix.mediaclient"));
+
+    private static final Set<String> IGNORED_MEDIA_PKGS = new HashSet<>(Arrays.asList(
+            "com.autonavi.amapauto", "com.sgmw.psmap", "com.baidu.baidumap",
+            "com.baidu.navi", "com.iflytek.cutefly.speechclient"));
+
+    private static final Pattern LRC_LINE = Pattern.compile("\\[(\\d+):(\\d+(?:[.:]\\d+)?)\\](.*)");
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private MediaSessionManager msm;
+    private ComponentName cn;
+    private final MediaSessionManager.OnActiveSessionsChangedListener sessionsListener = this::attachSessions;
+    private MediaController current;
+    private String currentPkg = "";
+    private final Map<MediaController, MediaController.Callback> attached = new HashMap<>();
+
+    // In-memory LRU cache (32 songs) for <1ms lyric switching
+    private final Map<String, LrcData> memLrcCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, LrcData>(32, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, LrcData> eldest) {
+                    return size() > 32;
+                }
+            });
+
+    private volatile boolean playing = false;
+    private volatile boolean isVideoMode = false;
+    private volatile long posBase = 0, wallBase = 0;
+    private volatile float speed = 1f;
+    private volatile String curKey = "", curTitle = "", curArtist = "";
+    private volatile String metaLyric = "";
+    private volatile long curDuration = 0;
+    private volatile LrcData lrc = LrcData.EMPTY;
+    private volatile boolean lrcLoading = false;
+    private volatile long lastStateCallbackAt = 0;
+
+    private String lastShownKey = "";
+    private long pauseSince = 0;
+    private boolean lyricBoxShown = false;
+    private String curLineShown = "", lastMarqueeDisp = "";
+    private int marqueeOffset = 0;
+    private long marqueeNextAt = 0;
+    private boolean ticking = false;
+    private int tickCount = 0;
+
+    private final AmapNavReceiver amapReceiver = new AmapNavReceiver();
+
+    private void slog(String m) { AppLog.log(this, "MEDIA", m); }
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefListener =
+            (sp, key) -> {
+                if (ThemeState.KEY_BT_LYRICS.equals(key)) {
+                    if (!sp.getBoolean(ThemeState.KEY_BT_LYRICS, true)) hideLyricBox();
+                } else if (ThemeState.KEY_THEME.equals(key) || ThemeState.KEY_THEME_AUTO.equals(key)) {
+                    lastShownKey = ""; // re-apply text colors on theme change
+                } else if ("lyric_choice_ver".equals(key)) {
+                    reloadChosenLyric();
+                } else if ("lyric_offset_ms".equals(key)) {
+                    lastShownKey = "";
+                }
+            };
+
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            if (!ticking) return;
+            try {
+                // Every 2.0s (10 * 200ms): refresh active sessions & playback state so nothing ever stalls
+                if (tickCount++ % 10 == 0) syncTick();
+                mediaTick();
+            } catch (Throwable ignored) {
+            }
+            ui.postDelayed(this, 200);
+        }
+    };
+
+    private static class LrcData {
+        static final LrcData EMPTY = new LrcData(new long[0], new String[0]);
+        final long[] times;
+        final String[] lines;
+        LrcData(long[] t, String[] l) { times = t; lines = l; }
+        int lineAt(long pos) {
+            int lo = 0, hi = times.length - 1, ans = -1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                if (times[mid] <= pos) { ans = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            return ans;
+        }
+    }
+
+    // ------------------------------------------------------------ lifecycle
+    @Override public void onCreate() {
+        super.onCreate();
+        slog("service onCreate");
+        ClusterBridgeService.ensureRunning(this);
+        try {
+            registerReceiver(amapReceiver, NavController.navIntentFilter());
+        } catch (Exception ignored) {
+        }
+        getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .registerOnSharedPreferenceChangeListener(prefListener);
+    }
+
+    @Override public void onDestroy() {
+        slog("service onDestroy");
+        ticking = false;
+        ui.removeCallbacks(ticker);
+        try { unregisterReceiver(amapReceiver); } catch (Exception ignored) {}
+        try {
+            getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                    .unregisterOnSharedPreferenceChangeListener(prefListener);
+        } catch (Exception ignored) {}
+        if (msm != null) {
+            try { msm.removeOnActiveSessionsChangedListener(sessionsListener); } catch (Exception ignored) {}
+        }
+        for (Map.Entry<MediaController, MediaController.Callback> e : attached.entrySet()) {
+            try { e.getKey().unregisterCallback(e.getValue()); } catch (Exception ignored) {}
+        }
+        attached.clear();
+        current = null;
+        super.onDestroy();
+    }
+
+    @Override public void onListenerConnected() {
+        super.onListenerConnected();
+        slog("onListenerConnected");
+        try {
+            cn = new ComponentName(this, NavNotificationService.class);
+            msm = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+            msm.addOnActiveSessionsChangedListener(sessionsListener, cn);
+            attachSessions(msm.getActiveSessions(cn));
+        } catch (Exception e) {
+            slog("init MediaSessionManager 失败: " + e.getMessage());
+        }
+        if (!ticking) {
+            ticking = true;
+            tickCount = 0;
+            ui.post(ticker);
+        }
+    }
+
+    private static boolean isVideoPackage(String pkg) {
+        if (pkg == null) return false;
+        if (VIDEO_PKGS.contains(pkg)) return true;
+        String low = pkg.toLowerCase();
+        return low.contains("video") || low.contains("youtube") || low.contains("bili")
+                || low.contains("douyin") || low.contains("browser") || low.contains("player.tv");
+    }
+
+    private static int mediaPriority(String pkg) {
+        if (pkg == null) return 0;
+        if ("com.sgmw.lingos.music".equals(pkg)) return 3;
+        if ("com.android.bluetooth".equals(pkg)) return 1;
+        String low = pkg.toLowerCase(Locale.ROOT);
+        if (low.contains("music") || low.contains("kugou") || low.contains("qqmusic")
+                || low.contains("netease") || low.contains("qitune")) return 2;
+        return 0;
+    }
+
+    private void attachSessions(List<MediaController> sessions) {
+        if (sessions == null) return;
+        final List<MediaController> alive = new ArrayList<>();
+        MediaController bestPlaying = null;
+        int bestPrio = -1;
+        MediaController bestAny = null;
+        for (MediaController c : sessions) {
+            String pkg = c.getPackageName();
+            if (IGNORED_MEDIA_PKGS.contains(pkg)) continue;
+            alive.add(c);
+            if (!attached.containsKey(c)) {
+                MediaController.Callback cb = new MediaController.Callback() {
+                    @Override public void onMetadataChanged(MediaMetadata md) {
+                        if (c == current) handleMeta(md, c.getPackageName());
+                    }
+                    @Override public void onPlaybackStateChanged(PlaybackState st) {
+                        if (c == current) handleState(st);
+                        else if (st != null && st.getState() == PlaybackState.STATE_PLAYING) {
+                            // Defer to the stable session chooser; never fight a playing current session.
+                            ui.postDelayed(() -> {
+                                if (current == null || !playing) syncTick();
+                            }, 150);
+                        }
+                    }
+                };
+                attached.put(c, cb);
+                try { c.registerCallback(cb, ui); } catch (Exception ignored) {}
+            }
+            PlaybackState ps = c.getPlaybackState();
+            if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) {
+                int prio = mediaPriority(pkg);
+                if (bestPlaying == null || prio > bestPrio) {
+                    bestPlaying = c;
+                    bestPrio = prio;
+                }
+            }
+            if (bestAny == null) bestAny = c;
+        }
+
+        List<MediaController> dead = new ArrayList<>();
+        for (MediaController c : attached.keySet()) if (!alive.contains(c)) dead.add(c);
+        for (MediaController c : dead) {
+            MediaController.Callback cb = attached.remove(c);
+            try { c.unregisterCallback(cb); } catch (Exception ignored) {}
+        }
+
+        boolean curAlive = current != null && alive.contains(current);
+        boolean curPlaying = false;
+        if (curAlive) {
+            PlaybackState cs = current.getPlaybackState();
+            curPlaying = cs != null && cs.getState() == PlaybackState.STATE_PLAYING;
+        }
+        MediaController chosen;
+        if (curAlive && curPlaying) {
+            // Keep the current playing session unless a clearly higher-priority player takes over
+            // (local music > third-party music > Bluetooth AVRCP mirror).
+            if (bestPlaying != null
+                    && mediaPriority(bestPlaying.getPackageName()) > mediaPriority(current.getPackageName())) {
+                chosen = bestPlaying;
+            } else {
+                chosen = current;
+            }
+        } else if (bestPlaying != null) {
+            chosen = bestPlaying;
+        } else if (curAlive) {
+            chosen = current;
+        } else {
+            chosen = bestAny;
+        }
+        if (chosen == null) {
+            if (current != null && !alive.contains(current)) { current = null; currentPkg = ""; }
+        } else if (chosen != current) {
+            if (sameSessionContent(chosen, current)) {
+                // Same player + same metadata (MediaController object was recreated): keep state.
+                current = chosen;
+                currentPkg = chosen.getPackageName() == null ? "" : chosen.getPackageName();
+                isVideoMode = isVideoPackage(currentPkg);
+                try {
+                    MediaMetadata md = chosen.getMetadata();
+                    if (md != null) handleMeta(md, currentPkg);
+                    PlaybackState st = chosen.getPlaybackState();
+                    if (st != null) handleState(st);
+                } catch (Throwable ignored) {}
+            } else {
+                switchToSession(chosen);
+            }
+        }
+        if (!ticking) {
+            ticking = true;
+            tickCount = 0;
+            ui.post(ticker);
+        }
+    }
+
+    private static String metaSig(MediaController c) {
+        try {
+            MediaMetadata md = c.getMetadata();
+            if (md == null) return "";
+            return s(md.getText(MediaMetadata.METADATA_KEY_TITLE)) + "|" + s(md.getText(MediaMetadata.METADATA_KEY_ARTIST));
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static boolean sameSessionContent(MediaController a, MediaController b) {
+        if (a == null || b == null) return false;
+        String pa = a.getPackageName(), pb = b.getPackageName();
+        if (pa == null || !pa.equals(pb)) return false;
+        String sa = metaSig(a), sb = metaSig(b);
+        if (sa.isEmpty() || sb.isEmpty()) return true;
+        return sa.equals(sb);
+    }
+
+    private void switchToSession(MediaController c) {
+        current = c;
+        currentPkg = c.getPackageName() == null ? "" : c.getPackageName();
+        isVideoMode = isVideoPackage(currentPkg);
+        slog("切换媒体会话: " + currentPkg + (isVideoMode ? " [视频模式]" : " [音乐模式]"));
+        lastShownKey = "";
+        pauseSince = 0;
+        handleMeta(c.getMetadata(), currentPkg);
+        handleState(c.getPlaybackState());
+    }
+
+    // ------------------------------------------------------------ periodic watchdog
+    private void syncTick() {
+        // Always re-poll active sessions even if current != null (prevents stale/paused session lockup)
+        if (msm != null && cn != null) {
+            try {
+                List<MediaController> list = msm.getActiveSessions(cn);
+                if (list != null) attachSessions(list);
+            } catch (Exception ignored) {}
+        }
+        // Proactive playback state & metadata refresh if callbacks went quiet (BT AVRCP quirk)
+        if (current != null && SystemClock.uptimeMillis() - lastStateCallbackAt > 4000) {
+            try {
+                PlaybackState st = current.getPlaybackState();
+                if (st != null) handleState(st);
+                MediaMetadata md = current.getMetadata();
+                if (md != null) handleMeta(md, currentPkg);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private boolean btEnabled() {
+        return getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .getBoolean(ThemeState.KEY_BT_LYRICS, true);
+    }
+
+    private static boolean isCreditLine(String s) {
+        if (s == null) return false;
+        String t = s.trim();
+        if (t.isEmpty()) return false;
+        String low = t.toLowerCase();
+        String[] prefixes = {"作词", "作曲", "编曲", "制作人", "词：", "曲：", "词:", "曲:",
+                "混音", "母带", "录音", "和声", "吉他", "贝斯", "出品", "监制", "发行",
+                "企划", "统筹", "音乐总监", "版权", "本歌曲来自", "网易云音乐特别企划", "特别企划",
+                "op:", "op：", "sp:", "sp：", "isrc", "produced", "written", "composed",
+                "arranged", "lyrics", "lyricist", "composer", "arranger", "producer",
+                "mixing", "mastering", "mix by", "mixed by", "master by", "mastered by",
+                "recorded by", "beat by", "prod."};
+        for (String x : prefixes) if (low.startsWith(x)) return true;
+        return low.contains("网易云音乐特别企划") || low.contains("本歌曲来自");
+    }
+
+    private static String cleanSongTitle(String s) {
+        if (s == null) return "";
+        return s.replace("\uD83C\uDD74", "").trim();
+    }
+
+    private static String stripParen(String s) {
+        if (s == null) return "";
+        return s.replaceAll("\\s*[(（\\[【].*?[)）\\]】]", "").trim();
+    }
+
+    private static String normLine(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) b.append(Character.toLowerCase(c));
+            else if (c > 0x2E7F) b.append(c);
+        }
+        return b.toString();
+    }
+
+    private static int findLine(String[] lines, String target) {
+        String want = normLine(target);
+        if (want.isEmpty()) return -1;
+        int best = -1;
+        for (int i = 0; i < lines.length; i++) {
+            String n = normLine(lines[i]);
+            if (n.equals(want)) return i;
+            if (!n.isEmpty() && (n.contains(want) || want.contains(n))) {
+                if (best < 0) best = i;
+            }
+        }
+        return best;
+    }
+
+    private void mediaTick() {
+        if (current == null || !btEnabled()) {
+            if (lyricBoxShown) hideLyricBox();
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (!playing) {
+            if (pauseSince == 0) pauseSince = now;
+            if (now - pauseSince > 5000 && lyricBoxShown) hideLyricBox();
+            return;
+        }
+        pauseSince = 0;
+
+        // Video mode or no verified LRC -> clean single-line "▶ Title"
+        LrcData data = lrc;
+        if (isVideoMode || data.lines.length == 0) {
+            String line;
+            if (isVideoMode) {
+                line = curTitle.isEmpty() ? "" : ("▶ " + curTitle);
+            } else {
+                line = !metaLyric.isEmpty() ? metaLyric : (lrcLoading ? "" : (curTitle.isEmpty() ? "" : ("▶ " + curTitle)));
+            }
+            if (line.isEmpty()) return;
+            String sig = "||" + line + "||";
+            if (!sig.equals(lastShownKey) || !lyricBoxShown) {
+                lastShownKey = sig;
+                showLyrics("", "", line, "", "");
+            }
+        } else {
+            int offset = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                    .getInt("lyric_offset_ms", 0);
+            long pos = Math.max(0, posBase + (long) ((now - wallBase) * speed) + offset);
+            int idx = data.lineAt(pos);
+            if (!metaLyric.isEmpty()) {
+                int m = findLine(data.lines, metaLyric);
+                if (m >= 0) idx = m;
+            }
+            if (idx < 0) idx = 0;
+            String prev2 = idx > 1 ? data.lines[idx - 2] : "";
+            String prev = idx > 0 ? data.lines[idx - 1] : "";
+            String cur = idx < data.lines.length ? data.lines[idx] : "";
+            String next = (idx + 1 < data.lines.length) ? data.lines[idx + 1] : "";
+            String next2 = (idx + 2 < data.lines.length) ? data.lines[idx + 2] : "";
+            if (!metaLyric.isEmpty()) cur = metaLyric;
+            String sig = prev2 + "|" + prev + "|" + cur + "|" + next + "|" + next2;
+            if (!sig.equals(lastShownKey) || !lyricBoxShown) {
+                lastShownKey = sig;
+                showLyrics(prev2, prev, cur, next, next2);
+            }
+        }
+        runMarquee(now);
+    }
+
+    // 468px label at 26px font ≈ 17 CJK chars; wider text scrolls horizontally.
+    private static final double LYRIC_MAX_UNITS = 16.0;
+
+    private static double unitOf(char c) {
+        if (c == ' ') return 0.32;
+        if (c > 0x2E7F) return 1.0;
+        if (c >= 'A' && c <= 'Z') return 0.68;
+        return 0.55;
+    }
+
+    private static double textUnits(String s) {
+        double u = 0;
+        if (s == null) return 0;
+        for (int i = 0; i < s.length(); i++) u += unitOf(s.charAt(i));
+        return u;
+    }
+
+    private static String marqueeSlice(String s, int startChar) {
+        if (s == null || s.isEmpty()) return "";
+        if (textUnits(s) <= LYRIC_MAX_UNITS) return s;
+        String loop = s + "     ";
+        int n = loop.length();
+        int st = ((startChar % n) + n) % n;
+        StringBuilder sb = new StringBuilder();
+        double u = 0;
+        for (int k = 0; k < n; k++) {
+            char c = loop.charAt((st + k) % n);
+            double cw = unitOf(c);
+            if (u + cw > LYRIC_MAX_UNITS) break;
+            sb.append(c);
+            u += cw;
+        }
+        return sb.toString();
+    }
+
+    private void runMarquee(long now) {
+        if (!lyricBoxShown || curLineShown.isEmpty()) return;
+        if (textUnits(curLineShown) <= LYRIC_MAX_UNITS) return;
+        if (now < marqueeNextAt) return;
+        marqueeOffset++;
+        String disp = marqueeSlice(curLineShown, marqueeOffset);
+        marqueeNextAt = now + 280; // smooth responsive scrolling
+        if (!disp.equals(lastMarqueeDisp)) {
+            lastMarqueeDisp = disp;
+            Protocol.fromPrefs(this).send(Protocol.setText(Protocol.ID_LYRIC2, disp));
+            Protocol.fromPrefs(this).send(Protocol.setText(Protocol.ID_LYRIC2B, disp));
+        }
+    }
+
+    private void showLyrics(String prev2, String prev, String cur, String next, String next2) {
+        prev2 = prev2 == null ? "" : prev2;
+        prev = prev == null ? "" : prev;
+        cur = cur == null ? "" : cur;
+        next = next == null ? "" : next;
+        next2 = next2 == null ? "" : next2;
+        curLineShown = cur;
+        marqueeOffset = 0;
+        lastMarqueeDisp = marqueeSlice(cur, 0);
+        marqueeNextAt = SystemClock.uptimeMillis() + 650;
+        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(this));
+        Protocol.Sender s = Protocol.fromPrefs(this);
+        List<byte[]> f = new ArrayList<>();
+        // Borderless 5-line player layout; Protocol deduplicates unchanged colors/frames.
+        f.addAll(UiStyle.lyricStyleFrames(this));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
+        f.add(Protocol.setText(Protocol.ID_LYRIC4, prev2));
+        f.add(Protocol.setText(Protocol.ID_LYRIC1, prev));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2, lastMarqueeDisp));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, lastMarqueeDisp));
+        f.add(Protocol.setText(Protocol.ID_LYRIC3, next));
+        f.add(Protocol.setText(Protocol.ID_LYRIC5, next2));
+        if (!lyricBoxShown) {
+            f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
+            lyricBoxShown = true;
+        }
+        s.sendAll(f);
+    }
+
+    private void hideLyricBox() {
+        if (!lyricBoxShown) return;
+        lyricBoxShown = false;
+        lastShownKey = "";
+        curLineShown = "";
+        lastMarqueeDisp = "";
+        Protocol.fromPrefs(this).send(Protocol.setVisible(Protocol.ID_LYRIC_BOX, false));
+    }
+
+    // ------------------------------------------------------------ media session
+    private static String s(CharSequence cs) { return cs == null ? "" : cs.toString().trim(); }
+
+    private void handleMeta(MediaMetadata md, String pkg) {
+        if (md == null) return;
+        String t = s(md.getText(MediaMetadata.METADATA_KEY_TITLE));
+        String a = s(md.getText(MediaMetadata.METADATA_KEY_ARTIST));
+        if (t.isEmpty() && md.getDescription() != null) {
+            t = s(md.getDescription().getTitle());
+            if (a.isEmpty()) a = s(md.getDescription().getSubtitle());
+        }
+        if (t.isEmpty()) return;
+        long dur = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+
+        boolean video = isVideoPackage(pkg);
+        isVideoMode = video;
+
+        String song, singer;
+        boolean slash = !video && a.contains("/");
+        if (slash) {
+            String prevSong = curTitle == null ? "" : curTitle.trim();
+            String normA = normLine(a), normPrev = normLine(prevSong);
+            if (!prevSong.isEmpty() && !normPrev.isEmpty() && normA.contains(normPrev)) {
+                // The artist field keeps the "artist/album" form while the title carries the
+                // live lyric line; keep the already identified song to avoid resetting lyrics.
+                song = prevSong;
+                int idx = a.indexOf(prevSong);
+                String pre = idx > 0 ? a.substring(0, idx) : "";
+                pre = pre.replaceAll("[/\\s]+$", "").trim();
+                singer = pre.isEmpty() ? a : pre;
+            } else {
+                int k = a.lastIndexOf('/');
+                singer = a.substring(0, k).trim();
+                song = a.substring(k + 1).trim();
+            }
+        } else {
+            song = t;
+            singer = a;
+        }
+        String id = (video ? "V|" : "M|") + singer + "|" + song;
+        boolean durChanged = dur > 2000 && curDuration > 2000 && Math.abs(dur - curDuration) > 1500;
+        boolean newSong = !id.equals(curKey) || durChanged;
+        if (!newSong) {
+            if (slash) {
+                if (curDuration <= 0 && dur > 0) curDuration = dur;
+                if (!t.equals(song) && !isCreditLine(t) && !t.equals(metaLyric)) {
+                    metaLyric = t;
+                    lastShownKey = "";
+                }
+            }
+            return;
+        }
+        if (dur > 0) curDuration = dur;
+        curKey = id;
+        curTitle = song;
+        curArtist = singer;
+        metaLyric = (slash && !t.equals(song) && !isCreditLine(t)) ? t : "";
+        lastShownKey = "";
+
+        if (video) {
+            lrc = LrcData.EMPTY;
+            lrcLoading = false;
+            slog("视频播放: " + song + " (" + pkg + ")");
+            return;
+        }
+
+        // Check in-memory LRU cache first (<1ms)
+        LrcData cached = memLrcCache.get(id);
+        if (cached != null) {
+            lrc = cached;
+            lrcLoading = false;
+            slog("歌词命中内存缓存: " + song + " lines=" + cached.lines.length);
+            return;
+        }
+
+        slog("切歌: " + song + " - " + singer + " (" + pkg + ")");
+        getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE).edit()
+                .putString("current_song_key", id)
+                .putString("current_song_title", song)
+                .putString("current_song_artist", singer)
+                .putLong("current_song_duration", curDuration).apply();
+        lrc = LrcData.EMPTY;
+        lrcLoading = true;
+        final String title = cleanSongTitle(song), artist = singer, key = id;
+        new Thread(() -> {
+            SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+            String raw = sp.getString(LyricProviders.prefKey(key), null);
+            boolean chosen = raw != null && !raw.trim().isEmpty();
+            boolean fromDisk = false;
+            if (!chosen) {
+                raw = LrcCache.get(getApplicationContext(), key);
+                fromDisk = raw != null;
+            }
+            if (raw == null) {
+                raw = LyricProviders.fetchBest(title, artist, curDuration);
+                if (raw != null && !raw.isEmpty()) LrcCache.put(getApplicationContext(), key, raw);
+            }
+            final LrcData parsed = (raw == null || raw.isEmpty()) ? LrcData.EMPTY : parseLrc(raw);
+            if (parsed.lines.length > 0) memLrcCache.put(key, parsed);
+            final boolean fChosen = chosen, fDisk = fromDisk;
+            ui.post(() -> {
+                if (key.equals(curKey)) {
+                    lrc = parsed;
+                    lrcLoading = false;
+                    lastShownKey = "";
+                    slog("歌词加载: " + title + " (" + (fChosen ? "chosen" : fDisk ? "disk" : "net") + ") lines=" + parsed.lines.length);
+                }
+            });
+        }, "lrc-fetch").start();
+    }
+
+    private void handleState(PlaybackState st) {
+        if (st == null) return;
+        lastStateCallbackAt = SystemClock.uptimeMillis();
+        boolean nowPlaying = st.getState() == PlaybackState.STATE_PLAYING;
+        playing = nowPlaying;
+        posBase = st.getPosition();
+        wallBase = lastStateCallbackAt;
+        speed = st.getPlaybackSpeed() > 0 ? st.getPlaybackSpeed() : 1f;
+        if (nowPlaying) pauseSince = 0;
+    }
+
+    private void reloadChosenLyric() {
+        final String key = curKey;
+        if (key == null || key.isEmpty()) return;
+        SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(LyricProviders.prefKey(key), null);
+        if (raw != null && !raw.trim().isEmpty()) {
+            LrcData parsed = parseLrc(raw);
+            lrc = parsed;
+            lrcLoading = false;
+            lastShownKey = "";
+            if (parsed.lines.length > 0) memLrcCache.put(key, parsed);
+            slog("应用已选歌词 lines=" + parsed.lines.length);
+            return;
+        }
+        // Cleared manual choice: re-run automatic lookup.
+        lrc = LrcData.EMPTY;
+        lrcLoading = true;
+        lastShownKey = "";
+        final String title = cleanSongTitle(curTitle), artist = curArtist;
+        new Thread(() -> {
+            String fresh = LyricProviders.fetchBest(title, artist, curDuration);
+            if (fresh != null && !fresh.isEmpty()) LrcCache.put(getApplicationContext(), key, fresh);
+            final LrcData parsed = (fresh == null || fresh.isEmpty()) ? LrcData.EMPTY : parseLrc(fresh);
+            if (parsed.lines.length > 0) memLrcCache.put(key, parsed);
+            ui.post(() -> {
+                if (key.equals(curKey)) {
+                    lrc = parsed;
+                    lrcLoading = false;
+                    lastShownKey = "";
+                    slog("恢复自动歌词 lines=" + parsed.lines.length);
+                }
+            });
+        }, "lrc-refetch").start();
+    }
+
+    private static LrcData parseLrc(String text) {
+        List<long[]> ts = new ArrayList<>();
+        List<String> ls = new ArrayList<>();
+        for (String raw : text.split("\\r?\\n")) {
+            Matcher m = LRC_LINE.matcher(raw.trim());
+            if (!m.matches()) continue;
+            long ms = Long.parseLong(m.group(1)) * 60000L
+                    + (long) (Double.parseDouble(m.group(2).replace(':', '.')) * 1000);
+            String t = m.group(3).trim();
+            if (!t.isEmpty() && !isCreditLine(t)) { ts.add(new long[]{ms}); ls.add(t); }
+        }
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < ts.size(); i++) order.add(i);
+        Collections.sort(order, (x, y) -> Long.compare(ts.get(x)[0], ts.get(y)[0]));
+        long[] tt = new long[order.size()];
+        String[] ss = new String[order.size()];
+        for (int i = 0; i < order.size(); i++) {
+            int j = order.get(i);
+            tt[i] = ts.get(j)[0];
+            ss[i] = ls.get(j);
+        }
+        return new LrcData(tt, ss);
+    }
+
+    // ------------------------------------------------------------ universal navigation notifications
+    private static boolean isNavNotification(StatusBarNotification sbn) {
+        if (sbn == null) return false;
+        if (NAV_PKGS.contains(sbn.getPackageName())) return true;
+        Notification n = sbn.getNotification();
+        return n != null && Notification.CATEGORY_NAVIGATION.equals(n.category);
+    }
+
+    @Override public void onNotificationPosted(StatusBarNotification sbn) {
+        if (!isNavNotification(sbn)) return;
+        SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+        Notification n = sbn.getNotification();
+        if (n == null || n.extras == null) return;
+        android.os.Bundle e = n.extras;
+        StringBuilder sb = new StringBuilder();
+        Object title = e.getCharSequence(Notification.EXTRA_TITLE);
+        Object text = e.getCharSequence(Notification.EXTRA_TEXT);
+        Object big = e.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        if (title != null) sb.append(title);
+        if (text != null && !text.toString().equals(String.valueOf(title))) {
+            if (sb.length() > 0) sb.append(" ");
+            sb.append(text);
+        }
+        if (big != null && !big.toString().contentEquals(sb)) {
+            if (sb.length() > 0) sb.append(" ");
+            sb.append(big);
+        }
+        String msg = sb.toString().trim();
+        if (msg.length() < 2) return;
+        NavController.applyNotification(this, msg);
+    }
+
+    @Override public void onNotificationRemoved(StatusBarNotification sbn) {
+        if (isNavNotification(sbn)) {
+            NavController.hideCard(this);
+        }
+    }
+}
