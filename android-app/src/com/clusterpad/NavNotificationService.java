@@ -98,6 +98,8 @@ public class NavNotificationService extends NotificationListenerService {
     private volatile LrcData lrc = LrcData.EMPTY;
     private volatile boolean lrcLoading = false;
     private volatile long lastStateCallbackAt = 0;
+    private volatile long lastStateUpdateTime = -1;
+    private volatile boolean styleDirty = true;
 
     private String lastShownKey = "";
     private long pauseSince = 0;
@@ -128,17 +130,20 @@ public class NavNotificationService extends NotificationListenerService {
                 } else if (ThemeState.KEY_THEME.equals(key)
                         || ThemeState.KEY_THEME_AUTO.equals(key)
                         || ThemeState.KEY_THEME_MODE.equals(key)) {
+                    styleDirty = true;
                     lastShownKey = ""; // re-apply text colors on theme change
                     ui.post(this::mediaTick);
                 } else if (UiStyle.KEY_LYRIC_FIVE.equals(key)
                         || UiStyle.KEY_LYRIC_FONT.equals(key)
                         || UiStyle.KEY_LYRIC_OPACITY.equals(key)) {
+                    styleDirty = true;
                     lastShownKey = "";
                     ui.post(this::mediaTick);
                 } else if ("lyric_choice_ver".equals(key)) {
                     reloadChosenLyric();
                 } else if ("lyric_offset_ms".equals(key)) {
                     lastShownKey = "";
+                    ui.post(this::mediaTick);
                 }
             };
 
@@ -146,12 +151,12 @@ public class NavNotificationService extends NotificationListenerService {
         @Override public void run() {
             if (!ticking) return;
             try {
-                // Every 2.0s (10 * 200ms): refresh active sessions & playback state so nothing ever stalls
-                if (tickCount++ % 10 == 0) syncTick();
+                // Every ~2.8s (35 * 80ms): refresh active sessions & playback state so nothing ever stalls
+                if (tickCount++ % 35 == 0) syncTick();
                 mediaTick();
             } catch (Throwable ignored) {
             }
-            ui.postDelayed(this, 200);
+            ui.postDelayed(this, 80);
         }
     };
 
@@ -462,7 +467,7 @@ public class NavNotificationService extends NotificationListenerService {
             if (lyricBoxShown) hideLyricBox();
             return;
         }
-        long now = SystemClock.uptimeMillis();
+        long now = SystemClock.elapsedRealtime();
         if (!playing) {
             if (pauseSince == 0) pauseSince = now;
             if (now - pauseSince > 5000 && lyricBoxShown) hideLyricBox();
@@ -481,7 +486,7 @@ public class NavNotificationService extends NotificationListenerService {
             }
             if (line.isEmpty()) return;
             String sig = "||" + line + "||";
-            if (!sig.equals(lastShownKey) || !lyricBoxShown) {
+            if (!sig.equals(lastShownKey) || !lyricBoxShown || styleDirty) {
                 lastShownKey = sig;
                 showLyrics("", "", line, "", "");
             }
@@ -502,7 +507,7 @@ public class NavNotificationService extends NotificationListenerService {
             String next2 = (idx + 2 < data.lines.length) ? data.lines[idx + 2] : "";
             if (!metaLyric.isEmpty()) cur = metaLyric;
             String sig = prev2 + "|" + prev + "|" + cur + "|" + next + "|" + next2;
-            if (!sig.equals(lastShownKey) || !lyricBoxShown) {
+            if (!sig.equals(lastShownKey) || !lyricBoxShown || styleDirty) {
                 lastShownKey = sig;
                 showLyrics(prev2, prev, cur, next, next2);
             }
@@ -511,8 +516,8 @@ public class NavNotificationService extends NotificationListenerService {
     }
 
     private double maxUnitsFor(int widthPx, int fontPx) {
-        // Reserve ~10% margin so AWTK never wraps a label onto a second line
-        return Math.max(8.0, (widthPx * 0.90) / Math.max(10, fontPx));
+        // Reserve ~14% margin so AWTK never clips the right edge or wraps onto a second line
+        return Math.max(8.0, (widthPx * 0.86) / Math.max(10, fontPx));
     }
 
     private static double unitOf(char c) {
@@ -565,12 +570,12 @@ public class NavNotificationService extends NotificationListenerService {
 
     private void runMarquee(long now) {
         if (!lyricBoxShown || curLineShown.isEmpty()) return;
-        double curMax = maxUnitsFor(552, UiStyle.lyricFont(this));
+        double curMax = maxUnitsFor(592, UiStyle.lyricFont(this));
         if (textUnits(curLineShown) <= curMax) return;
         if (now < marqueeNextAt) return;
         marqueeOffset++;
         String disp = marqueeSlice(curLineShown, marqueeOffset, curMax);
-        marqueeNextAt = now + 280; // smooth responsive scrolling
+        marqueeNextAt = now + 180; // silky-smooth horizontal scrolling
         if (!disp.equals(lastMarqueeDisp)) {
             lastMarqueeDisp = disp;
             Protocol.fromPrefs(this).send(Protocol.setText(Protocol.ID_LYRIC2, disp));
@@ -579,9 +584,9 @@ public class NavNotificationService extends NotificationListenerService {
 
     private void showLyrics(String prev2, String prev, String cur, String next, String next2) {
         boolean five = UiStyle.lyricLines(this) == 5;
-        double curMax = maxUnitsFor(552, UiStyle.lyricFont(this));
-        double sideMax = maxUnitsFor(540, UiStyle.lyricSideFont(this));
-        double farMax = maxUnitsFor(540, UiStyle.lyricFarFont(this));
+        double curMax = maxUnitsFor(592, UiStyle.lyricFont(this));
+        double sideMax = maxUnitsFor(580, UiStyle.lyricSideFont(this));
+        double farMax = maxUnitsFor(580, UiStyle.lyricFarFont(this));
 
         prev2 = five ? clipSingleLine(prev2 == null ? "" : prev2, farMax) : "";
         prev = clipSingleLine(prev == null ? "" : prev, sideMax);
@@ -592,31 +597,37 @@ public class NavNotificationService extends NotificationListenerService {
         curLineShown = cur;
         marqueeOffset = 0;
         lastMarqueeDisp = marqueeSlice(cur, 0, curMax);
-        marqueeNextAt = SystemClock.uptimeMillis() + 650;
-        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(this));
+        marqueeNextAt = SystemClock.elapsedRealtime() + 500;
         Protocol.Sender s = Protocol.fromPrefs(this);
         List<byte[]> f = new ArrayList<>();
-        // Borderless 3/5-line player layout; Protocol deduplicates unchanged frames.
-        f.addAll(UiStyle.lyricStyleFrames(this));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
+        // Only send full style/geometry/color frames on first show or style/theme change;
+        // normal lyric line transitions send ONLY the 5 compact text frames for zero stutter!
+        boolean needStyle = styleDirty || !lyricBoxShown;
+        if (needStyle) {
+            styleDirty = false;
+            ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(this));
+            f.addAll(UiStyle.lyricStyleFrames(this));
+            f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
+            f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+            f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
+            f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
+            f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
+        }
         f.add(Protocol.setText(Protocol.ID_LYRIC4, prev2));
         f.add(Protocol.setText(Protocol.ID_LYRIC1, prev));
         f.add(Protocol.setText(Protocol.ID_LYRIC2, lastMarqueeDisp));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, next));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, next2));
-        // Always include visibility (Protocol.Sender coalesces/dedupes when already confirmed visible)
         f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
         lyricBoxShown = true;
-        s.sendAll(f);
+        if (needStyle) s.sendAllForce(f);
+        else s.sendAll(f);
     }
 
     private void hideLyricBox() {
         if (!lyricBoxShown) return;
         lyricBoxShown = false;
+        styleDirty = true;
         lastShownKey = "";
         curLineShown = "";
         lastMarqueeDisp = "";
@@ -749,12 +760,32 @@ public class NavNotificationService extends NotificationListenerService {
 
     private void handleState(PlaybackState st) {
         if (st == null) return;
+        long nowEl = SystemClock.elapsedRealtime();
         lastStateCallbackAt = SystemClock.uptimeMillis();
+        boolean wasPlaying = playing;
         boolean nowPlaying = st.getState() == PlaybackState.STATE_PLAYING;
+        float spd = st.getPlaybackSpeed() > 0 ? st.getPlaybackSpeed() : 1f;
+        long upd = st.getLastPositionUpdateTime();
+        long reported = Math.max(0L, st.getPosition());
+        long realPos = reported;
+        if (nowPlaying && upd > 0 && nowEl > upd) {
+            realPos += (long) ((nowEl - upd) * spd);
+        }
+        // If we are polling the exact same stale PlaybackState snapshot while playing,
+        // keep our smoothly extrapolated clock instead of jumping backwards!
+        if (wasPlaying && nowPlaying && upd > 0 && upd == lastStateUpdateTime && wallBase > 0) {
+            long est = posBase + (long) ((nowEl - wallBase) * speed);
+            if (Math.abs(realPos - est) < 2500L) {
+                speed = spd;
+                pauseSince = 0;
+                return;
+            }
+        }
+        lastStateUpdateTime = upd;
         playing = nowPlaying;
-        posBase = st.getPosition();
-        wallBase = lastStateCallbackAt;
-        speed = st.getPlaybackSpeed() > 0 ? st.getPlaybackSpeed() : 1f;
+        posBase = realPos;
+        wallBase = nowEl;
+        speed = spd;
         if (nowPlaying) pauseSince = 0;
     }
 

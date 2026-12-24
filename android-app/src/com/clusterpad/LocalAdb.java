@@ -35,19 +35,52 @@ public final class LocalAdb {
     private static final int CMD_WRTE = 0x45545257;
     private static final int AUTH_SIGNATURE = 2;
     private static final int AUTH_RSAPUBLICKEY = 3;
-    private static final int[] PORTS = {5557, 5555};
+    private static final int[] DEFAULT_PORTS = {5555, 5557, 5556, 5558};
+    // ASN.1 DigestInfo prefix for SHA-1 (RFC 3447): adbd signs the raw 20-byte token as a SHA-1 digest.
+    private static final byte[] SHA1_DIGEST_INFO = new byte[]{
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
+            0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14
+    };
+    private static volatile String lastDetail = "";
 
     private LocalAdb() {}
 
+    public static String getLastDetail() { return lastDetail; }
+
+    private static int[] candidatePorts() {
+        java.util.LinkedHashSet<Integer> set = new java.util.LinkedHashSet<>();
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String v = (String) sp.getMethod("get", String.class, String.class)
+                    .invoke(null, "service.adb.tcp.port", "");
+            if (v != null && !v.trim().isEmpty()) {
+                int p = Integer.parseInt(v.trim());
+                if (p > 0 && p <= 65535) set.add(p);
+            }
+        } catch (Throwable ignored) {}
+        for (int p : DEFAULT_PORTS) set.add(p);
+        int[] out = new int[set.size()];
+        int i = 0;
+        for (Integer p : set) out[i++] = p;
+        return out;
+    }
+
     public static String shell(Context ctx, String command) {
         if (ctx == null || command == null || command.isEmpty()) return null;
-        for (int port : PORTS) {
+        StringBuilder errs = new StringBuilder();
+        for (int port : candidatePorts()) {
             try {
                 String out = shellOnPort(ctx.getApplicationContext(), port, command);
-                if (out != null) return out;
-            } catch (Throwable ignored) {
+                if (out != null) {
+                    lastDetail = "127.0.0.1:" + port + " OK";
+                    return out;
+                }
+                errs.append(port).append(":auth/eof ");
+            } catch (Throwable t) {
+                errs.append(port).append(":").append(t.getClass().getSimpleName()).append(" ");
             }
         }
+        lastDetail = errs.toString().trim();
         return null;
     }
 
@@ -59,10 +92,19 @@ public final class LocalAdb {
         }
     }
 
-    private static String shellOnPort(Context ctx, int port, String command) {
+    private static byte[] signAdbToken(RSAPrivateKey priv, byte[] token) throws Exception {
+        byte[] payload = new byte[SHA1_DIGEST_INFO.length + token.length];
+        System.arraycopy(SHA1_DIGEST_INFO, 0, payload, 0, SHA1_DIGEST_INFO.length);
+        System.arraycopy(token, 0, payload, SHA1_DIGEST_INFO.length, token.length);
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, priv);
+        return cipher.doFinal(payload);
+    }
+
+    private static String shellOnPort(Context ctx, int port, String command) throws Exception {
         Socket socket = new Socket();
         try {
-            socket.connect(new InetSocketAddress("127.0.0.1", port), 2500);
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 1500);
             socket.setSoTimeout(6000);
             OutputStream out = socket.getOutputStream();
             DataInputStream in = new DataInputStream(socket.getInputStream());
@@ -77,15 +119,12 @@ public final class LocalAdb {
                     if (p.arg0 != 1) return null;
                     if (keys == null) keys = loadOrCreateKeys(ctx);
                     if (!signed) {
-                        Signature sig = Signature.getInstance("SHA1withRSA");
-                        sig.initSign(keys.first);
-                        sig.update(p.data);
-                        send(out, CMD_AUTH, AUTH_SIGNATURE, 0, sig.sign());
+                        send(out, CMD_AUTH, AUTH_SIGNATURE, 0, signAdbToken(keys.first, p.data));
                         signed = true;
                     } else {
                         String pub = adbPublicKey(keys.second) + " clusterpad@headunit\0";
                         send(out, CMD_AUTH, AUTH_RSAPUBLICKEY, 0, pub.getBytes(StandardCharsets.UTF_8));
-                        socket.setSoTimeout(20000);
+                        socket.setSoTimeout(15000);
                     }
                 } else if (p.cmd == CMD_CNXN) {
                     connected = true;
@@ -104,8 +143,7 @@ public final class LocalAdb {
                 }
                 if (p.cmd == CMD_CLSE) {
                     try { send(out, CMD_CLSE, 1, remoteId, new byte[0]); } catch (Throwable ignored) {}
-                    String s = bos.toString("UTF-8");
-                    return s;
+                    return bos.toString("UTF-8");
                 } else if (p.cmd == CMD_WRTE) {
                     bos.write(p.data);
                     try { send(out, CMD_OKAY, 1, p.arg0, new byte[0]); } catch (Throwable ignored) {}
@@ -113,8 +151,6 @@ public final class LocalAdb {
                     remoteId = p.arg0;
                 }
             }
-        } catch (Throwable ignored) {
-            return null;
         } finally {
             try { socket.close(); } catch (Throwable ignored) {}
         }

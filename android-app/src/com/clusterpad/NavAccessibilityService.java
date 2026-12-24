@@ -62,12 +62,16 @@ public class NavAccessibilityService extends AccessibilityService {
         return false;
     }
 
+    private static volatile boolean serviceConnected = false;
+    public static boolean isServiceConnected() { return serviceConnected; }
+
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
+        serviceConnected = true;
         logSafe("无障碍服务已连接");
         if (!periodicRunning) {
             periodicRunning = true;
-            ui.postDelayed(periodic, 2000);
+            ui.postDelayed(periodic, 1500);
         }
     }
 
@@ -175,6 +179,7 @@ public class NavAccessibilityService extends AccessibilityService {
     }
 
     @Override public void onDestroy() {
+        serviceConnected = false;
         periodicRunning = false;
         ui.removeCallbacks(periodic);
         foregroundNavPkg = null;

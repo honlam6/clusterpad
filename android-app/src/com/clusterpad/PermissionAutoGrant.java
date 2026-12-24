@@ -56,11 +56,101 @@ public final class PermissionAutoGrant {
         }
     }
 
+    public static boolean isWriteSecureGranted(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Human-readable status for the notification listener. */
     public static String notificationStatusLabel(Context ctx) {
         if (NavNotificationService.isListenerConnected()) return "已连接";
         if (isNotificationGranted(ctx)) return "已授权·未绑定";
         return "未授权";
+    }
+
+    /** Human-readable status for the accessibility navigation reader. */
+    public static String accessibilityStatusLabel(Context ctx) {
+        if (NavAccessibilityService.isServiceConnected()) return "已连接";
+        if (isAccessibilityGranted(ctx)) return "已授权·待连接";
+        return "未授权";
+    }
+
+    /** One-line ADB command users can paste in any PC/phone ADB tool to grant ALL permissions permanently. */
+    public static String adbGrantOneLiner() {
+        return "adb shell \"" + buildFullGrantShell() + "\"";
+    }
+
+    private static String buildFullGrantShell() {
+        return "pm grant com.clusterpad android.permission.WRITE_SECURE_SETTINGS 2>/dev/null; "
+                + "pm grant com.clusterpad android.permission.READ_EXTERNAL_STORAGE 2>/dev/null; "
+                + "pm grant com.clusterpad android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null; "
+                + "appops set com.clusterpad SYSTEM_ALERT_WINDOW allow 2>/dev/null; "
+                + "dumpsys deviceidle whitelist +com.clusterpad 2>/dev/null; "
+                + "cmd notification allow_listener " + NL_COMP + " 2>/dev/null; "
+                + "cur=$(settings get secure enabled_notification_listeners); "
+                + "[ \"$cur\" = \"null\" ] && cur=\"\"; "
+                + "case \":$cur:\" in *:" + NL_COMP + ":*) ;; *) "
+                + "if [ -n \"$cur\" ]; then cur=\"$cur:" + NL_COMP + "\"; else cur=\"" + NL_COMP + "\"; fi; "
+                + "settings put secure enabled_notification_listeners \"$cur\";; esac; "
+                + "acc=$(settings get secure enabled_accessibility_services); "
+                + "[ \"$acc\" = \"null\" ] && acc=\"\"; "
+                + "case \":$acc:\" in *:" + A11Y_COMP + ":*) ;; *) "
+                + "if [ -n \"$acc\" ]; then acc=\"$acc:" + A11Y_COMP + "\"; else acc=\"" + A11Y_COMP + "\"; fi; "
+                + "settings put secure enabled_accessibility_services \"$acc\";; esac; "
+                + "settings put secure accessibility_enabled 1; "
+                + "echo PERM_DONE";
+    }
+
+    private static boolean tryDirectSecureWrite(Context app, boolean missingNl, boolean missingAcc) {
+        if (!isWriteSecureGranted(app)) return false;
+        try {
+            android.content.ContentResolver cr = app.getContentResolver();
+            if (missingNl) {
+                String cur = Settings.Secure.getString(cr, "enabled_notification_listeners");
+                if (cur == null || "null".equals(cur)) cur = "";
+                if (!cur.contains(NL_COMP)) {
+                    String next = cur.isEmpty() ? NL_COMP : (cur + ":" + NL_COMP);
+                    Settings.Secure.putString(cr, "enabled_notification_listeners", next);
+                }
+            }
+            if (missingAcc) {
+                String acc = Settings.Secure.getString(cr, "enabled_accessibility_services");
+                if (acc == null || "null".equals(acc)) acc = "";
+                if (!acc.contains(A11Y_COMP)) {
+                    String next = acc.isEmpty() ? A11Y_COMP : (acc + ":" + A11Y_COMP);
+                    Settings.Secure.putString(cr, "enabled_accessibility_services", next);
+                }
+                Settings.Secure.putInt(cr, "accessibility_enabled", 1);
+            }
+            return isNotificationGranted(app) && isAccessibilityGranted(app);
+        } catch (Throwable t) {
+            AppLog.log(app, "PERM", "直接写 Secure 设置失败: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static String trySuShell(String cmd) {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            byte[] buf = new byte[512];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            p.waitFor();
+            String s = bos.toString("UTF-8");
+            return s.contains("PERM_DONE") ? s : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+        }
     }
 
     /** Open notification listener settings with fallbacks for stripped OEM head-unit ROMs. */
@@ -79,7 +169,7 @@ public final class PermissionAutoGrant {
                 return "已打开：" + labels[i];
             } catch (Throwable ignored) {}
         }
-        return "系统屏蔽了设置页，请从车机应用管家手动开启通知权限";
+        return "系统屏蔽了设置页，请使用「复制 ADB 全权命令」一键授权";
     }
 
     /** Throttled background check called from services/onCreate. */
@@ -93,13 +183,10 @@ public final class PermissionAutoGrant {
     public static void ensureNow(Context ctx, Callback cb) {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext();
-        boolean nlOk = isNotificationGranted(app);
-        if (nlOk && !NavNotificationService.isListenerConnected()) {
+        if (isNotificationGranted(app) && !NavNotificationService.isListenerConnected()) {
             try {
                 NotificationListenerService.requestRebind(new ComponentName(app, NavNotificationService.class));
                 AppLog.log(app, "PERM", "已授权但未绑定，主动调用 requestRebind");
-                post(cb, true, "通知监听已授权，已请求系统重新绑定，请稍候 2 秒…");
-                return;
             } catch (Throwable t) {
                 AppLog.log(app, "PERM", "requestRebind 失败: " + t.getMessage());
             }
@@ -126,6 +213,7 @@ public final class PermissionAutoGrant {
                 boolean missingNl = !isNotificationGranted(app);
                 boolean missingAcc = !isAccessibilityGranted(app);
                 boolean missingStorage = !isStorageGranted(app);
+                boolean missingSecure = !isWriteSecureGranted(app);
                 if (!missingNl && !missingAcc && !missingStorage) {
                     if (!NavNotificationService.isListenerConnected()) {
                         try {
@@ -133,40 +221,51 @@ public final class PermissionAutoGrant {
                                     new ComponentName(app, NavNotificationService.class));
                         } catch (Throwable ignored) {}
                     }
-                    post(cb, true, "全部权限已授权（通知监听" + (NavNotificationService.isListenerConnected() ? "已连接" : "重绑中") + "）");
+                    post(cb, true, "全部权限已授权（通知:" + notificationStatusLabel(app)
+                            + " · 无障碍:" + accessibilityStatusLabel(app) + "）");
                     return;
                 }
-                StringBuilder sh = new StringBuilder();
-                if (missingNl) {
-                    sh.append("cur=$(settings get secure enabled_notification_listeners); ")
-                      .append("[ \"$cur\" = \"null\" ] && cur=\"\"; ")
-                      .append("case \":$cur:\" in *\":").append(NL_COMP).append(":\"*) ;; *) ")
-                      .append("if [ -n \"$cur\" ]; then cur=\"$cur:").append(NL_COMP).append("\"; else cur=\"").append(NL_COMP).append("\"; fi; ")
-                      .append("settings put secure enabled_notification_listeners \"$cur\";; esac; ");
+
+                // Tier 1: Direct Settings.Secure write if WRITE_SECURE_SETTINGS was granted once
+                if ((missingNl || missingAcc) && tryDirectSecureWrite(app, missingNl, missingAcc)) {
+                    AppLog.log(app, "PERM", "通过 WRITE_SECURE_SETTINGS 直接自愈通知监听+无障碍成功");
+                    try {
+                        NotificationListenerService.requestRebind(
+                                new ComponentName(app, NavNotificationService.class));
+                    } catch (Throwable ignored) {}
+                    post(cb, true, "已通过永久安全权限自动开启通知监听+无障碍！");
+                    return;
                 }
-                if (missingAcc) {
-                    sh.append("cur=$(settings get secure enabled_accessibility_services); ")
-                      .append("[ \"$cur\" = \"null\" ] && cur=\"\"; ")
-                      .append("case \":$cur:\" in *\":").append(A11Y_COMP).append(":\"*) ;; *) ")
-                      .append("if [ -n \"$cur\" ]; then cur=\"$cur:").append(A11Y_COMP).append("\"; else cur=\"").append(A11Y_COMP).append("\"; fi; ")
-                      .append("settings put secure enabled_accessibility_services \"$cur\"; ")
-                      .append("settings put secure accessibility_enabled 1;; esac; ");
+
+                String sh = buildFullGrantShell();
+
+                // Tier 2: Root su fallback
+                String suOut = trySuShell(sh);
+                if (suOut != null) {
+                    AppLog.log(app, "PERM", "通过 su 暴力授权全部权限成功");
+                    try {
+                        NotificationListenerService.requestRebind(
+                                new ComponentName(app, NavNotificationService.class));
+                    } catch (Throwable ignored) {}
+                    post(cb, true, "已通过 root(su) 一键开启通知+无障碍+全部权限！");
+                    return;
                 }
-                if (missingStorage) {
-                    sh.append("pm grant com.clusterpad android.permission.READ_EXTERNAL_STORAGE 2>/dev/null; ");
-                }
-                sh.append("echo PERM_DONE");
-                AppLog.log(app, "PERM", "权限缺失，尝试本地 ADB 自动补授权");
-                String out = LocalAdb.shell(app, sh.toString());
-                AppLog.log(app, "PERM", "本地 ADB 授权结果: " + (out == null ? "无连接/未授权" : out.trim()));
+
+                // Tier 3: Fixed loopback ADB (127.0.0.1:service.adb.tcp.port / 5555 / 5557 / 5556 / 5558)
+                AppLog.log(app, "PERM", "权限缺失(nl=" + !missingNl + " acc=" + !missingAcc
+                        + " sec=" + !missingSecure + ")，尝试本地 ADB 暴力授权");
+                String out = LocalAdb.shell(app, sh);
+                AppLog.log(app, "PERM", "本地 ADB 授权结果(" + LocalAdb.getLastDetail() + "): "
+                        + (out == null ? "失败" : out.trim()));
                 if (out != null && out.contains("PERM_DONE")) {
                     try {
                         NotificationListenerService.requestRebind(
                                 new ComponentName(app, NavNotificationService.class));
                     } catch (Throwable ignored) {}
-                    post(cb, true, "ADB 自动授权完成，正在重新绑定通知监听…");
+                    post(cb, true, "本地 ADB 一键授权完成（含通知监听+无障碍+永久自愈权限）！");
                 } else {
-                    post(cb, false, "车机本地 ADB 未开启(5555/5557)，请在应用管家或设置页手动开启通知监听");
+                    post(cb, false, "本地 TCP ADB 未开启(" + LocalAdb.getLastDetail()
+                            + ")；请点「复制 ADB 全权命令」用外部 ADB 执行一次即可永久自愈");
                 }
             } catch (Throwable t) {
                 AppLog.log(app, "PERM", "自动授权异常: " + t.getMessage());

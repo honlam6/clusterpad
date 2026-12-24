@@ -150,6 +150,7 @@ public class ClusterBridgeService extends Service {
 
                 syncDate(sender, false);
                 NavController.checkTimeout(ClusterBridgeService.this);
+                NavController.probeAmapAuto(ClusterBridgeService.this);
                 DynInfo.tick(ClusterBridgeService.this);
                 checkNotificationListener();
             } catch (Throwable t) {

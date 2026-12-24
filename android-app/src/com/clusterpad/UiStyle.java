@@ -46,6 +46,60 @@ public final class UiStyle {
     public static List<byte[]> lyricStyleFrames(Context ctx) {
         List<byte[]> f = new ArrayList<>();
         int cur = lyricFont(ctx), side = lyricSideFont(ctx), far = lyricFarFont(ctx);
+        boolean five = lyricLines(ctx) == 5;
+
+        // Dynamically compute non-clipping label heights & Y positions so large fonts
+        // NEVER clip the top of the next line (even without manually dragging geometry).
+        int hCur = Math.round(cur * 1.48f) + 8;
+        int hSide = Math.round(side * 1.48f) + 6;
+        int hFar = Math.round(far * 1.48f) + 6;
+        int gap = 4;
+        if (five) {
+            int total = hFar * 2 + hSide * 2 + hCur + gap * 4;
+            if (total > 186) {
+                gap = 2;
+                int excess = (hFar * 2 + hSide * 2 + hCur + gap * 4) - 186;
+                int trimFar = Math.min(Math.max(0, hFar - (far + 6)), (excess + 3) / 4);
+                hFar -= trimFar;
+                excess -= trimFar * 2;
+                if (excess > 0) {
+                    int trimSide = Math.min(Math.max(0, hSide - (side + 6)), (excess + 1) / 2);
+                    hSide -= trimSide;
+                    excess -= trimSide * 2;
+                }
+                if (excess > 0) {
+                    int trimCur = Math.min(Math.max(0, hCur - (cur + 10)), excess);
+                    hCur -= trimCur;
+                }
+            }
+        }
+        int y4 = 0;
+        int y1 = five ? (y4 + hFar + gap) : 0;
+        int y2 = y1 + hSide + gap;
+        int y3 = y2 + hCur + gap;
+        int y5 = y3 + hSide + gap;
+        int boxH = five ? (y5 + hFar + 2) : (y3 + hSide + 2);
+        int boxY = Math.max(146, Math.min(176, 336 - boxH));
+
+        if (geometryIsDefault(ctx, Protocol.ID_LYRIC_BOX)) {
+            f.add(Protocol.setGeometry(Protocol.ID_LYRIC_BOX, 340, boxY, 600, boxH));
+        }
+        if (geometryIsDefault(ctx, Protocol.ID_LYRIC4)) {
+            f.add(Protocol.setGeometry(Protocol.ID_LYRIC4, 10, y4, 580, hFar));
+        }
+        if (geometryIsDefault(ctx, Protocol.ID_LYRIC1)) {
+            f.add(Protocol.setGeometry(Protocol.ID_LYRIC1, 10, y1, 580, hSide));
+        }
+        if (geometryIsDefault(ctx, Protocol.ID_LYRIC2)) {
+            f.add(Protocol.setGeometry(Protocol.ID_LYRIC2, 4, y2, 592, hCur));
+        }
+        if (geometryIsDefault(ctx, Protocol.ID_LYRIC3)) {
+            f.add(Protocol.setGeometry(Protocol.ID_LYRIC3, 10, y3, 580, hSide));
+        }
+        if (geometryIsDefault(ctx, Protocol.ID_LYRIC5)) {
+            f.add(Protocol.setGeometry(Protocol.ID_LYRIC5, 10, y5, 580, hFar));
+        }
+
         f.add(Protocol.setStyle(Protocol.ID_LYRIC2, "font_size", String.valueOf(cur)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC1, "font_size", String.valueOf(side)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC3, "font_size", String.valueOf(side)));
@@ -54,7 +108,6 @@ public final class UiStyle {
         // Always hide duplicate bold underlayer so two lines can never overlap on the cluster
         f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
         f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
-        boolean five = lyricLines(ctx) == 5;
         f.add(Protocol.setVisible(Protocol.ID_LYRIC4, five));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC5, five));
         if (!five) {
@@ -135,15 +188,15 @@ public final class UiStyle {
             {182, 14, 186, 28},    // nav_road
             {70, 46, 175, 22},     // nav_remain
             {248, 46, 120, 22},    // nav_eta
-            {10, 24, 540, 26},     // lyric_1
-            {4, 52, 552, 42},      // lyric_2
-            {10, 96, 540, 26},     // lyric_3
+            {10, 28, 580, 32},     // lyric_1
+            {4, 62, 592, 52},      // lyric_2
+            {10, 116, 580, 32},    // lyric_3
             {450, 94, 380, 76},    // nav_card
             {0, 0, 1280, 480},     // driving background
             {14, 15, 46, 46},      // nav_icon
-            {360, 170, 560, 152},  // lyric_box
-            {10, 0, 540, 22},      // lyric_4
-            {10, 124, 540, 22},    // lyric_5
+            {340, 162, 600, 180},  // lyric_box
+            {10, 0, 580, 26},      // lyric_4
+            {10, 150, 580, 26},    // lyric_5
             {450, 6, 380, 42},     // dyn label 1 = traffic-light countdown (DynInfo)
             {840, 6, 240, 42},     // dyn label 2 = speed limit / current speed (DynInfo)
             {40, 140, 300, 32},    // dyn label 3

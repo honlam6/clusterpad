@@ -212,17 +212,17 @@ def build_ui(fw):
     # Borderless 5-line player-style floating lyric area over the open sky center.
     # ID 6/7/8 = prev/cur/next; ID 13/14 = prev2/next2; ID 23 (custom_lyric_2b) is kept
     # hidden to preserve widget count/IDs while eliminating duplicate-label text overlap.
-    lyric_2b = label("custom_lyric_2b", 4, 52, 552, 42, "", 26, "#FFFFFF", "center")
+    lyric_2b = label("custom_lyric_2b", 4, 62, 592, 52, "", 26, "#FFFFFF", "center")
     lyric_2b.props = [(k, "false" if k == "visible" else v) for k, v in lyric_2b.props]
     lyric_children = [
-        label("custom_lyric_4", 10, 0, 540, 22, "", 14, "#8FA6C0", "center"),
-        label("custom_lyric_1", 10, 24, 540, 26, "", 17, "#9CC2EC", "center"),
+        label("custom_lyric_4", 10, 0, 580, 26, "", 14, "#8FA6C0", "center"),
+        label("custom_lyric_1", 10, 28, 580, 32, "", 17, "#9CC2EC", "center"),
         lyric_2b,
-        label("custom_lyric_2", 4, 52, 552, 42, "", 26, "#FFFFFF", "center"),
-        label("custom_lyric_3", 10, 96, 540, 26, "", 17, "#9CC2EC", "center"),
-        label("custom_lyric_5", 10, 124, 540, 22, "", 14, "#8FA6C0", "center"),
+        label("custom_lyric_2", 4, 62, 592, 52, "", 26, "#FFFFFF", "center"),
+        label("custom_lyric_3", 10, 116, 580, 32, "", 17, "#9CC2EC", "center"),
+        label("custom_lyric_5", 10, 150, 580, 26, "", 14, "#8FA6C0", "center"),
     ]
-    lyric_box = mk("view", 360, 170, 560, 152, {
+    lyric_box = mk("view", 340, 162, 600, 180, {
         "name": "custom_lyric_box",
         "visible": "false",
     }, lyric_children)

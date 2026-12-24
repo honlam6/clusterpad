@@ -422,24 +422,24 @@ public class NavController {
             }
             return;
         }
-        boolean hasGuideFields = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME").length() > 0
-                || strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME").length() > 0
-                || intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON") >= 0
-                || intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS") >= 0
-                || intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS") >= 0;
+        boolean hasGuideFields = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME", "EXTRA_NEXT_ROAD_NAME").length() > 0
+                || strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME", "EXTRA_CUR_ROAD_NAME").length() > 0
+                || intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON", "EXTRA_ICON") >= 0
+                || intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "EXTRA_SEG_REMAIN_DIS") >= 0
+                || intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS", "EXTRA_ROUTE_REMAIN_DIS") >= 0;
         if (type != 10001 && type != -1 && !hasGuideFields) return;
 
-        String nextRoad = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME");
+        String nextRoad = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME", "EXTRA_NEXT_ROAD_NAME");
         if (nextRoad.isEmpty()) nextRoad = strExtra(intent, dj, "EXIT_NAME_INFO", "KEY_EXIT_NAME_INFO");
-        String curRoad = strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME");
-        int icon = intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON");
-        int segDis = intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "NEXT_SEG_REMAIN_DIS");
+        String curRoad = strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME", "EXTRA_CUR_ROAD_NAME");
+        int icon = intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON", "EXTRA_ICON");
+        int segDis = intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "EXTRA_SEG_REMAIN_DIS", "NEXT_SEG_REMAIN_DIS");
         if (segDis < 0) segDis = leadingInt(strExtra(intent, dj, "SEG_REMAIN_DIS_AUTO", "KEY_SEG_REMAIN_DIS_AUTO"));
-        int routeDis = intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS");
+        int routeDis = intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS", "EXTRA_ROUTE_REMAIN_DIS");
         if (routeDis < 0) routeDis = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_DIS_AUTO", "KEY_ROUTE_REMAIN_DIS_AUTO"));
-        int routeTime = intExtra(intent, dj, -1, "ROUTE_REMAIN_TIME", "KEY_ROUTE_REMAIN_TIME");
+        int routeTime = intExtra(intent, dj, -1, "ROUTE_REMAIN_TIME", "KEY_ROUTE_REMAIN_TIME", "EXTRA_ROUTE_REMAIN_TIME");
         if (routeTime < 0) routeTime = leadingDurationSeconds(strExtra(intent, dj, "ROUTE_REMAIN_TIME_AUTO", "KEY_ROUTE_REMAIN_TIME_AUTO"));
-        String etaText = strExtra(intent, dj, "ETA_TEXT", "KEY_ETA_TEXT");
+        String etaText = strExtra(intent, dj, "ETA_TEXT", "KEY_ETA_TEXT", "EXTRA_ETA_TEXT");
         int limit = intExtra(intent, dj, 0, "LIMITED_SPEED", "KEY_LIMITED_SPEED", "LIMIT_SPEED");
         int curSpeed = intExtra(intent, dj, -1, "CUR_SPEED", "KEY_CUR_SPEED");
         if (limit > 0 || curSpeed > 0) DynInfo.updateSpeed(ctx, limit, curSpeed);
@@ -758,6 +758,25 @@ public class NavController {
             }
         }
         return best == null ? "NavTurn_Straight" : best;
+    }
+
+    private static volatile long lastAmapProbeAt = 0;
+
+    /** Prompt Amap Auto (com.autonavi.amapauto) to emit guide info via standard RECV broadcast. */
+    public static void probeAmapAuto(Context ctx) {
+        if (ctx == null || cardVisible) return;
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastAmapProbeAt < 20_000L) return;
+        lastAmapProbeAt = now;
+        try {
+            Intent req = new Intent("AUTONAVI_STANDARD_BROADCAST_RECV");
+            req.putExtra("KEY_TYPE", 10064);
+            req.putExtra("SOURCE_APP", "ClusterPad");
+            req.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            ctx.sendBroadcast(req);
+        } catch (Throwable ignored) {}
     }
 
     public static void checkTimeout(Context ctx) {

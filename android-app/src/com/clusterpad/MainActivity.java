@@ -103,7 +103,7 @@ public class MainActivity extends Activity {
     private File lastZip;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
-    private static final int BUNDLE_BASE_VER = 17;
+    private static final int BUNDLE_BASE_VER = 18;
 
     private final AmapNavReceiver activityAmapReceiver = new AmapNavReceiver();
 
@@ -707,18 +707,24 @@ public class MainActivity extends Activity {
         addFull(l, buildDayNightPicker());
 
         LinearLayout rnotif = row();
-        addRow(rnotif, button("一键授权/重绑通知监听", () -> {
+        addRow(rnotif, button("ADB 一键暴力授权", () -> {
             PermissionAutoGrant.ensureNow(this, (ok, msg) -> {
                 toast(msg);
                 log("权限: " + msg);
                 refreshHealth();
             });
-        }), 0.52f);
-        addRow(rnotif, button("打开权限设置", () -> {
-            String res = PermissionAutoGrant.openNotificationSettings(this);
-            toast(res);
-            log("权限: " + res);
-        }), 0.48f);
+        }), 0.50f);
+        addRow(rnotif, button("复制 ADB 全权命令", () -> {
+            String cmd = PermissionAutoGrant.adbGrantOneLiner();
+            try {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("clusterpad_adb", cmd));
+                toast("已复制 ADB 全权命令（执行一次即可永久开启通知+无障碍+自愈权限）");
+            } catch (Exception e) {
+                toast("复制失败: " + e.getMessage());
+            }
+            log("ADB 全权命令已复制");
+        }), 0.50f);
         addFull(l, rnotif);
 
         addFull(l, note("手动同步（只发送真实数据，不预设任何导航/歌词示例）："));
@@ -1492,10 +1498,11 @@ public class MainActivity extends Activity {
         if (tvHealth == null) return;
         ReverseChannel rev = ReverseChannel.get();
         String nl = PermissionAutoGrant.notificationStatusLabel(this);
+        String acc = PermissionAutoGrant.accessibilityStatusLabel(this);
         String rej = rev.getLastRejectedPeer();
         String mode = rev.isPrimaryReady() ? "主:10004" : (rev.isPreferReverse() ? "主:10003(等10004心跳)" : "主:10003");
         if (sender == null) {
-            tvHealth.setText("链路统计：未初始化 · " + mode + " · 通知:" + nl);
+            tvHealth.setText("链路统计：未初始化 · " + mode + " · 通知:" + nl + " · 无障碍:" + acc);
             return;
         }
         StringBuilder sb = new StringBuilder();
@@ -1506,7 +1513,8 @@ public class MainActivity extends Activity {
           .append(" · 反向:").append(rev.isActive()
                 ? ("在线(b" + rev.getConnBeats() + " tx" + rev.getConnTxBytes() + " rx" + rev.getConnRxBytes() + ")")
                 : "离线")
-          .append(" · 通知:").append(nl);
+          .append(" · 通知:").append(nl)
+          .append(" · 无障碍:").append(acc);
         if (!rej.isEmpty()) sb.append(" · 拒连:").append(rej);
         if (!rev.isPrimaryReady() && !sender.isConnected() && !sender.getLastError().isEmpty()) {
             sb.append(" · 10003:").append(sender.getLastError());
