@@ -121,7 +121,7 @@ apply_geom:
     rsb     r3, r3, #0
     cmp     r2, r3
     movlt   r2, r3
-    strh    r2, [r0, #0x10]
+    str     r2, [r0]                /* widget->x (int32_t @ +0x00, verified 0x201573f4) */
 ag_y:
     ldrsh   r2, [r1, #2]
     cmn     r2, #1
@@ -132,7 +132,7 @@ ag_y:
     rsb     r3, r3, #0
     cmp     r2, r3
     movlt   r2, r3
-    strh    r2, [r0, #0x14]
+    str     r2, [r0, #4]            /* widget->y (int32_t @ +0x04) */
 ag_w:
     ldrsh   r2, [r1, #4]
     cmp     r2, #0
@@ -140,7 +140,7 @@ ag_w:
     ldr     r3, =MAX_STREAM_W
     cmp     r2, r3
     movgt   r2, r3
-    strh    r2, [r0, #8]
+    str     r2, [r0, #8]            /* widget->w (int32_t @ +0x08) */
 ag_h:
     ldrsh   r2, [r1, #6]
     cmp     r2, #0
@@ -148,7 +148,7 @@ ag_h:
     ldr     r3, =MAX_STREAM_H
     cmp     r2, r3
     movgt   r2, r3
-    strh    r2, [r0, #0xc]
+    str     r2, [r0, #0xc]          /* widget->h (int32_t @ +0x0c) */
 ag_done:
     pop     {r4, pc}
 

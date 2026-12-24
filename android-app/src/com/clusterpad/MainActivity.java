@@ -103,7 +103,7 @@ public class MainActivity extends Activity {
     private File lastZip;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
-    private static final int BUNDLE_BASE_VER = 18;
+    private static final int BUNDLE_BASE_VER = 19;
 
     private final AmapNavReceiver activityAmapReceiver = new AmapNavReceiver();
 

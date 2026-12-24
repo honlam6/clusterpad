@@ -218,6 +218,14 @@ public class NavNotificationService extends NotificationListenerService {
         } catch (Exception e) {
             slog("init MediaSessionManager 失败: " + e.getMessage());
         }
+        try {
+            StatusBarNotification[] active = getActiveNotifications();
+            if (active != null) {
+                for (StatusBarNotification sbn : active) {
+                    if (isNavNotification(sbn)) onNotificationPosted(sbn);
+                }
+            }
+        } catch (Throwable ignored) {}
         if (!ticking) {
             ticking = true;
             tickCount = 0;
@@ -856,7 +864,12 @@ public class NavNotificationService extends NotificationListenerService {
     // ------------------------------------------------------------ universal navigation notifications
     private static boolean isNavNotification(StatusBarNotification sbn) {
         if (sbn == null) return false;
-        if (NAV_PKGS.contains(sbn.getPackageName())) return true;
+        String pkg = sbn.getPackageName();
+        if (pkg != null) {
+            if (NAV_PKGS.contains(pkg)) return true;
+            String low = pkg.toLowerCase(Locale.ROOT);
+            if (low.contains("autonavi") || low.contains("amap") || low.contains("psmap") || low.contains("naviauto")) return true;
+        }
         Notification n = sbn.getNotification();
         return n != null && Notification.CATEGORY_NAVIGATION.equals(n.category);
     }

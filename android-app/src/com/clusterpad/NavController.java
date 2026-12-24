@@ -115,8 +115,8 @@ public class NavController {
     }
 
     private static JSONObject parseDataJson(Intent i) {
-        String raw = strExtra(i, null, "DATA_JSON", "KEY_DATA_JSON");
-        if (raw.isEmpty()) return null;
+        String raw = strExtra(i, null, "DATA_JSON", "KEY_DATA_JSON", "EXTRA_DATA", "DATA");
+        if (raw.isEmpty() || !raw.startsWith("{")) return null;
         try { return new JSONObject(raw); } catch (Throwable ignored) { return null; }
     }
 

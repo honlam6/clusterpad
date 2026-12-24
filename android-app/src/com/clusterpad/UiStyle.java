@@ -28,11 +28,12 @@ public final class UiStyle {
     }
 
     public static int lyricSideFont(Context ctx) {
-        return clamp(Math.round(lyricFont(ctx) * 0.65f), 12, 28);
+        // Cap side font <= 20px so it never clips inside 26px/32px labels even when cur font is large
+        return clamp(Math.round(lyricFont(ctx) * 0.58f), 12, 20);
     }
 
     public static int lyricFarFont(Context ctx) {
-        return clamp(Math.round(lyricFont(ctx) * 0.52f), 10, 22);
+        return clamp(Math.round(lyricFont(ctx) * 0.46f), 10, 17);
     }
 
     public static int lyricLines(Context ctx) {
@@ -48,58 +49,9 @@ public final class UiStyle {
         int cur = lyricFont(ctx), side = lyricSideFont(ctx), far = lyricFarFont(ctx);
         boolean five = lyricLines(ctx) == 5;
 
-        // Dynamically compute non-clipping label heights & Y positions so large fonts
-        // NEVER clip the top of the next line (even without manually dragging geometry).
-        int hCur = Math.round(cur * 1.48f) + 8;
-        int hSide = Math.round(side * 1.48f) + 6;
-        int hFar = Math.round(far * 1.48f) + 6;
-        int gap = 4;
-        if (five) {
-            int total = hFar * 2 + hSide * 2 + hCur + gap * 4;
-            if (total > 186) {
-                gap = 2;
-                int excess = (hFar * 2 + hSide * 2 + hCur + gap * 4) - 186;
-                int trimFar = Math.min(Math.max(0, hFar - (far + 6)), (excess + 3) / 4);
-                hFar -= trimFar;
-                excess -= trimFar * 2;
-                if (excess > 0) {
-                    int trimSide = Math.min(Math.max(0, hSide - (side + 6)), (excess + 1) / 2);
-                    hSide -= trimSide;
-                    excess -= trimSide * 2;
-                }
-                if (excess > 0) {
-                    int trimCur = Math.min(Math.max(0, hCur - (cur + 10)), excess);
-                    hCur -= trimCur;
-                }
-            }
-        }
-        int y4 = 0;
-        int y1 = five ? (y4 + hFar + gap) : 0;
-        int y2 = y1 + hSide + gap;
-        int y3 = y2 + hCur + gap;
-        int y5 = y3 + hSide + gap;
-        int boxH = five ? (y5 + hFar + 2) : (y3 + hSide + 2);
-        int boxY = Math.max(146, Math.min(176, 336 - boxH));
-
-        if (geometryIsDefault(ctx, Protocol.ID_LYRIC_BOX)) {
-            f.add(Protocol.setGeometry(Protocol.ID_LYRIC_BOX, 340, boxY, 600, boxH));
-        }
-        if (geometryIsDefault(ctx, Protocol.ID_LYRIC4)) {
-            f.add(Protocol.setGeometry(Protocol.ID_LYRIC4, 10, y4, 580, hFar));
-        }
-        if (geometryIsDefault(ctx, Protocol.ID_LYRIC1)) {
-            f.add(Protocol.setGeometry(Protocol.ID_LYRIC1, 10, y1, 580, hSide));
-        }
-        if (geometryIsDefault(ctx, Protocol.ID_LYRIC2)) {
-            f.add(Protocol.setGeometry(Protocol.ID_LYRIC2, 4, y2, 592, hCur));
-        }
-        if (geometryIsDefault(ctx, Protocol.ID_LYRIC3)) {
-            f.add(Protocol.setGeometry(Protocol.ID_LYRIC3, 10, y3, 580, hSide));
-        }
-        if (geometryIsDefault(ctx, Protocol.ID_LYRIC5)) {
-            f.add(Protocol.setGeometry(Protocol.ID_LYRIC5, 10, y5, 580, hFar));
-        }
-
+        // NOTE: Do NOT emit automatic subtype 8 (setGeometry) frames here — older firmware
+        // builds had wrong widget_t offsets in apply_geom (+0x10/+0x14) that corrupted
+        // widget->name. Firmware v2.15+ fixes apply_geom AND ships the 600x180 layout directly.
         f.add(Protocol.setStyle(Protocol.ID_LYRIC2, "font_size", String.valueOf(cur)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC1, "font_size", String.valueOf(side)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC3, "font_size", String.valueOf(side)));

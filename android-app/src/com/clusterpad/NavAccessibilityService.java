@@ -131,10 +131,29 @@ public class NavAccessibilityService extends AccessibilityService {
     private List<String> collectTexts(String pkg) {
         AccessibilityNodeInfo root = null;
         try {
-            root = getRootInActiveWindow();
-            if (root == null) return null;
-            CharSequence rp = root.getPackageName();
-            if (rp == null || !pkg.equals(rp.toString())) return null;
+            // Prefer getWindows() so split-screen / LingOS desktop-embedded map windows are found
+            try {
+                List<android.view.accessibility.AccessibilityWindowInfo> wins = getWindows();
+                if (wins != null) {
+                    for (android.view.accessibility.AccessibilityWindowInfo w : wins) {
+                        if (w == null) continue;
+                        AccessibilityNodeInfo r = w.getRoot();
+                        if (r == null) continue;
+                        CharSequence rp = r.getPackageName();
+                        if (rp != null && (pkg.equals(rp.toString()) || isNavPackage(rp.toString()))) {
+                            root = r;
+                            break;
+                        }
+                        try { r.recycle(); } catch (Throwable ignored) {}
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (root == null) {
+                root = getRootInActiveWindow();
+                if (root == null) return null;
+                CharSequence rp = root.getPackageName();
+                if (rp == null || (!pkg.equals(rp.toString()) && !isNavPackage(rp.toString()))) return null;
+            }
             ArrayList<String> out = new ArrayList<>();
             ArrayDeque<Object[]> stack = new ArrayDeque<>();
             stack.addLast(new Object[]{root, 0});
