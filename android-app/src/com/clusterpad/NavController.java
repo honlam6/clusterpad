@@ -700,6 +700,8 @@ public class NavController {
         AppLog.log(ctx, "NAV", "通用通知导航: icon=" + icon + " dist=" + turnDist + " road=" + road);
     }
 
+    private static volatile long lastNavForceAt = 0;
+
     private static void pushNavCard(Context ctx, String iconRes, String turn,
                                     String road, String remain, String eta) {
         ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
@@ -717,7 +719,14 @@ public class NavController {
         f.add(Protocol.setText(Protocol.ID_NAV_REMAIN, remain));
         f.add(Protocol.setText(Protocol.ID_NAV_ETA, eta));
         f.add(Protocol.setVisible(Protocol.ID_NAV_CARD, true));
-        Protocol.fromPrefs(ctx).sendAll(f);
+        long now = SystemClock.elapsedRealtime();
+        boolean force = !cardVisible || (now - lastNavForceAt >= 15_000L);
+        if (force) {
+            lastNavForceAt = now;
+            Protocol.fromPrefs(ctx).sendAllForce(f);
+        } else {
+            Protocol.fromPrefs(ctx).sendAll(f);
+        }
     }
 
     private static String inferIconFromText(String s) {

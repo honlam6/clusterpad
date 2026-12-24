@@ -162,19 +162,19 @@ def build_ui(fw):
     # Brake lamps were tuned earlier and verified on the car; tail/turn lamps sat a
     # touch high, so tail gets +4 more and the turn lamps get their first alignment.
     light_shifts = {
-        "NomCarBrakeL": (0, 8),
-        "NomCarBrakeR": (2, 9),
-        "NomCarBrakeR_RO": (2, 9),
+        "NomCarBrakeL": (0, 10),
+        "NomCarBrakeR": (2, 10),
+        "NomCarBrakeR_RO": (2, 10),
         "NomCarPosition_DoorClose": (0, 14),
         "NomCarPositionL_DoorOpen": (-3, 14),
         "NomCarPositionR_DoorOpen": (0, 14),
         "NomCarPositionM_DoorOpen": (0, 14),
-        "NomCarTurnLeft": (0, 8),
-        "NomCarTurnLeft_DoorOpen": (-2, 8),
-        "NomCarTurnRight_FCRC": (2, 8),
-        "NomCarTurnRight_FCRO": (2, 8),
-        "NomCarTurnRight_FORC": (-2, 8),
-        "NomCarTurnRight_FORO": (-2, 8),
+        "NomCarTurnLeft": (-2, 11),
+        "NomCarTurnLeft_DoorOpen": (-2, 11),
+        "NomCarTurnRight_FCRC": (2, 11),
+        "NomCarTurnRight_FCRO": (1, 11),
+        "NomCarTurnRight_FORC": (1, 11),
+        "NomCarTurnRight_FORO": (1, 11),
         "NomCarHighBeam": (0, -6),
     }
     for n in repack.walk(root):
@@ -210,17 +210,19 @@ def build_ui(fw):
     }, nav_children)
 
     # Borderless 5-line player-style floating lyric area over the open sky center.
-    # ID 6/7/8 = prev/cur/next; ID 13/14 = prev2/next2; ID 23 = 1px-offset bold
-    # underlayer for the current line (mirrors lyric_2, drawn beneath it).
+    # ID 6/7/8 = prev/cur/next; ID 13/14 = prev2/next2; ID 23 (custom_lyric_2b) is kept
+    # hidden to preserve widget count/IDs while eliminating duplicate-label text overlap.
+    lyric_2b = label("custom_lyric_2b", 4, 52, 552, 42, "", 26, "#FFFFFF", "center")
+    lyric_2b.props = [(k, "false" if k == "visible" else v) for k, v in lyric_2b.props]
     lyric_children = [
-        label("custom_lyric_4", 20, 2, 440, 20, "", 14, "#8FA6C0", "center"),
-        label("custom_lyric_1", 8, 20, 464, 26, "", 16, "#9CC2EC", "center"),
-        label("custom_lyric_2b", 5, 45, 470, 40, "", 28, "#FFFFFF", "center"),
-        label("custom_lyric_2", 4, 44, 472, 40, "", 28, "#FFFFFF", "center"),
-        label("custom_lyric_3", 8, 84, 464, 28, "", 18, "#9CC2EC", "center"),
-        label("custom_lyric_5", 20, 110, 440, 20, "", 14, "#8FA6C0", "center"),
+        label("custom_lyric_4", 10, 0, 540, 22, "", 14, "#8FA6C0", "center"),
+        label("custom_lyric_1", 10, 24, 540, 26, "", 17, "#9CC2EC", "center"),
+        lyric_2b,
+        label("custom_lyric_2", 4, 52, 552, 42, "", 26, "#FFFFFF", "center"),
+        label("custom_lyric_3", 10, 96, 540, 26, "", 17, "#9CC2EC", "center"),
+        label("custom_lyric_5", 10, 124, 540, 22, "", 14, "#8FA6C0", "center"),
     ]
-    lyric_box = mk("view", 400, 176, 480, 132, {
+    lyric_box = mk("view", 360, 170, 560, 152, {
         "name": "custom_lyric_box",
         "visible": "false",
     }, lyric_children)

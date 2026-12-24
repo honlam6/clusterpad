@@ -220,14 +220,35 @@ public class PsmapAidlBridge {
         }
     }
 
+    private static int optIntFlex(JSONObject obj, int def, String... keys) {
+        for (String k : keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue;
+            Object v = obj.opt(k);
+            if (v instanceof Number) return ((Number) v).intValue();
+            if (v instanceof String) {
+                try { return Integer.parseInt(((String) v).trim()); } catch (Exception ignored) {}
+            }
+        }
+        return def;
+    }
+
+    private static String optStrFlex(JSONObject obj, String... keys) {
+        for (String k : keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue;
+            String s = obj.optString(k, "").trim();
+            if (!s.isEmpty() && !"null".equalsIgnoreCase(s)) return s;
+        }
+        return "";
+    }
+
     private void handleTbtJson(String json) {
         if (json == null || json.trim().isEmpty()) return;
         try {
             JSONObject obj = new JSONObject(json);
-            int distNext = obj.optInt("distanceNextRoad", -1);
-            String nextRoad = obj.optString("nextRouteName", "").trim();
-            int remainDist = obj.optInt("remainDist", -1);
-            int remainTime = obj.optInt("remainTime", -1);
+            int distNext = optIntFlex(obj, -1, "distanceNextRoad", "segRemainDis", "SEG_REMAIN_DIS", "nextDis");
+            String nextRoad = optStrFlex(obj, "nextRouteName", "nextRoadName", "NEXT_ROAD_NAME", "curRoadName");
+            int remainDist = optIntFlex(obj, -1, "remainDist", "routeRemainDis", "ROUTE_REMAIN_DIS");
+            int remainTime = optIntFlex(obj, -1, "remainTime", "routeRemainTime", "ROUTE_REMAIN_TIME");
             if (!json.equals(lastTbtLog)) {
                 lastTbtLog = json;
                 AppLog.log(ctx, "PSMAP", "TBT raw=" + json);

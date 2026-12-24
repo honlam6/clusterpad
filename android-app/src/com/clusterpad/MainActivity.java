@@ -103,7 +103,7 @@ public class MainActivity extends Activity {
     private File lastZip;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
-    private static final int BUNDLE_BASE_VER = 16;
+    private static final int BUNDLE_BASE_VER = 17;
 
     private final AmapNavReceiver activityAmapReceiver = new AmapNavReceiver();
 
@@ -757,9 +757,10 @@ public class MainActivity extends Activity {
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
-                sp.edit().putInt(UiStyle.KEY_LYRIC_FONT, UiStyle.lyricFont(MainActivity.this)).apply();
-                UiStyle.sendAll(MainActivity.this);
-                log("歌词字号: " + UiStyle.lyricFont(MainActivity.this) + "px");
+                int v = 16 + seekBar.getProgress();
+                sp.edit().putInt(UiStyle.KEY_LYRIC_FONT, v).apply();
+                UiStyle.sendLyricStyleForce(MainActivity.this);
+                log("歌词字号: " + v + "px");
             }
         });
         addRow(rlf, sbLyricFont, 0.58f);
@@ -782,9 +783,10 @@ public class MainActivity extends Activity {
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
-                sp.edit().putInt(UiStyle.KEY_NAV_FONT, UiStyle.navFont(MainActivity.this)).apply();
-                UiStyle.sendAll(MainActivity.this);
-                log("导航字号: " + UiStyle.navFont(MainActivity.this) + "px");
+                int v = 16 + seekBar.getProgress();
+                sp.edit().putInt(UiStyle.KEY_NAV_FONT, v).apply();
+                UiStyle.sendNavStyleForce(MainActivity.this);
+                log("导航字号: " + v + "px");
             }
         });
         addRow(rnf, sbNavFont, 0.58f);
@@ -806,9 +808,10 @@ public class MainActivity extends Activity {
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
-                sp.edit().putInt(UiStyle.KEY_LYRIC_OPACITY, 10 + sbLyricOpacity.getProgress()).apply();
-                if (sender != null) sender.sendAll(UiStyle.opacityFrames(MainActivity.this));
-                log("歌词透明度: " + UiStyle.lyricOpacity(MainActivity.this) + "%");
+                int v = 10 + sbLyricOpacity.getProgress();
+                sp.edit().putInt(UiStyle.KEY_LYRIC_OPACITY, v).apply();
+                if (sender != null) sender.sendAllForce(UiStyle.opacityFrames(MainActivity.this));
+                log("歌词透明度: " + v + "%");
             }
         });
         addRow(rop, sbLyricOpacity, 0.58f);
@@ -823,8 +826,8 @@ public class MainActivity extends Activity {
             if (loadingUi) return;
             sp.edit().putBoolean(UiStyle.KEY_LYRIC_FIVE, isChecked).apply();
             preview.setStyle(UiStyle.lyricFont(this), UiStyle.navFont(this), isChecked ? 5 : 3);
-            UiStyle.sendAll(this);
-            log("歌词行数: " + (isChecked ? 5 : 3));
+            UiStyle.sendLyricStyleForce(this);
+            log("歌词行数: " + (isChecked ? 5 : 3) + "（已实时下发）");
         });
         addFull(l, cbLyricLines);
 
@@ -1508,6 +1511,7 @@ public class MainActivity extends Activity {
         if (!rev.isPrimaryReady() && !sender.isConnected() && !sender.getLastError().isEmpty()) {
             sb.append(" · 10003:").append(sender.getLastError());
         }
+        sb.append("\n").append(NavController.sourceSummary());
         tvHealth.setText(sb.toString());
     }
 

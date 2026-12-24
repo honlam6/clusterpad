@@ -129,6 +129,12 @@ public class NavNotificationService extends NotificationListenerService {
                         || ThemeState.KEY_THEME_AUTO.equals(key)
                         || ThemeState.KEY_THEME_MODE.equals(key)) {
                     lastShownKey = ""; // re-apply text colors on theme change
+                    ui.post(this::mediaTick);
+                } else if (UiStyle.KEY_LYRIC_FIVE.equals(key)
+                        || UiStyle.KEY_LYRIC_FONT.equals(key)
+                        || UiStyle.KEY_LYRIC_OPACITY.equals(key)) {
+                    lastShownKey = "";
+                    ui.post(this::mediaTick);
                 } else if ("lyric_choice_ver".equals(key)) {
                     reloadChosenLyric();
                 } else if ("lyric_offset_ms".equals(key)) {
@@ -504,14 +510,16 @@ public class NavNotificationService extends NotificationListenerService {
         runMarquee(now);
     }
 
-    // 468px label at 26px font ≈ 17 CJK chars; wider text scrolls horizontally.
-    private static final double LYRIC_MAX_UNITS = 16.0;
+    private double maxUnitsFor(int widthPx, int fontPx) {
+        // Reserve ~10% margin so AWTK never wraps a label onto a second line
+        return Math.max(8.0, (widthPx * 0.90) / Math.max(10, fontPx));
+    }
 
     private static double unitOf(char c) {
-        if (c == ' ') return 0.32;
+        if (c == ' ') return 0.34;
         if (c > 0x2E7F) return 1.0;
         if (c >= 'A' && c <= 'Z') return 0.68;
-        return 0.55;
+        return 0.56;
     }
 
     private static double textUnits(String s) {
@@ -521,9 +529,25 @@ public class NavNotificationService extends NotificationListenerService {
         return u;
     }
 
-    private static String marqueeSlice(String s, int startChar) {
+    private static String clipSingleLine(String s, double maxUnits) {
         if (s == null || s.isEmpty()) return "";
-        if (textUnits(s) <= LYRIC_MAX_UNITS) return s;
+        if (textUnits(s) <= maxUnits) return s;
+        StringBuilder sb = new StringBuilder();
+        double u = 0;
+        double limit = Math.max(4.0, maxUnits - 1.0);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            double cw = unitOf(c);
+            if (u + cw > limit) break;
+            sb.append(c);
+            u += cw;
+        }
+        return sb.toString().trim() + "…";
+    }
+
+    private static String marqueeSlice(String s, int startChar, double maxUnits) {
+        if (s == null || s.isEmpty()) return "";
+        if (textUnits(s) <= maxUnits) return s;
         String loop = s + "     ";
         int n = loop.length();
         int st = ((startChar % n) + n) % n;
@@ -532,7 +556,7 @@ public class NavNotificationService extends NotificationListenerService {
         for (int k = 0; k < n; k++) {
             char c = loop.charAt((st + k) % n);
             double cw = unitOf(c);
-            if (u + cw > LYRIC_MAX_UNITS) break;
+            if (u + cw > maxUnits) break;
             sb.append(c);
             u += cw;
         }
@@ -541,43 +565,47 @@ public class NavNotificationService extends NotificationListenerService {
 
     private void runMarquee(long now) {
         if (!lyricBoxShown || curLineShown.isEmpty()) return;
-        if (textUnits(curLineShown) <= LYRIC_MAX_UNITS) return;
+        double curMax = maxUnitsFor(552, UiStyle.lyricFont(this));
+        if (textUnits(curLineShown) <= curMax) return;
         if (now < marqueeNextAt) return;
         marqueeOffset++;
-        String disp = marqueeSlice(curLineShown, marqueeOffset);
+        String disp = marqueeSlice(curLineShown, marqueeOffset, curMax);
         marqueeNextAt = now + 280; // smooth responsive scrolling
         if (!disp.equals(lastMarqueeDisp)) {
             lastMarqueeDisp = disp;
             Protocol.fromPrefs(this).send(Protocol.setText(Protocol.ID_LYRIC2, disp));
-            Protocol.fromPrefs(this).send(Protocol.setText(Protocol.ID_LYRIC2B, disp));
         }
     }
 
     private void showLyrics(String prev2, String prev, String cur, String next, String next2) {
-        prev2 = prev2 == null ? "" : prev2;
-        prev = prev == null ? "" : prev;
+        boolean five = UiStyle.lyricLines(this) == 5;
+        double curMax = maxUnitsFor(552, UiStyle.lyricFont(this));
+        double sideMax = maxUnitsFor(540, UiStyle.lyricSideFont(this));
+        double farMax = maxUnitsFor(540, UiStyle.lyricFarFont(this));
+
+        prev2 = five ? clipSingleLine(prev2 == null ? "" : prev2, farMax) : "";
+        prev = clipSingleLine(prev == null ? "" : prev, sideMax);
         cur = cur == null ? "" : cur;
-        next = next == null ? "" : next;
-        next2 = next2 == null ? "" : next2;
+        next = clipSingleLine(next == null ? "" : next, sideMax);
+        next2 = five ? clipSingleLine(next2 == null ? "" : next2, farMax) : "";
+
         curLineShown = cur;
         marqueeOffset = 0;
-        lastMarqueeDisp = marqueeSlice(cur, 0);
+        lastMarqueeDisp = marqueeSlice(cur, 0, curMax);
         marqueeNextAt = SystemClock.uptimeMillis() + 650;
         ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(this));
         Protocol.Sender s = Protocol.fromPrefs(this);
         List<byte[]> f = new ArrayList<>();
-        // Borderless 5-line player layout; Protocol deduplicates unchanged colors/frames.
+        // Borderless 3/5-line player layout; Protocol deduplicates unchanged frames.
         f.addAll(UiStyle.lyricStyleFrames(this));
         f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
         f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
         f.add(Protocol.setText(Protocol.ID_LYRIC4, prev2));
         f.add(Protocol.setText(Protocol.ID_LYRIC1, prev));
         f.add(Protocol.setText(Protocol.ID_LYRIC2, lastMarqueeDisp));
-        f.add(Protocol.setText(Protocol.ID_LYRIC2B, lastMarqueeDisp));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, next));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, next2));
         // Always include visibility (Protocol.Sender coalesces/dedupes when already confirmed visible)

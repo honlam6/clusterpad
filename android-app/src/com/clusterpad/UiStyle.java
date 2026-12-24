@@ -24,15 +24,15 @@ public final class UiStyle {
     }
 
     public static int lyricFont(Context ctx) {
-        return clamp(sp(ctx).getInt(KEY_LYRIC_FONT, 28), 16, 44);
+        return clamp(sp(ctx).getInt(KEY_LYRIC_FONT, 26), 16, 44);
     }
 
     public static int lyricSideFont(Context ctx) {
-        return clamp(Math.round(lyricFont(ctx) * 0.66f), 12, 30);
+        return clamp(Math.round(lyricFont(ctx) * 0.65f), 12, 28);
     }
 
     public static int lyricFarFont(Context ctx) {
-        return clamp(Math.round(lyricFont(ctx) * 0.50f), 10, 24);
+        return clamp(Math.round(lyricFont(ctx) * 0.52f), 10, 22);
     }
 
     public static int lyricLines(Context ctx) {
@@ -47,19 +47,25 @@ public final class UiStyle {
         List<byte[]> f = new ArrayList<>();
         int cur = lyricFont(ctx), side = lyricSideFont(ctx), far = lyricFarFont(ctx);
         f.add(Protocol.setStyle(Protocol.ID_LYRIC2, "font_size", String.valueOf(cur)));
-        f.add(Protocol.setStyle(Protocol.ID_LYRIC2B, "font_size", String.valueOf(cur)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC1, "font_size", String.valueOf(side)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC3, "font_size", String.valueOf(side)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC4, "font_size", String.valueOf(far)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC5, "font_size", String.valueOf(far)));
+        // Always hide duplicate bold underlayer so two lines can never overlap on the cluster
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
         boolean five = lyricLines(ctx) == 5;
         f.add(Protocol.setVisible(Protocol.ID_LYRIC4, five));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC5, five));
+        if (!five) {
+            f.add(Protocol.setText(Protocol.ID_LYRIC4, ""));
+            f.add(Protocol.setText(Protocol.ID_LYRIC5, ""));
+        }
         f.addAll(opacityFrames(ctx));
         return f;
     }
 
-    /** Text opacity (10-100%) applied to every lyric line incl. the bold underlayer. */
+    /** Text opacity (10-100%) applied to active lyric lines. */
     public static final String KEY_LYRIC_OPACITY = "lyric_opacity";
 
     public static int lyricOpacity(Context ctx) {
@@ -71,7 +77,7 @@ public final class UiStyle {
         int pct = lyricOpacity(ctx);
         if (pct >= 100) return f;
         String v = String.valueOf(Math.round(pct * 255f / 100f));
-        int[] ids = {Protocol.ID_LYRIC1, Protocol.ID_LYRIC2, Protocol.ID_LYRIC2B,
+        int[] ids = {Protocol.ID_LYRIC1, Protocol.ID_LYRIC2,
                 Protocol.ID_LYRIC3, Protocol.ID_LYRIC4, Protocol.ID_LYRIC5};
         for (int id : ids) f.add(Protocol.setStyle(id, "opacity", v));
         return f;
@@ -89,11 +95,20 @@ public final class UiStyle {
         return f;
     }
 
+    public static void sendLyricStyleForce(Context ctx) {
+        Protocol.fromPrefs(ctx).sendAllForce(lyricStyleFrames(ctx));
+    }
+
+    public static void sendNavStyleForce(Context ctx) {
+        Protocol.fromPrefs(ctx).sendAllForce(navStyleFrames(ctx));
+    }
+
     public static void sendAll(Context ctx) {
         Protocol.Sender s = Protocol.fromPrefs(ctx);
-        s.sendAll(lyricStyleFrames(ctx));
-        s.sendAll(navStyleFrames(ctx));
-        s.sendAll(geometryFrames(ctx));
+        s.sendAllForce(lyricStyleFrames(ctx));
+        s.sendAllForce(navStyleFrames(ctx));
+        List<byte[]> geo = customGeometryFrames(ctx);
+        if (!geo.isEmpty()) s.sendAll(geo);
     }
 
     // ------------------------------------------------------------ widget geometry
@@ -120,15 +135,15 @@ public final class UiStyle {
             {182, 14, 186, 28},    // nav_road
             {70, 46, 175, 22},     // nav_remain
             {248, 46, 120, 22},    // nav_eta
-            {8, 20, 464, 26},      // lyric_1
-            {4, 44, 472, 40},      // lyric_2
-            {8, 84, 464, 28},      // lyric_3
+            {10, 24, 540, 26},     // lyric_1
+            {4, 52, 552, 42},      // lyric_2
+            {10, 96, 540, 26},     // lyric_3
             {450, 94, 380, 76},    // nav_card
             {0, 0, 1280, 480},     // driving background
             {14, 15, 46, 46},      // nav_icon
-            {400, 176, 480, 132},  // lyric_box
-            {20, 2, 440, 20},      // lyric_4
-            {20, 110, 440, 20},    // lyric_5
+            {360, 170, 560, 152},  // lyric_box
+            {10, 0, 540, 22},      // lyric_4
+            {10, 124, 540, 22},    // lyric_5
             {450, 6, 380, 42},     // dyn label 1 = traffic-light countdown (DynInfo)
             {840, 6, 240, 42},     // dyn label 2 = speed limit / current speed (DynInfo)
             {40, 140, 300, 32},    // dyn label 3
