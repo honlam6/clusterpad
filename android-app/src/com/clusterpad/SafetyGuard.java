@@ -139,9 +139,11 @@ public class SafetyGuard {
             long appEnd = (long) appOff + appSize;
             boolean boundary = appOff == FirmwarePacker.APP_OFF && appSize > 0 && appEnd <= baniOff;
             int hook = readIntAt(raf, HOOK_FILE_OFF);
+            int hook2 = readIntAt(raf, 0x200524CCL - 0x1FFC0000L);
             boolean patched = hook == expectedHookWord();
+            boolean hasRevHook = (hook2 >>> 24) == 0xEA;
             if (patched) {
-                r.detectedMode = "full";
+                r.detectedMode = hasRevHook ? "full" : "recovery";
                 byte[] stub = new byte[0x1200];
                 raf.seek(STUB_FILE_OFF);
                 int got = raf.read(stub);
@@ -153,7 +155,8 @@ public class SafetyGuard {
                     r.lines.add("3. 代码边界: FAIL (stub 末端 0x" + Long.toHexString(stubEnd)
                             + " 超出分区末端 0x" + Long.toHexString(appEnd) + ")");
                 } else {
-                    r.lines.add("3. 代码边界: OK (完整动态包, 分区末端 0x" + Long.toHexString(appEnd)
+                    String tag = hasRevHook ? "完整动态包(含反向通道)" : "恢复模式包(无反向通道)";
+                    r.lines.add("3. 代码边界: OK (" + tag + ", 分区末端 0x" + Long.toHexString(appEnd)
                             + " 覆盖 stub 0x" + Long.toHexString(stubEnd) + ")");
                 }
             } else {

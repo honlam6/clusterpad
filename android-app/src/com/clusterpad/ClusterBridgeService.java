@@ -5,38 +5,137 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * Lightweight persistent foreground service that keeps:
+ * Persistent foreground service keeping:
  *  1) Built-in Wuling psmap NavigationAidlService bound (Tier 1)
- *  2) Official Amap standard broadcast receiver alive 24/7 (Tier 2)
- *  3) Date/theme sync and 45s stale nav-card auto-hide watchdog
+ *  2) Standard navigation broadcast receiver alive 24/7 (Tier 2/3)
+ *  3) Reverse channel listener active & full state replay on ANY reconnect (date/theme/style/geometry)
+ *  4) Periodic date visibility assertion (recovers from cluster boot animation race!)
+ *  5) NotificationListenerService health check + auto-rebind
  */
 public class ClusterBridgeService extends Service {
     private static final String CHANNEL_ID = "clusterpad_bridge";
     private static final int NOTIF_ID = 1002;
+    private static final long DATE_ASSERT_INTERVAL_MS = 30_000L;
+    private static final long NL_REBIND_INTERVAL_MS = 60_000L;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AmapNavReceiver amapReceiver = new AmapNavReceiver();
     private PsmapAidlBridge psmapBridge;
     private boolean registered = false;
     private String lastDate = "";
+    private long lastDateAssertAt = 0;
+    private long lastNlCheckAt = 0;
     private String lastAutoTheme = "";
+    private boolean listenersAttached = false;
+
+    private final ReverseChannel.Listener revListener = (connected, endpoint) -> {
+        if (connected) {
+            ui.post(() -> {
+                AppLog.log(this, "BRIDGE", "反向通道重连，执行全量状态重放: " + endpoint);
+                forceReplayAll("rev-connect");
+                // Only push custom reverse target over the ACTIVE reverse channel when non-default
+                SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+                String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP).trim();
+                int rport = ReverseChannel.get().getPort();
+                if (!Protocol.DEFAULT_SRC_IP.equals(src) || rport != ReverseChannel.DEFAULT_PORT) {
+                    Protocol.fromPrefs(this).send(Protocol.setReverseTarget(src, rport));
+                }
+            });
+        }
+    };
+
+    private final Protocol.Sender.Listener senderListener = (connected, endpoint) -> {
+        if (connected) {
+            ui.post(() -> {
+                AppLog.log(this, "BRIDGE", "旧链路重连，补发日期/主题/样式: " + endpoint);
+                forceReplayAll("legacy-connect");
+            });
+        }
+    };
+
+    private void forceReplayAll(String reason) {
+        try {
+            lastDate = "";
+            lastAutoTheme = "";
+            lastDateAssertAt = 0;
+            Protocol.Sender sender = Protocol.fromPrefs(this);
+            String theme = ThemeState.effectiveTheme(this);
+            ThemeState.apply(sender, theme);
+            syncDate(sender, true);
+            sender.sendAllForce(UiStyle.geometryFrames(this));
+            sender.sendAllForce(UiStyle.lyricStyleFrames(this));
+            sender.sendAllForce(UiStyle.navStyleFrames(this));
+            AppLog.log(this, "BRIDGE", "全量重放完成 (" + reason + ", theme=" + theme + ")");
+        } catch (Throwable t) {
+            AppLog.log(this, "BRIDGE", "全量重放异常: " + t.getMessage());
+        }
+    }
+
+    private void syncDate(Protocol.Sender sender, boolean force) {
+        SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) return;
+        String today = ThemeState.todayLabel();
+        long now = SystemClock.elapsedRealtime();
+        boolean changed = !today.equals(lastDate);
+        boolean periodicDue = force || (now - lastDateAssertAt >= DATE_ASSERT_INTERVAL_MS);
+        if (!changed && !periodicDue) return;
+
+        lastDate = today;
+        lastDateAssertAt = now;
+        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(this));
+        List<byte[]> frames = new ArrayList<>(3);
+        frames.add(Protocol.setColor(Protocol.ID_DATE, p.date));
+        frames.add(Protocol.setText(Protocol.ID_DATE, today));
+        frames.add(Protocol.setVisible(Protocol.ID_DATE, true));
+        if (periodicDue) {
+            // Bypass dedup periodically so a cluster reboot / boot animation race always recovers
+            sender.sendAllForce(frames);
+        } else {
+            sender.sendAll(frames);
+        }
+    }
+
+    private void checkNotificationListener() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastNlCheckAt < NL_REBIND_INTERVAL_MS) return;
+        lastNlCheckAt = now;
+        if (NavNotificationService.isListenerConnected()) return;
+        try {
+            String nl = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+            String compStr = getPackageName() + "/" + NavNotificationService.class.getName();
+            if (nl != null && nl.contains(compStr)) {
+                AppLog.log(this, "BRIDGE", "通知监听已授权但未绑定，请求系统重绑");
+                NotificationListenerService.requestRebind(new ComponentName(this, NavNotificationService.class));
+            } else {
+                AppLog.log(this, "BRIDGE", "通知监听权限缺失，歌词/通知导航不可用，尝试自动补授权");
+                PermissionAutoGrant.ensure(this);
+            }
+        } catch (Throwable t) {
+            AppLog.log(this, "BRIDGE", "检查通知监听异常: " + t.getMessage());
+        }
+    }
 
     private final Runnable watchdog = new Runnable() {
         @Override public void run() {
             try {
-                SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
                 Protocol.Sender sender = Protocol.fromPrefs(ClusterBridgeService.this);
 
-                if (sp.getBoolean(ThemeState.KEY_THEME_AUTO, false)) {
+                if (ThemeState.isFollowSystem(ClusterBridgeService.this)) {
                     String t = ThemeState.effectiveTheme(ClusterBridgeService.this);
                     if (!t.equals(lastAutoTheme)) {
                         lastAutoTheme = t;
@@ -46,31 +145,14 @@ public class ClusterBridgeService extends Service {
                     lastAutoTheme = "";
                 }
 
-                if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) {
-                    String today = ThemeState.todayLabel();
-                    if (!today.equals(lastDate)) {
-                        lastDate = today;
-                        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ClusterBridgeService.this));
-                        sender.send(Protocol.setColor(Protocol.ID_DATE, p.date));
-                        sender.send(Protocol.setText(Protocol.ID_DATE, today));
-                        sender.send(Protocol.setVisible(Protocol.ID_DATE, true));
-                    }
-                }
-
+                syncDate(sender, false);
                 NavController.checkTimeout(ClusterBridgeService.this);
                 DynInfo.tick(ClusterBridgeService.this);
-                // tell the cluster where our reverse listener actually lives (it may
-                // have been built with a different default port)
-                if (ReverseChannel.get().isActive()) {
-                    // reverse already up; nothing to advertise
-                } else {
-                    Protocol.Sender snd = Protocol.fromPrefs(ClusterBridgeService.this);
-                    snd.send(Protocol.setReverseTarget("192.168.2.99",
-                            ReverseChannel.get().getPort()));
-                }
-            } catch (Throwable ignored) {
+                checkNotificationListener();
+            } catch (Throwable t) {
+                AppLog.log(ClusterBridgeService.this, "BRIDGE", "watchdog 异常: " + t.getMessage());
             }
-            ui.postDelayed(this, 10000);
+            ui.postDelayed(this, 10_000L);
         }
     };
 
@@ -91,33 +173,42 @@ public class ClusterBridgeService extends Service {
                 registered = true;
                 AppLog.log(this, "BRIDGE", "常驻导航/同步服务已启动");
             } catch (Exception e) {
-                AppLog.log(this, "BRIDGE", "注册高德广播失败: " + e.getMessage());
+                AppLog.log(this, "BRIDGE", "注册导航广播失败: " + e.getMessage());
             }
         }
         psmapBridge = new PsmapAidlBridge(this);
         psmapBridge.start();
         PermissionAutoGrant.ensure(this);
-        // reverse channel: the cluster actively connects in here (TCP rev_port);
-        // Protocol.Sender routes daily frames over it whenever it is active
         ReverseChannel.get().ensureStarted(this);
+        if (!listenersAttached) {
+            listenersAttached = true;
+            ReverseChannel.get().addListener(revListener);
+            Protocol.fromPrefs(this).addListener(senderListener);
+        }
         ui.post(watchdog);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        ReverseChannel.get().ensureStarted(this);
         return START_STICKY;
     }
 
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // vehicle day/night signal flipped: re-push colors when following the system
         if (ThemeState.isFollowSystem(this)) {
             ThemeState.applyCurrent(Protocol.fromPrefs(this), this);
+            syncDate(Protocol.fromPrefs(this), true);
         }
     }
 
     @Override public void onDestroy() {
         ui.removeCallbacks(watchdog);
+        if (listenersAttached) {
+            listenersAttached = false;
+            ReverseChannel.get().removeListener(revListener);
+            try { Protocol.fromPrefs(this).removeListener(senderListener); } catch (Throwable ignored) {}
+        }
         if (psmapBridge != null) {
             psmapBridge.stop();
             psmapBridge = null;
@@ -147,7 +238,7 @@ public class ClusterBridgeService extends Service {
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_menu_compass)
                 .setContentTitle("ClusterPad 仪表联动运行中")
-                .setContentText("内置导航 AIDL / 高德广播 / 歌词实时同步")
+                .setContentText("内置导航 AIDL / 高德广播 / 歌词 / 日期实时同步")
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build();

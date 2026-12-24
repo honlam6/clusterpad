@@ -353,16 +353,26 @@ public class LyricProviders {
 
     public static String httpGet(String url, String referer) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(3500);
-        c.setReadTimeout(4800);
+        c.setConnectTimeout(2500);
+        c.setReadTimeout(3000);
+        c.setInstanceFollowRedirects(true);
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 9) ClusterPad");
         if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
-        try (InputStream is = c.getInputStream();
-             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line).append('\n');
-            return sb.toString();
+        try {
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new java.io.IOException("HTTP " + code);
+            }
+            try (InputStream is = c.getInputStream();
+                 BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append('\n');
+                    if (sb.length() > 512 * 1024) break;
+                }
+                return sb.toString();
+            }
         } finally {
             c.disconnect();
         }

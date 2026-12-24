@@ -158,7 +158,8 @@ public class MainActivity extends Activity {
                 setRevPill(connected, endpoint);
                 refreshHealth();
                 if (connected) {
-                    // cluster missed frames while disconnected: replay full state over the fresh link
+                    ThemeState.applyCurrent(sender, MainActivity.this);
+                    sendDate(ThemeState.todayLabel());
                     GeometryStore.sendAllReplay(MainActivity.this, sender);
                     UiStyle.sendAll(MainActivity.this);
                 }
@@ -1440,10 +1441,12 @@ public class MainActivity extends Activity {
 
     private void sendDate(String text) {
         if (sender == null) return;
-        ThemeState.Profile p = ThemeState.forName(previewTheme);
-        sender.send(Protocol.setColor(Protocol.ID_DATE, p.date));
-        sender.send(Protocol.setText(Protocol.ID_DATE, text));
-        sender.send(Protocol.setVisible(Protocol.ID_DATE, true));
+        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(this));
+        java.util.List<byte[]> f = new java.util.ArrayList<>(3);
+        f.add(Protocol.setColor(Protocol.ID_DATE, p.date));
+        f.add(Protocol.setText(Protocol.ID_DATE, text));
+        f.add(Protocol.setVisible(Protocol.ID_DATE, true));
+        sender.sendAllForce(f);
     }
 
     private void saveConnection() {
@@ -1454,9 +1457,13 @@ public class MainActivity extends Activity {
         String src = etSrc.getText().toString().trim();
         sp.edit().putString(ThemeState.KEY_HOST, host).putInt(ThemeState.KEY_PORT, port)
                 .putString(ThemeState.KEY_SRC_IP, src).apply();
+        ReverseChannel.get().updateAllowedHost(host);
         bindSender();
-        ThemeState.apply(sender, previewTheme);
+        ThemeState.applyCurrent(sender, this);
         sendDate(ThemeState.todayLabel());
+        if (ReverseChannel.get().isActive() && !src.isEmpty()) {
+            sender.send(Protocol.setReverseTarget(src, ReverseChannel.get().getPort()));
+        }
         log("连接设置已保存: " + host + ":" + port + " 源=" + src);
     }
 
@@ -1468,7 +1475,8 @@ public class MainActivity extends Activity {
         }
         tvHealth.setText("链路统计：已发 " + sender.getFramesSent() + " 帧 · 去重 "
                 + sender.getFramesDeduped() + " · 丢弃 " + sender.getFramesDropped()
-                + " · 反向通道 " + (ReverseChannel.get().isActive() ? "在线" : "离线"));
+                + " · 反向通道 " + (ReverseChannel.get().isActive() ? "在线" : "离线")
+                + " · 通知监听 " + (NavNotificationService.isListenerConnected() ? "已连接" : "未连接"));
     }
 
     private void bindSender() {
@@ -1478,11 +1486,9 @@ public class MainActivity extends Activity {
             setConnPill(connected, endpoint);
             refreshHealth();
             if (connected) {
+                ThemeState.applyCurrent(sender, this);
+                sendDate(ThemeState.todayLabel());
                 GeometryStore.sendAllReplay(this, sender);
-                if (!ReverseChannel.get().isActive()) {
-                    sender.send(Protocol.setReverseTarget("192.168.2.99",
-                            ReverseChannel.get().getPort()));
-                }
             }
             log(connected ? "仪表连接成功: " + endpoint : "仪表连接断开/失败: " + endpoint
                     + (sender.getLastError().isEmpty() ? "" : " (" + sender.getLastError() + ")"));
@@ -1679,8 +1685,6 @@ public class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
-        IntentFilter f = NavController.navIntentFilter();
-        try { registerReceiver(amapRx, f); } catch (Exception ignored) {}
         ThemeState.migrateThemeMode(this);
         bindSender();
         ReverseChannel.get().ensureStarted(this);
@@ -1690,6 +1694,7 @@ public class MainActivity extends Activity {
             preview.setStyle(UiStyle.lyricFont(this), UiStyle.navFont(this), UiStyle.lyricLines(this));
             UiStyle.sendAll(this);
             GeometryStore.sendAllReplay(this, sender);
+            sendDate(ThemeState.todayLabel());
         } catch (Throwable ignored) {}
         UpgradeService.setListener(upgradeListener);
         ui.post(clockTick);
@@ -1697,7 +1702,6 @@ public class MainActivity extends Activity {
 
     @Override protected void onStop() {
         ui.removeCallbacks(clockTick);
-        try { unregisterReceiver(amapRx); } catch (Exception ignored) {}
         UpgradeService.setListener(null);
         ReverseChannel.get().setListener(null);
         super.onStop();

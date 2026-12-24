@@ -36,16 +36,25 @@ public class NavController {
     public static final String AUTONAVI_UPDATE_ACTION = "com.autonavi.navigation.NAVIGATION_UPDATES";
     public static final String CARPLAY_ACTION = "com.clusterpad.CARPLAY_NAVI";
 
+    public static final String CARPLAY_ACTION_2 = "com.clusterpad.action.CARPLAY_NAVI";
+    public static final String XIAOLING_CARPLAY_ACTION = "com.xiaoling.assistant.CARPLAY_NAVI";
+    public static final String XIAOLING_CARPLAY_ACTION_2 = "com.xiaoling.assistant.action.CARPLAY_NAVI";
+
     public static IntentFilter navIntentFilter() {
         IntentFilter f = new IntentFilter();
         f.addAction(AMAP_ACTION);
         f.addAction(BAIDU_ACTION);
         f.addAction(AUTONAVI_UPDATE_ACTION);
         f.addAction(CARPLAY_ACTION);
+        f.addAction(CARPLAY_ACTION_2);
+        f.addAction(XIAOLING_CARPLAY_ACTION);
+        f.addAction(XIAOLING_CARPLAY_ACTION_2);
         return f;
     }
 
     private static final long NAV_TIMEOUT_MS = 45_000L;
+    private static volatile String lastBcastSig = "";
+    private static volatile long lastBcastAt = 0;
 
     public static final String SRC_PSMAP = "psmap";
     public static final String SRC_AMAP = "amap";
@@ -165,6 +174,29 @@ public class NavController {
             case "公里": case "千米": case "km": return (int) Math.round(v * 1000);
             default: return (int) v;
         }
+    }
+
+    /** Parse localized duration like "1小时15分" or "25分钟" or "40秒" into total seconds. */
+    private static int leadingDurationSeconds(String s) {
+        if (s == null || s.trim().isEmpty()) return -1;
+        Matcher m = NUM_TIME.matcher(s);
+        int total = 0;
+        boolean found = false;
+        while (m.find()) {
+            try {
+                int n = Integer.parseInt(m.group(1));
+                String u = m.group(2);
+                if (u.startsWith("小时")) total += n * 3600;
+                else total += n * 60;
+                found = true;
+            } catch (Exception ignored) {}
+        }
+        if (found) return total;
+        Matcher sm = Pattern.compile("(\\d+)\\s*(秒|s)", Pattern.CASE_INSENSITIVE).matcher(s);
+        if (sm.find()) {
+            try { return Integer.parseInt(sm.group(1)); } catch (Exception ignored) {}
+        }
+        return -1;
     }
 
     /** Merge intent extras and DATA_JSON into one map (extras win on conflict). */
@@ -331,6 +363,14 @@ public class NavController {
     public static void handleBroadcast(Context ctx, Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
+        long now = SystemClock.elapsedRealtime();
+        Bundle b = intent.getExtras();
+        String sig = (action == null ? "" : action) + "|" + (b == null ? "" : b.size() + ":" + b.get("KEY_TYPE") + ":" + b.get("SEG_REMAIN_DIS") + ":" + b.get("NEXT_ROAD_NAME"));
+        synchronized (NavController.class) {
+            if (sig.equals(lastBcastSig) && now - lastBcastAt < 80L) return;
+            lastBcastSig = sig;
+            lastBcastAt = now;
+        }
         if (AMAP_ACTION.equals(action)) {
             handleAmap(ctx, intent);
         } else if (action != null && action.contains("CARPLAY_NAVI")) {
@@ -398,7 +438,7 @@ public class NavController {
         int routeDis = intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS");
         if (routeDis < 0) routeDis = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_DIS_AUTO", "KEY_ROUTE_REMAIN_DIS_AUTO"));
         int routeTime = intExtra(intent, dj, -1, "ROUTE_REMAIN_TIME", "KEY_ROUTE_REMAIN_TIME");
-        if (routeTime < 0) routeTime = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_TIME_AUTO", "KEY_ROUTE_REMAIN_TIME_AUTO"));
+        if (routeTime < 0) routeTime = leadingDurationSeconds(strExtra(intent, dj, "ROUTE_REMAIN_TIME_AUTO", "KEY_ROUTE_REMAIN_TIME_AUTO"));
         String etaText = strExtra(intent, dj, "ETA_TEXT", "KEY_ETA_TEXT");
         int limit = intExtra(intent, dj, 0, "LIMITED_SPEED", "KEY_LIMITED_SPEED", "LIMIT_SPEED");
         int curSpeed = intExtra(intent, dj, -1, "CUR_SPEED", "KEY_CUR_SPEED");
@@ -727,7 +767,7 @@ public class NavController {
         }
     }
 
-    public static void hideCard(Context ctx) {
+    public static synchronized void hideCard(Context ctx) {
         cardVisible = false;
         displayedSource = "";
         lastNotification = "";

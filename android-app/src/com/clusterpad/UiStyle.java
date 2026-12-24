@@ -68,7 +68,9 @@ public final class UiStyle {
 
     public static List<byte[]> opacityFrames(Context ctx) {
         List<byte[]> f = new ArrayList<>();
-        String v = String.valueOf(Math.round(lyricOpacity(ctx) * 255f / 100f));
+        int pct = lyricOpacity(ctx);
+        if (pct >= 100) return f;
+        String v = String.valueOf(Math.round(pct * 255f / 100f));
         int[] ids = {Protocol.ID_LYRIC1, Protocol.ID_LYRIC2, Protocol.ID_LYRIC2B,
                 Protocol.ID_LYRIC3, Protocol.ID_LYRIC4, Protocol.ID_LYRIC5};
         for (int id : ids) f.add(Protocol.setStyle(id, "opacity", v));

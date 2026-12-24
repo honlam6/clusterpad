@@ -162,19 +162,25 @@ public class Protocol {
         private final String host, srcIp;
         private final int port;
         private final Object lock = new Object();
-        // Health counters for the connection dashboard (volatile: read from the UI thread)
-        private volatile long framesSent = 0, framesDeduped = 0, framesDropped = 0,
-                connects = 0, writeErrors = 0;
-        // Pending frames coalesced by (subtype << 8 | widgetId) preserving insertion order
-        private final LinkedHashMap<Integer, byte[]> pending = new LinkedHashMap<>();
-        // Last confirmed state sent on the live socket (for dedupe + reconnect replay)
-        private final LinkedHashMap<Integer, byte[]> lastState = new LinkedHashMap<>();
+        private final java.util.concurrent.atomic.AtomicLong framesSent = new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicLong framesDeduped = new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicLong framesDropped = new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicLong connects = new java.util.concurrent.atomic.AtomicLong();
+        private final java.util.concurrent.atomic.AtomicLong writeErrors = new java.util.concurrent.atomic.AtomicLong();
+        // Pending frames coalesced by (subtype, widgetId, styleKeyHash) preserving insertion order
+        private final LinkedHashMap<Long, byte[]> pending = new LinkedHashMap<>();
+        // Last desired state (for reconnect replay)
+        private final LinkedHashMap<Long, byte[]> lastState = new LinkedHashMap<>();
+        // Last confirmed state actually written to a live socket (used for dedupe ONLY)
+        private final LinkedHashMap<Long, byte[]> confirmedState = new LinkedHashMap<>();
         private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
         private final Thread worker;
         private volatile boolean closed = false;
         private volatile boolean connected = false;
         private volatile Listener primaryListener;
         private volatile String lastError = "";
+        private volatile long nextLegacyAttemptAt = 0;
+        private volatile long legacyBackoffMs = 1000;
         private Socket sock;
         private OutputStream out;
 
@@ -205,32 +211,55 @@ public class Protocol {
         public String endpoint() { return host + ":" + port; }
 
         // ------------------------------------------------------------ health counters
-        public long getFramesSent() { return framesSent; }
-        public long getFramesDeduped() { return framesDeduped; }
-        public long getFramesDropped() { return framesDropped; }
-        public long getConnects() { return connects; }
-        public long getWriteErrors() { return writeErrors; }
+        public long getFramesSent() { return framesSent.get(); }
+        public long getFramesDeduped() { return framesDeduped.get(); }
+        public long getFramesDropped() { return framesDropped.get(); }
+        public long getConnects() { return connects.get(); }
+        public long getWriteErrors() { return writeErrors.get(); }
 
-        /** Extract stable coalescing key (subtype << 8 | widgetId) from a cmd-114 frame. */
-        private static int frameKey(byte[] data) {
-            if (data == null || data.length < 21) return System.identityHashCode(data);
-            int subtype = (data[8] & 0xFF) | ((data[9] & 0xFF) << 8);
-            int widgetId = data[16] & 0xFF;
-            return (subtype << 8) | widgetId;
+        /**
+         * Stable coalescing key:
+         *  - subtype 7 (setStyle): (subtype << 40) | (widgetId << 32) | styleKeyHash
+         *    so "font_size" and "opacity" on the same widget NEVER overwrite each other!
+         *  - all others: (subtype << 40) | (widgetId << 32)
+         */
+        private static long frameKey(byte[] data) {
+            if (data == null || data.length < 21) return System.identityHashCode(data) & 0xFFFFFFFFL;
+            long subtype = (data[8] & 0xFFL) | ((data[9] & 0xFFL) << 8);
+            long widgetId = data[16] & 0xFFL;
+            long subKey = 0;
+            if (subtype == 7 && data.length > 22) {
+                long h = 0x811c9dc5L;
+                int end = data.length - 4;
+                for (int i = 17; i < end && data[i] != 0; i++) {
+                    h ^= (data[i] & 0xFFL);
+                    h = (h * 0x01000193L) & 0xFFFFFFFFL;
+                }
+                subKey = h;
+            }
+            return (subtype << 40) | (widgetId << 32) | subKey;
         }
 
-        /** A link is usable when either the reverse channel or the legacy client socket is up. */
         private boolean linkUp() { return connected || ReverseChannel.get().isActive(); }
 
         public void send(byte[] data) {
+            send(data, false);
+        }
+
+        /** Send bypassing dedup cache (e.g. periodic date visibility assertion after boot). */
+        public void sendForce(byte[] data) {
+            send(data, true);
+        }
+
+        private void send(byte[] data, boolean force) {
             if (data == null || closed || PAUSED) return;
-            int key = frameKey(data);
+            long key = frameKey(data);
             synchronized (lock) {
-                if (linkUp()) {
-                    byte[] prev = lastState.get(key);
+                if (!force && linkUp()) {
+                    byte[] prev = confirmedState.get(key);
                     if (prev != null && Arrays.equals(prev, data) && !pending.containsKey(key)) {
-                        framesDeduped++;
-                        return; // already active on cluster
+                        framesDeduped.incrementAndGet();
+                        return;
                     }
                 }
                 pending.put(key, data);
@@ -239,16 +268,24 @@ public class Protocol {
         }
 
         public void sendAll(List<byte[]> frames) {
+            sendAll(frames, false);
+        }
+
+        public void sendAllForce(List<byte[]> frames) {
+            sendAll(frames, true);
+        }
+
+        private void sendAll(List<byte[]> frames, boolean force) {
             if (frames == null || frames.isEmpty() || closed || PAUSED) return;
             synchronized (lock) {
                 boolean added = false;
                 for (byte[] data : frames) {
                     if (data == null) continue;
-                    int key = frameKey(data);
-                    if (linkUp()) {
-                        byte[] prev = lastState.get(key);
+                    long key = frameKey(data);
+                    if (!force && linkUp()) {
+                        byte[] prev = confirmedState.get(key);
                         if (prev != null && Arrays.equals(prev, data) && !pending.containsKey(key)) {
-                            framesDeduped++;
+                            framesDeduped.incrementAndGet();
                             continue;
                         }
                     }
@@ -261,13 +298,14 @@ public class Protocol {
 
         public void sendAll(byte[][] frames) {
             if (frames == null) return;
-            sendAll(Arrays.asList(frames));
+            sendAll(Arrays.asList(frames), false);
         }
 
-        /** Force full state re-push (e.g. after manual reconnect). */
+        /** Force full state re-push (e.g. after manual reconnect or reverse link up). */
         public void invalidateCache() {
             synchronized (lock) {
-                for (Map.Entry<Integer, byte[]> e : lastState.entrySet()) {
+                confirmedState.clear();
+                for (Map.Entry<Long, byte[]> e : lastState.entrySet()) {
                     pending.putIfAbsent(e.getKey(), e.getValue());
                 }
                 if (!pending.isEmpty()) lock.notifyAll();
@@ -290,7 +328,7 @@ public class Protocol {
                     try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                     continue;
                 }
-                LinkedHashMap<Integer, byte[]> batch;
+                LinkedHashMap<Long, byte[]> batch;
                 synchronized (lock) {
                     while (pending.isEmpty() && !closed && !PAUSED) {
                         try {
@@ -304,17 +342,29 @@ public class Protocol {
                     pending.clear();
                 }
 
-                // Reverse channel is the primary daily path: forward the batch there,
-                // record it into lastState exactly like the legacy path, and release the
-                // legacy client so the cluster keeps its FOTA server socket free.
-                if (ReverseChannel.get().isActive()) {
-                    ReverseChannel rev = ReverseChannel.get();
-                    for (byte[] f : batch.values()) rev.send(f);
-                    framesSent += batch.size();
+                // Reverse channel is the primary daily path: hand off atomically so a
+                // concurrent disconnect can never silently swallow frames while marking them sent.
+                ReverseChannel rev = ReverseChannel.get();
+                if (rev.sendBatchIfActive(batch.values())) {
+                    framesSent.addAndGet(batch.size());
                     synchronized (lock) {
                         lastState.putAll(batch);
+                        confirmedState.putAll(batch);
                     }
+                    legacyBackoffMs = 1000;
+                    nextLegacyAttemptAt = 0;
                     closeSocket();
+                    continue;
+                }
+
+                // Rate-limit legacy port 10003 reconnect attempts so a stalled OEM server is never hammered
+                long nowMs = android.os.SystemClock.elapsedRealtime();
+                if (sock == null && nowMs < nextLegacyAttemptAt) {
+                    framesDropped.addAndGet(batch.size());
+                    synchronized (lock) {
+                        lastState.putAll(batch);
+                        confirmedState.clear();
+                    }
                     continue;
                 }
 
@@ -328,48 +378,53 @@ public class Protocol {
                             reconnected = true;
                         }
                         if (reconnected) {
-                            connects++;
-                            // Replay cached state before applying new batch so cluster restores full UI
-                            LinkedHashMap<Integer, byte[]> replay = new LinkedHashMap<>();
+                            connects.incrementAndGet();
+                            LinkedHashMap<Long, byte[]> replay = new LinkedHashMap<>();
                             synchronized (lock) {
                                 replay.putAll(lastState);
                             }
                             replay.putAll(batch);
                             out.write(buildChunk(replay.values()));
                             out.flush();
-                            framesSent += replay.size();
+                            framesSent.addAndGet(replay.size());
                             synchronized (lock) {
                                 lastState.putAll(replay);
+                                confirmedState.putAll(replay);
                             }
                         } else {
                             out.write(buildChunk(batch.values()));
                             out.flush();
-                            framesSent += batch.size();
+                            framesSent.addAndGet(batch.size());
                             synchronized (lock) {
                                 lastState.putAll(batch);
+                                confirmedState.putAll(batch);
                             }
                         }
+                        legacyBackoffMs = 1000;
+                        nextLegacyAttemptAt = 0;
                         sentOk = true;
                         break;
                     } catch (Exception e) {
                         lastError = e.toString();
-                        writeErrors++;
+                        writeErrors.incrementAndGet();
                         closeSocket();
                         attempt++;
                         if (attempt >= MAX_RETRIES) break;
                         try {
-                            Thread.sleep(250L << (attempt - 1)); // 250, 500, 1000 ms
+                            Thread.sleep(250L << (attempt - 1));
                         } catch (InterruptedException ignored) {
                             if (closed) break;
                         }
                     }
                 }
                 if (!sentOk && !closed) {
-                    framesDropped += batch.size();
-                    // Remember latest desired state so it replays cleanly when connection recovers
+                    framesDropped.addAndGet(batch.size());
                     synchronized (lock) {
                         lastState.putAll(batch);
+                        confirmedState.clear(); // NEVER suppress retries after failure!
                     }
+                    nextLegacyAttemptAt = android.os.SystemClock.elapsedRealtime() + legacyBackoffMs;
+                    legacyBackoffMs = Math.min(10000L, legacyBackoffMs * 2L);
                 }
             }
             closeSocket();
@@ -398,7 +453,7 @@ public class Protocol {
                 } catch (Exception ignored) {
                 }
             }
-            s.connect(new InetSocketAddress(host, port), 2000);
+            s.connect(new InetSocketAddress(host, port), 1500);
             sock = s;
             out = s.getOutputStream();
             lastError = "";
@@ -406,7 +461,13 @@ public class Protocol {
         }
 
         private void closeSocket() {
+            boolean wasConnected = connected;
             setConnected(false);
+            if (wasConnected) {
+                synchronized (lock) {
+                    confirmedState.clear();
+                }
+            }
             if (sock != null) {
                 try { sock.close(); } catch (Exception ignored) {}
             }

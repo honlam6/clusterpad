@@ -87,17 +87,31 @@ public class PsmapAidlBridge {
         }
     };
 
+    private final IBinder.DeathRecipient deathRecipient = new IBinder.DeathRecipient() {
+        @Override public void binderDied() {
+            AppLog.log(ctx, "PSMAP", "NavigationAidlService 进程异常退出，准备重连");
+            remote = null;
+            bound = false;
+            scheduleReconnect();
+        }
+    };
+
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
             remote = service;
+            try { service.linkToDeath(deathRecipient, 0); } catch (Throwable ignored) {}
             AppLog.log(ctx, "PSMAP", "NavigationAidlService 已连接");
-            registerCallback(service);
+            new Thread(() -> registerCallback(service), "psmap-reg").start();
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
+            IBinder r = remote;
             remote = null;
+            if (r != null) {
+                try { r.unlinkToDeath(deathRecipient, 0); } catch (Throwable ignored) {}
+            }
             AppLog.log(ctx, "PSMAP", "NavigationAidlService 断开，准备重连");
             scheduleReconnect();
         }
@@ -118,7 +132,8 @@ public class PsmapAidlBridge {
         IBinder r = remote;
         remote = null;
         if (r != null) {
-            unregisterCallback(r);
+            try { r.unlinkToDeath(deathRecipient, 0); } catch (Throwable ignored) {}
+            new Thread(() -> unregisterCallback(r), "psmap-unreg").start();
         }
         if (bound) {
             bound = false;
@@ -154,19 +169,26 @@ public class PsmapAidlBridge {
     }
 
     private void registerCallback(IBinder svc) {
+        if (stopped || svc == null) return;
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
+        boolean ok = false;
         try {
             data.writeInterfaceToken(DESC_SVC);
             data.writeStrongBinder(widgetCallback);
             svc.transact(TX_REGISTER_WIDGET_CB, data, reply, 0);
             reply.readException();
+            ok = true;
             AppLog.log(ctx, "PSMAP", "registerNaviWidgetCallback 成功");
         } catch (Throwable t) {
             AppLog.log(ctx, "PSMAP", "registerNaviWidgetCallback 失败: " + t.getMessage());
         } finally {
             data.recycle();
             reply.recycle();
+        }
+        if (!ok) {
+            scheduleReconnect();
+            return;
         }
 
         // Request initial widget state
@@ -188,6 +210,7 @@ public class PsmapAidlBridge {
         Parcel reply = Parcel.obtain();
         try {
             data.writeInterfaceToken(DESC_SVC);
+            data.writeStrongBinder(widgetCallback);
             svc.transact(TX_UNREGISTER_WIDGET_CB, data, reply, 0);
             reply.readException();
         } catch (Throwable ignored) {

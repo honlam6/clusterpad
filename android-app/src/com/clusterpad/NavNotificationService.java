@@ -108,7 +108,16 @@ public class NavNotificationService extends NotificationListenerService {
     private boolean ticking = false;
     private int tickCount = 0;
 
-    private final AmapNavReceiver amapReceiver = new AmapNavReceiver();
+    private static volatile boolean listenerConnected = false;
+    public static boolean isListenerConnected() { return listenerConnected; }
+
+    private final java.util.concurrent.ExecutorService lrcExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "clusterpad-lrc");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.atomic.AtomicInteger lrcGen = new java.util.concurrent.atomic.AtomicInteger();
 
     private void slog(String m) { AppLog.log(this, "MEDIA", m); }
 
@@ -116,7 +125,9 @@ public class NavNotificationService extends NotificationListenerService {
             (sp, key) -> {
                 if (ThemeState.KEY_BT_LYRICS.equals(key)) {
                     if (!sp.getBoolean(ThemeState.KEY_BT_LYRICS, true)) hideLyricBox();
-                } else if (ThemeState.KEY_THEME.equals(key) || ThemeState.KEY_THEME_AUTO.equals(key)) {
+                } else if (ThemeState.KEY_THEME.equals(key)
+                        || ThemeState.KEY_THEME_AUTO.equals(key)
+                        || ThemeState.KEY_THEME_MODE.equals(key)) {
                     lastShownKey = ""; // re-apply text colors on theme change
                 } else if ("lyric_choice_ver".equals(key)) {
                     reloadChosenLyric();
@@ -159,19 +170,16 @@ public class NavNotificationService extends NotificationListenerService {
         super.onCreate();
         slog("service onCreate");
         ClusterBridgeService.ensureRunning(this);
-        try {
-            registerReceiver(amapReceiver, NavController.navIntentFilter());
-        } catch (Exception ignored) {
-        }
         getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
                 .registerOnSharedPreferenceChangeListener(prefListener);
     }
 
     @Override public void onDestroy() {
         slog("service onDestroy");
+        listenerConnected = false;
         ticking = false;
         ui.removeCallbacks(ticker);
-        try { unregisterReceiver(amapReceiver); } catch (Exception ignored) {}
+        lrcExec.shutdownNow();
         try {
             getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
                     .unregisterOnSharedPreferenceChangeListener(prefListener);
@@ -189,6 +197,7 @@ public class NavNotificationService extends NotificationListenerService {
 
     @Override public void onListenerConnected() {
         super.onListenerConnected();
+        listenerConnected = true;
         slog("onListenerConnected");
         try {
             cn = new ComponentName(this, NavNotificationService.class);
@@ -203,6 +212,15 @@ public class NavNotificationService extends NotificationListenerService {
             tickCount = 0;
             ui.post(ticker);
         }
+    }
+
+    @Override public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        listenerConnected = false;
+        slog("onListenerDisconnected -> requestRebind");
+        try {
+            requestRebind(new ComponentName(this, NavNotificationService.class));
+        } catch (Throwable ignored) {}
     }
 
     private static boolean isVideoPackage(String pkg) {
@@ -236,10 +254,10 @@ public class NavNotificationService extends NotificationListenerService {
             if (!attached.containsKey(c)) {
                 MediaController.Callback cb = new MediaController.Callback() {
                     @Override public void onMetadataChanged(MediaMetadata md) {
-                        if (c == current) handleMeta(md, c.getPackageName());
+                        if (sameToken(c, current)) handleMeta(md, c.getPackageName());
                     }
                     @Override public void onPlaybackStateChanged(PlaybackState st) {
-                        if (c == current) handleState(st);
+                        if (sameToken(c, current)) handleState(st);
                         else if (st != null && st.getState() == PlaybackState.STATE_PLAYING) {
                             // Defer to the stable session chooser; never fight a playing current session.
                             ui.postDelayed(() -> {
@@ -324,6 +342,16 @@ public class NavNotificationService extends NotificationListenerService {
             return s(md.getText(MediaMetadata.METADATA_KEY_TITLE)) + "|" + s(md.getText(MediaMetadata.METADATA_KEY_ARTIST));
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    private static boolean sameToken(MediaController a, MediaController b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        try {
+            return a.getSessionToken().equals(b.getSessionToken());
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -443,7 +471,7 @@ public class NavNotificationService extends NotificationListenerService {
             if (isVideoMode) {
                 line = curTitle.isEmpty() ? "" : ("▶ " + curTitle);
             } else {
-                line = !metaLyric.isEmpty() ? metaLyric : (lrcLoading ? "" : (curTitle.isEmpty() ? "" : ("▶ " + curTitle)));
+                line = !metaLyric.isEmpty() ? metaLyric : (curTitle.isEmpty() ? "" : ("▶ " + curTitle));
             }
             if (line.isEmpty()) return;
             String sig = "||" + line + "||";
@@ -552,10 +580,9 @@ public class NavNotificationService extends NotificationListenerService {
         f.add(Protocol.setText(Protocol.ID_LYRIC2B, lastMarqueeDisp));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, next));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, next2));
-        if (!lyricBoxShown) {
-            f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
-            lyricBoxShown = true;
-        }
+        // Always include visibility (Protocol.Sender coalesces/dedupes when already confirmed visible)
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
+        lyricBoxShown = true;
         s.sendAll(f);
     }
 
@@ -652,7 +679,10 @@ public class NavNotificationService extends NotificationListenerService {
         lrc = LrcData.EMPTY;
         lrcLoading = true;
         final String title = cleanSongTitle(song), artist = singer, key = id;
-        new Thread(() -> {
+        final long durSnap = curDuration;
+        final int gen = lrcGen.incrementAndGet();
+        lrcExec.submit(() -> {
+            if (gen != lrcGen.get()) return;
             SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
             String raw = sp.getString(LyricProviders.prefKey(key), null);
             boolean chosen = raw != null && !raw.trim().isEmpty();
@@ -661,22 +691,32 @@ public class NavNotificationService extends NotificationListenerService {
                 raw = LrcCache.get(getApplicationContext(), key);
                 fromDisk = raw != null;
             }
-            if (raw == null) {
-                raw = LyricProviders.fetchBest(title, artist, curDuration);
+            if (raw == null && gen == lrcGen.get()) {
+                raw = LyricProviders.fetchBest(title, artist, durSnap);
+                // Fallback if Bluetooth AVRCP stuffed "artist/song" into artist field
+                if ((raw == null || raw.isEmpty()) && artist.contains("/") && gen == lrcGen.get()) {
+                    int k = artist.lastIndexOf('/');
+                    String fbArtist = artist.substring(0, k).trim();
+                    String fbTitle = artist.substring(k + 1).trim();
+                    if (!fbTitle.isEmpty()) {
+                        raw = LyricProviders.fetchBest(fbTitle, fbArtist, durSnap);
+                    }
+                }
                 if (raw != null && !raw.isEmpty()) LrcCache.put(getApplicationContext(), key, raw);
             }
+            if (gen != lrcGen.get()) return;
             final LrcData parsed = (raw == null || raw.isEmpty()) ? LrcData.EMPTY : parseLrc(raw);
             if (parsed.lines.length > 0) memLrcCache.put(key, parsed);
             final boolean fChosen = chosen, fDisk = fromDisk;
             ui.post(() -> {
-                if (key.equals(curKey)) {
+                if (gen == lrcGen.get() && key.equals(curKey)) {
                     lrc = parsed;
                     lrcLoading = false;
                     lastShownKey = "";
                     slog("歌词加载: " + title + " (" + (fChosen ? "chosen" : fDisk ? "disk" : "net") + ") lines=" + parsed.lines.length);
                 }
             });
-        }, "lrc-fetch").start();
+        });
     }
 
     private void handleState(PlaybackState st) {
@@ -696,6 +736,7 @@ public class NavNotificationService extends NotificationListenerService {
         SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
         String raw = sp.getString(LyricProviders.prefKey(key), null);
         if (raw != null && !raw.trim().isEmpty()) {
+            lrcGen.incrementAndGet();
             LrcData parsed = parseLrc(raw);
             lrc = parsed;
             lrcLoading = false;
@@ -709,20 +750,24 @@ public class NavNotificationService extends NotificationListenerService {
         lrcLoading = true;
         lastShownKey = "";
         final String title = cleanSongTitle(curTitle), artist = curArtist;
-        new Thread(() -> {
-            String fresh = LyricProviders.fetchBest(title, artist, curDuration);
+        final long durSnap = curDuration;
+        final int gen = lrcGen.incrementAndGet();
+        lrcExec.submit(() -> {
+            if (gen != lrcGen.get()) return;
+            String fresh = LyricProviders.fetchBest(title, artist, durSnap);
             if (fresh != null && !fresh.isEmpty()) LrcCache.put(getApplicationContext(), key, fresh);
+            if (gen != lrcGen.get()) return;
             final LrcData parsed = (fresh == null || fresh.isEmpty()) ? LrcData.EMPTY : parseLrc(fresh);
             if (parsed.lines.length > 0) memLrcCache.put(key, parsed);
             ui.post(() -> {
-                if (key.equals(curKey)) {
+                if (gen == lrcGen.get() && key.equals(curKey)) {
                     lrc = parsed;
                     lrcLoading = false;
                     lastShownKey = "";
                     slog("恢复自动歌词 lines=" + parsed.lines.length);
                 }
             });
-        }, "lrc-refetch").start();
+        });
     }
 
     private static LrcData parseLrc(String text) {
@@ -784,7 +829,7 @@ public class NavNotificationService extends NotificationListenerService {
 
     @Override public void onNotificationRemoved(StatusBarNotification sbn) {
         if (isNavNotification(sbn)) {
-            NavController.hideCard(this);
+            NavController.clearSource(this, NavController.SRC_NOTIF, "通知移除");
         }
     }
 }
