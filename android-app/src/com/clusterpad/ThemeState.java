@@ -143,7 +143,7 @@ public class ThemeState {
         f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
-        sender.sendAll(f);
+        sender.sendAllForce(f);
     }
 
     public static String todayLabel() {

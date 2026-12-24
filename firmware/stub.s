@@ -157,10 +157,9 @@ ag_done:
  * ------------------------------------------------------------------ */
 process_frame:
     push    {r4, r5, lr}
-    cmp     r8, #1
-    blt     pf_done
-    cmp     r8, #8
-    bgt     pf_done
+    sub     r0, r8, #1
+    cmp     r0, #7
+    bhi     pf_done
     cmp     r7, #1
     blt     pf_done
     cmp     r6, #0
@@ -187,6 +186,7 @@ copy_loop:
 copy_done:
     mov     r1, #0
     strb    r1, [r4, r3]
+    strb    r3, [r4, #256]          /* preserve copied_len across find_widget */
 
     ldrb    r0, [r6]
     bl      find_widget
@@ -244,7 +244,8 @@ not5:
 not6:
     cmp     r8, #7
     bne     not7
-    /* Bounded search for key\0value\0 separator inside [r4, r4+r3] */
+    /* Bounded search for key\0value\0 separator inside [r4, r4+saved_len] */
+    ldrb    r3, [r4, #256]
     mov     r1, r4
     mov     r2, r4
     add     r0, r4, r3

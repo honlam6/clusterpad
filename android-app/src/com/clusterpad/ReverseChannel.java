@@ -58,6 +58,7 @@ public final class ReverseChannel {
     private final AtomicLong heartbeats = new AtomicLong();
     private final AtomicLong accepts = new AtomicLong();
     private final AtomicLong rejectedPeers = new AtomicLong();
+    private volatile String lastRejectedPeer = "";
 
     private volatile Listener primaryListener;
     private volatile boolean started = false;
@@ -149,6 +150,7 @@ public final class ReverseChannel {
     public long getHeartbeatCount() { return heartbeats.get(); }
     public long getAcceptCount() { return accepts.get(); }
     public long getRejectedPeers() { return rejectedPeers.get(); }
+    public String getLastRejectedPeer() { return lastRejectedPeer; }
 
     public long heartbeatAgeMs() {
         long t = lastBeatAt;
@@ -220,9 +222,13 @@ public final class ReverseChannel {
         if (addr.isLoopbackAddress()) return true;
         String ip = addr.getHostAddress();
         if (ip == null) return false;
+        if (ip.startsWith("::ffff:")) ip = ip.substring(7);
         String allow = allowedIp;
         if (allow == null || allow.isEmpty()) return true;
-        return ip.equals(allow) || ip.equals(Protocol.DEFAULT_HOST);
+        if (ip.equals(allow) || ip.equals(Protocol.DEFAULT_HOST)) return true;
+        int dot = allow.lastIndexOf('.');
+        if (dot > 0 && ip.startsWith(allow.substring(0, dot + 1))) return true;
+        return ip.startsWith("192.168.2.");
     }
 
     // ------------------------------------------------------------ threads
@@ -243,7 +249,8 @@ public final class ReverseChannel {
             }
             if (!isPeerAllowed(s.getInetAddress())) {
                 rejectedPeers.incrementAndGet();
-                AppLog.log(appCtx, "REV", "拒绝非授权来源连入: " + s.getRemoteSocketAddress());
+                lastRejectedPeer = String.valueOf(s.getRemoteSocketAddress());
+                AppLog.log(appCtx, "REV", "拒绝非授权来源连入: " + lastRejectedPeer);
                 closeQuietly(s);
                 continue;
             }

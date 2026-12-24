@@ -697,16 +697,24 @@ public class MainActivity extends Activity {
         addFull(l, buildDayNightPicker());
 
         LinearLayout rnotif = row();
-        addRow(rnotif, button("打开通知使用权设置", () -> {
-            try { startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")); }
-            catch (Exception e) { toast("无法打开设置: " + e.getMessage()); }
-        }), 1f);
+        addRow(rnotif, button("一键授权/重绑通知监听", () -> {
+            PermissionAutoGrant.ensureNow(this, (ok, msg) -> {
+                toast(msg);
+                log("权限: " + msg);
+                refreshHealth();
+            });
+        }), 0.52f);
+        addRow(rnotif, button("打开权限设置", () -> {
+            String res = PermissionAutoGrant.openNotificationSettings(this);
+            toast(res);
+            log("权限: " + res);
+        }), 0.48f);
         addFull(l, rnotif);
 
         addFull(l, note("手动同步（只发送真实数据，不预设任何导航/歌词示例）："));
         LinearLayout rtest = row();
         addRow(rtest, button("同步当前日期", () -> sendDate(ThemeState.todayLabel())), 0.5f);
-        addRow(rtest, button("应用当前主题配色", () -> { if (sender != null) ThemeState.apply(sender, previewTheme); }), 0.5f);
+        addRow(rtest, button("应用当前主题配色", () -> { if (sender != null) ThemeState.applyCurrent(sender, this); }), 0.5f);
         addFull(l, rtest);
         LinearLayout rlyric = row();
         addRow(rlyric, button("搜索当前歌词候选", () -> searchLyricCandidates()), 0.52f);
@@ -1469,14 +1477,24 @@ public class MainActivity extends Activity {
 
     private void refreshHealth() {
         if (tvHealth == null) return;
+        ReverseChannel rev = ReverseChannel.get();
+        String nl = PermissionAutoGrant.notificationStatusLabel(this);
+        String rej = rev.getLastRejectedPeer();
         if (sender == null) {
-            tvHealth.setText("链路统计：未连接");
+            tvHealth.setText("链路统计：未初始化 · 通知监听 " + nl);
             return;
         }
-        tvHealth.setText("链路统计：已发 " + sender.getFramesSent() + " 帧 · 去重 "
-                + sender.getFramesDeduped() + " · 丢弃 " + sender.getFramesDropped()
-                + " · 反向通道 " + (ReverseChannel.get().isActive() ? "在线" : "离线")
-                + " · 通知监听 " + (NavNotificationService.isListenerConnected() ? "已连接" : "未连接"));
+        StringBuilder sb = new StringBuilder();
+        sb.append("已发 ").append(sender.getFramesSent())
+          .append(" · 去重 ").append(sender.getFramesDeduped())
+          .append(" · 丢弃 ").append(sender.getFramesDropped())
+          .append(" · 反向:").append(rev.isActive() ? ("在线(心跳" + rev.getHeartbeatCount() + ")") : "离线")
+          .append(" · 通知:").append(nl);
+        if (!rej.isEmpty()) sb.append(" · 拒连:").append(rej);
+        if (!rev.isActive() && !sender.isConnected() && !sender.getLastError().isEmpty()) {
+            sb.append(" · 10003:").append(sender.getLastError());
+        }
+        tvHealth.setText(sb.toString());
     }
 
     private void bindSender() {

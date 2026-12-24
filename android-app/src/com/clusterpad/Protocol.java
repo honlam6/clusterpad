@@ -255,7 +255,10 @@ public class Protocol {
             if (data == null || closed || PAUSED) return;
             long key = frameKey(data);
             synchronized (lock) {
-                if (!force && linkUp()) {
+                if (force) {
+                    nextLegacyAttemptAt = 0;
+                    legacyBackoffMs = 1000;
+                } else if (linkUp()) {
                     byte[] prev = confirmedState.get(key);
                     if (prev != null && Arrays.equals(prev, data) && !pending.containsKey(key)) {
                         framesDeduped.incrementAndGet();
@@ -278,6 +281,10 @@ public class Protocol {
         private void sendAll(List<byte[]> frames, boolean force) {
             if (frames == null || frames.isEmpty() || closed || PAUSED) return;
             synchronized (lock) {
+                if (force) {
+                    nextLegacyAttemptAt = 0;
+                    legacyBackoffMs = 1000;
+                }
                 boolean added = false;
                 for (byte[] data : frames) {
                     if (data == null) continue;
