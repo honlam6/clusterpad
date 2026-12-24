@@ -21,6 +21,8 @@
   - `repack.py`：UPDF/ROMA 容器解析与重建、CRC
   - `custom_assets/`：字体子集、壁纸、车模图层、转向图标
   - `udisk_packages/`：打包产物
+- `analysis/` — 固件逆向笔记（ANALYSIS.md：完整符号表、协议、构建坑点、遗留问题）
+  与反汇编产物（app.asm / app_cluster.bin），供后续开发直接使用
 - 调试脚本：`cluster_listen.py` / `send_cluster_text.py` /
   `cluster_ui.py` / `parse_cluster_log.py`
 
