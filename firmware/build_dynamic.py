@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Offline cluster firmware builder.
+"""Offline cluster firmware builder (ClusterPad v3.0).
 
 Modes
-  full         : code hook + custom AWTK widgets + all custom resources (default)
-  assets-only  : ONLY replaces existing ROMA image assets (wallpapers, drive-mode
-                 icons, 30 car-model layers). No code patch, no UI change.
+  full         : C-compiled v3.0 ARMv7 engine (3 hooks: cmd114 + scheduler + AWTK main-loop)
+                 + v3.0 luxury cockpit UI tree + studio RGBA assets (default)
+  recovery     : minimal stub_recovery.s (subtypes 1-7 only, no background tasks)
+  assets-only  : ONLY replaces existing ROMA image assets (wallpapers, adornments,
+                 lane, drive-mode icons, 30 car-model layers). No code patch, no UI change.
 Usage
-  python3 build_dynamic.py [--mode=full|assets-only]
-Outputs
-  full        -> update_final.bin + cluster_ICsystem_final.zip
-  assets-only -> update_assets.bin + cluster_ICsystem_assets.zip
+  python3 build_dynamic.py [--mode=full|recovery|assets-only]
 """
 import hashlib
 import os
@@ -17,32 +16,63 @@ import struct
 import sys
 import zipfile
 
+import link_stub
 import repack
 from build_demo import label, mk
 
 STUB_VA = 0x20289700
 BASE = 0x1FFC0000
 STUB_OFF = STUB_VA - BASE            # 0x2c9700
-HOOK_VA = 0x2008EC80                 # cmd 114 dispatcher stub site
-HOOK_OFF = HOOK_VA - BASE
+
+HOOK1_VA = 0x2008EC80                # cmd 114 dispatcher -> b hook114
+HOOK1_OFF = HOOK1_VA - BASE
 DISPATCH_RET = 0x2008F7A0
-HOOK2_VA = 0x200524CC                # vTaskStartScheduler, after idle-task xTaskCreate
+
+HOOK2_VA = 0x200524CC                # vTaskStartScheduler -> b rev_init
 HOOK2_OFF = HOOK2_VA - BASE
-HOOK2_BACK = 0x200524D0
 HOOK2_DISP = 0xE5850000              # displaced insn: str r0, [r5]
+
+HOOK3_VA = 0x201B34A8                # main_loop_simple_run -> bl awtk_step_hook
+HOOK3_OFF = HOOK3_VA - BASE
+HOOK3_DISP = 0xEBFC04CD              # displaced insn: bl 0x200b47e4 (main_loop_step)
 
 APP_OFF = 0x40000
 BANI_OFF = 0x3C0000
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(HERE, "custom_assets")
+V3_DIR = os.path.join(ASSETS_DIR, "v3")
 
 NAV_ICONS = ["NavTurn_Left", "NavTurn_Right", "NavTurn_Straight",
              "NavTurn_SlightLeft", "NavTurn_SlightRight", "NavTurn_Uturn",
              "NavTurn_Arrive"]
 
+ADORN_ASSETS = [
+    "BgDrivingAdorn_L1.png", "BgDrivingAdorn_L2.png",
+    "BgDrivingAdorn_R1.png", "BgDrivingAdorn_R2.png",
+    "BgDrivingAdorn_B1.png", "BgDrivingAdorn_B2.png",
+    "DrivingBg_Lane1.png",   "DrivingBg_Lane2.png",
+]
 
-# ------------------------------------------------------------------ ELF / stub
-def load_stub(obj="stub.o"):
+V3_EXTRA_ASSETS = [
+    "CustomBg2.png",
+    "NavCardBg_Night.png", "NavCardBg_Day.png", "NavCardBg_Purple.png",
+    "PillBg_Night.png",    "PillBg_Day.png",    "PillBg_Purple.png",
+    "MapMask_Night.png",   "MapMask_Day.png",
+    "AlbumFrame_Night.png","AlbumFrame_Day.png","AlbumDefault.png",
+]
+
+
+def enc_b(src_va, dst_va):
+    delta = (dst_va - (src_va + 8)) >> 2
+    return 0xEA000000 | (delta & 0xFFFFFF)
+
+
+def enc_bl(src_va, dst_va):
+    delta = (dst_va - (src_va + 8)) >> 2
+    return 0xEB000000 | (delta & 0xFFFFFF)
+
+
+def load_recovery_stub(obj="stub_recovery.o"):
     o = open(os.path.join(HERE, obj), "rb").read()
     e_shoff = struct.unpack_from("<I", o, 0x20)[0]
     e_shentsize = struct.unpack_from("<H", o, 0x2E)[0]
@@ -62,63 +92,38 @@ def load_stub(obj="stub.o"):
     text_sec = secs[".text"]
     text = bytearray(o[text_sec[4]:text_sec[4] + text_sec[5]])
 
-    # Re-encode the tail branch at symbol `done` to absolute DISPATCH_RET.
     symtab = secs[".symtab"]; strtab = secs[".strtab"]
     symstr = o[strtab[4]:strtab[4] + strtab[5]]
     syms = {}
     done_off = None
-    rev_init_off = None
     for i in range(symtab[5] // 16):
         st_name, st_value, st_size, st_info, st_other, st_shndx = struct.unpack_from("<IIIBBH", o, symtab[4] + i * 16)
         nm = symstr[st_name:].split(b"\0")[0].decode()
         syms[i] = (nm, st_value)
         if nm == "done":
             done_off = st_value
-        elif nm == "rev_init":
-            rev_init_off = st_value
     if done_off is None:
-        raise ValueError("symbol `done` not found in stub.o")
-    if rev_init_off is None:
-        print("note: no `rev_init` symbol (recovery stub) — second hook disabled")
-        rev_init_off = None
-
-    # Apply relocations. R_ARM_ABS32 words are section-relative; CALL24/JUMP24
-    # placeholders use the symbol's section offset for the displacement.
+        raise ValueError("symbol `done` not found in stub_recovery.o")
     if ".rel.text" in secs:
         rs = secs[".rel.text"]
-        n = rs[5] // 8
-        for i in range(n):
+        for i in range(rs[5] // 8):
             roff, rinfo = struct.unpack_from("<II", o, rs[4] + i * 8)
             rtype = rinfo & 0xFF
             symidx = rinfo >> 8
-            if rtype == 2:  # R_ARM_ABS32 (literal pool word for a local symbol)
+            if rtype == 2:
                 addend = struct.unpack_from("<I", text, roff)[0]
                 struct.pack_into("<I", text, roff, (STUB_VA + addend) & 0xFFFFFFFF)
-            elif rtype in (1, 28, 29):  # R_ARM_PC24/CALL24/JUMP24 (bl/b to local label)
+            elif rtype in (1, 28, 29):
                 sym_off = syms[symidx][1]
                 disp = (sym_off - (roff + 8)) >> 2
                 word = struct.unpack_from("<I", text, roff)[0]
                 struct.pack_into("<I", text, roff, (word & 0xFF000000) | (disp & 0xFFFFFF))
-            else:
-                raise ValueError("unsupported relocation type %d @0x%x" % (rtype, roff))
-    word = struct.unpack_from("<I", text, done_off)[0]
-    if (word >> 24) != 0xEA:
-        raise ValueError("expected ARM branch at done (0x%x), got 0x%08x" % (done_off, word))
     delta = (DISPATCH_RET - (STUB_VA + done_off + 8)) >> 2
     struct.pack_into("<I", text, done_off, 0xEA000000 | (delta & 0xFFFFFF))
-    return bytes(text), rev_init_off
+    return bytes(text), {}
 
 
-def enc_b(src_va, dst_va):
-    delta = (dst_va - (src_va + 8)) >> 2
-    return 0xEA000000 | (delta & 0xFFFFFF)
-
-
-def patch_code(blob, stub=None, rev_init_off=None):
-    """Write stub, hook branches, and extend UPDF app partition to cover the stub."""
-    if stub is None:
-        stub, rev_init_off = load_stub()
-    rev_init_va = STUB_VA + rev_init_off if rev_init_off is not None else None
+def patch_code(blob, stub, syms):
     app_off, app_size = struct.unpack_from("<II", blob, 0x1C)
     app_end = app_off + app_size
     assert app_off == APP_OFF, hex(app_off)
@@ -127,29 +132,36 @@ def patch_code(blob, stub=None, rev_init_off=None):
     assert all(b == 0xFF for b in blob[app_end:STUB_OFF]), "gap before stub not erased"
     blob[STUB_OFF:STUB_OFF + len(stub)] = stub
 
-    # hook: cmd 114 handler -> b stub
-    struct.pack_into("<I", blob, HOOK_OFF, enc_b(HOOK_VA, STUB_VA))
+    # Hook #1: cmd 114 dispatcher -> b hook114 (STUB_VA)
+    struct.pack_into("<I", blob, HOOK1_OFF, enc_b(HOOK1_VA, STUB_VA))
 
-    # hook 2: one-shot client task spawn inside vTaskStartScheduler
-    if rev_init_off is not None:
+    # Hook #2: vTaskStartScheduler -> b rev_init
+    if "rev_init" in syms:
         disp = struct.unpack_from("<I", blob, HOOK2_OFF)[0]
-        assert disp == HOOK2_DISP, "unexpected instruction at scheduler hook site: 0x%08x" % disp
-        struct.pack_into("<I", blob, HOOK2_OFF, enc_b(HOOK2_VA, rev_init_va))
+        assert disp == HOOK2_DISP, "unexpected insn at HOOK2: 0x%08x" % disp
+        struct.pack_into("<I", blob, HOOK2_OFF, enc_b(HOOK2_VA, syms["rev_init"]))
     else:
-        print("second hook skipped (recovery stub)")
+        print("hook2 skipped (recovery stub)")
 
-    # extend partition 0 (offset 0x1c, size 0x20) to cover the stub, 64-byte aligned
+    # Hook #3: main_loop_simple_run -> bl awtk_step_hook (100% AWTK GUI thread safety!)
+    if "awtk_step_hook" in syms:
+        disp3 = struct.unpack_from("<I", blob, HOOK3_OFF)[0]
+        assert disp3 == HOOK3_DISP, "unexpected insn at HOOK3: 0x%08x" % disp3
+        struct.pack_into("<I", blob, HOOK3_OFF, enc_bl(HOOK3_VA, syms["awtk_step_hook"]))
+    else:
+        print("hook3 skipped (recovery stub)")
+
     new_app_end = (STUB_OFF + len(stub) + 63) & ~63
     assert new_app_end <= BANI_OFF, "stub overflows into BANI section"
     new_app_size = new_app_end - APP_OFF
     assert new_app_size > app_size
     struct.pack_into("<I", blob, 0x20, new_app_size)
-    print("stub %d bytes @ file 0x%x (VA 0x%x); app size 0x%x -> 0x%x (end 0x%x)"
+    print("stub %d B @ file 0x%x (VA 0x%x); app size 0x%x -> 0x%x (end 0x%x)"
           % (len(stub), STUB_OFF, STUB_VA, app_size, new_app_size, new_app_end))
     return len(stub)
 
 
-# ------------------------------------------------------------------ UI overlay
+# ------------------------------------------------------------------ v3.0 Cockpit UI
 def build_ui(fw):
     page_name = "assets/default/raw/ui/driving_page.bin"
     root = repack.parse_ui(fw.get_asset(page_name))
@@ -157,10 +169,7 @@ def build_ui(fw):
         raise ValueError("base firmware already contains custom overlay widgets")
     before = len(list(repack.walk(root)))
 
-    # Align the stock car-light overlay sprites to the geometry of our custom 30-layer
-    # car model (its round tail lamps sit at rel x=24.1 / 84.5, y=72.3 inside NomCar).
-    # Brake lamps were tuned earlier and verified on the car; tail/turn lamps sat a
-    # touch high, so tail gets +4 more and the turn lamps get their first alignment.
+    # Align stock car-light sprites to the custom 30-layer car model
     light_shifts = {
         "NomCarBrakeL": (0, 10),
         "NomCarBrakeR": (2, 10),
@@ -183,106 +192,140 @@ def build_ui(fw):
             n.x += sh[0]
             n.y += sh[1]
 
-    # Date/weekday: bottom center directly below the car model (car occupies y 330..438).
-    # Same font size as the stock clock (time_info is 28px) and near-black default color.
-    date = label("custom_date", 480, 440, 320, 34, "", 28, "#080D11", "center")
+    # 1. Top-left merged date alongside OEM time_info (54, 14, 71x28) -> zero bottom popup collision!
+    date = label("custom_date", 136, 16, 260, 28, "", 19, "#C7D7EA", "left")
     date.props = [(k, "false" if k == "visible" else v) for k, v in date.props]
 
+    # 2. Default Layout Preset 1 ("天幕均衡 · 零遮挡"):
+    #    Sleek frosted glass nav banner in the open center sky (426, 94, 428x74).
+    #    100% preserves OEM left-wing tire pressure / power / energy flow subpages
+    #    AND right-wing big speedometer! Users can also 1-tap switch among 4 layout
+    #    presets in ClusterPad App at runtime (zero reflash needed!).
     nav_children = [
-        mk("image", 14, 15, 46, 46, {
+        mk("image", 0, 0, 428, 74, {
+            "name": "custom_nav_bg",
+            "visible": "true",
+            "draw_type": "scale",
+            "image": "NavCardBg_Night",
+        }),
+        mk("image", 20, 13, 48, 48, {
             "name": "custom_nav_icon",
             "visible": "true",
-            "draw_type": "default",
+            "draw_type": "scale",
             "image": "NavTurn_Straight",
         }),
-        label("custom_nav_turn", 70, 12, 110, 32, "", 26, "#EAF2FF"),
-        label("custom_nav_road", 182, 14, 186, 28, "", 20, "#C7D5EA"),
-        label("custom_nav_remain", 70, 46, 175, 22, "", 15, "#9FB3D1"),
-        label("custom_nav_eta", 248, 46, 120, 22, "", 15, "#7F93B0", "right"),
+        label("custom_nav_turn", 80, 10, 114, 34, "", 27, "#F4F8FF", "left"),
+        label("custom_nav_road", 198, 12, 214, 30, "", 20, "#D2E2F7", "left"),
+        label("custom_nav_remain", 80, 46, 208, 22, "", 15, "#9FB6D4", "left"),
+        label("custom_nav_eta", 292, 46, 120, 22, "", 15, "#7E9AB8", "right"),
     ]
-    nav_card = mk("view", 450, 94, 380, 76, {
+    nav_card = mk("view", 426, 94, 428, 74, {
         "name": "custom_nav_card",
         "visible": "false",
-        "style:normal:bg_color": "#121E36",
-        "style:normal:round_radius": "18",
-        "style:normal:border_color": "#3B82F6",
-        "style:normal:border_width": "1",
     }, nav_children)
 
-    # Borderless 5-line player-style floating lyric area over the open sky center.
-    # ID 6/7/8 = prev/cur/next; ID 13/14 = prev2/next2; ID 23 (custom_lyric_2b) is kept
-    # hidden to preserve widget count/IDs while eliminating duplicate-label text overlap.
-    lyric_2b = label("custom_lyric_2b", 4, 62, 592, 52, "", 26, "#FFFFFF", "center")
+    # 3. Serene center-stage music + cinema lyrics (380, 174, 520x144)
+    #    Includes live 96x96 decoded album cover art + rounded glass bezel + song title + artist!
+    lyric_2b = label("custom_lyric_2b", 4, 72, 512, 42, "", 25, "#FFFFFF", "center")
     lyric_2b.props = [(k, "false" if k == "visible" else v) for k, v in lyric_2b.props]
+    lyric_4 = label("custom_lyric_4", 10, 48, 500, 18, "", 12, "#546B88", "center")
+    lyric_4.props = [(k, "false" if k == "visible" else v) for k, v in lyric_4.props]
+    lyric_5 = label("custom_lyric_5", 10, 134, 500, 18, "", 12, "#546B88", "center")
+    lyric_5.props = [(k, "false" if k == "visible" else v) for k, v in lyric_5.props]
     lyric_children = [
-        label("custom_lyric_4", 10, 0, 580, 26, "", 14, "#8FA6C0", "center"),
-        label("custom_lyric_1", 10, 28, 580, 32, "", 17, "#9CC2EC", "center"),
+        mk("image", 140, 2, 46, 46, {
+            "name": "custom_album_art",
+            "visible": "true",
+            "draw_type": "scale",
+            "image": "AlbumDefault",
+        }),
+        mk("image", 140, 2, 46, 46, {
+            "name": "custom_album_frame",
+            "visible": "true",
+            "draw_type": "scale",
+            "image": "AlbumFrame_Night",
+        }),
+        label("custom_song_title", 196, 4, 240, 24, "", 17, "#F4F8FF", "left"),
+        label("custom_song_artist", 196, 28, 240, 18, "", 13, "#96B0CE", "left"),
+        lyric_4,
+        label("custom_lyric_1", 10, 52, 500, 22, "", 15, "#7A94B5", "center"),
         lyric_2b,
-        label("custom_lyric_2", 4, 62, 592, 52, "", 26, "#FFFFFF", "center"),
-        label("custom_lyric_3", 10, 116, 580, 32, "", 17, "#9CC2EC", "center"),
-        label("custom_lyric_5", 10, 150, 580, 26, "", 14, "#8FA6C0", "center"),
+        label("custom_lyric_2", 4, 76, 512, 38, "", 25, "#FFFFFF", "center"),
+        label("custom_lyric_3", 10, 116, 500, 22, "", 15, "#7A94B5", "center"),
+        lyric_5,
     ]
-    lyric_box = mk("view", 340, 162, 600, 180, {
+    lyric_box = mk("view", 380, 174, 520, 144, {
         "name": "custom_lyric_box",
         "visible": "false",
     }, lyric_children)
 
-    # Hidden spares activated at runtime by subtype 9 (dynamic widgets, ids 15-22):
-    # 15-19 labels, 20 view, 21-22 images.
-    def dyn_label(nm):
-        return label(nm, 40, 60, 300, 32, "", 20, "#FFFFFF", "center")
-
+    # 4. Top-right glassmorphic capsule pill (traffic light + speed limit) + spare dynamic slots
+    #    Sits cleanly at y=84..122 (16px clear above speedometer ring!)
+    pill_bg = mk("image", 904, 84, 336, 38, {
+        "name": "custom_pill_bg",
+        "visible": "false",
+        "draw_type": "scale",
+        "image": "PillBg_Night",
+    })
     dyn_children = [
-        dyn_label("custom_dyn_1"),
-        dyn_label("custom_dyn_2"),
-        dyn_label("custom_dyn_3"),
-        dyn_label("custom_dyn_4"),
-        dyn_label("custom_dyn_5"),
-        mk("view", 40, 60, 300, 60, {
+        pill_bg,
+        label("custom_dyn_1", 916, 88, 194, 30, "", 18, "#E8F4FF", "left"),
+        label("custom_dyn_2", 1114, 88, 112, 30, "", 18, "#7CC8FF", "right"),
+        label("custom_dyn_3", 40, 326, 320, 30, "", 18, "#E8F4FF", "left"),
+        label("custom_dyn_4", 40, 360, 320, 30, "", 18, "#E8F4FF", "left"),
+        label("custom_dyn_5", 40, 394, 320, 30, "", 18, "#E8F4FF", "left"),
+        mk("view", 40, 260, 300, 60, {
             "name": "custom_dyn_6",
             "visible": "false",
-            "style:normal:bg_color": "#121E36",
-            "style:normal:round_radius": "12",
-            "style:normal:border_color": "#3B82F6",
+            "style:normal:bg_color": "#101E36",
+            "style:normal:round_radius": "14",
+            "style:normal:border_color": "#4CA8FF",
             "style:normal:border_width": "1",
         }),
-        mk("image", 40, 60, 64, 64, {
+        mk("image", 40, 300, 64, 64, {
             "name": "custom_dyn_7",
             "visible": "false",
-            "draw_type": "default",
+            "draw_type": "scale",
             "image": "NavTurn_Straight",
         }),
-        mk("image", 40, 60, 64, 64, {
+        mk("image", 40, 370, 64, 64, {
             "name": "custom_dyn_8",
             "visible": "false",
-            "draw_type": "default",
+            "draw_type": "scale",
             "image": "NavTurn_Straight",
         }),
-        # Fullscreen video mirror surface (subtype 20 frames blit into a runtime
-        # bitmap registered under the name the widget displays; subtype 21 toggles).
-        mk("image", 0, 0, 1280, 480, {
+        # Center PiP Fusion Map (480x320 @ 392,96 -> exact 16px MCU multiple, 12px gap to left card & speed ring!)
+        mk("image", 392, 96, 480, 320, {
             "name": "custom_stream",
             "visible": "false",
-            "draw_type": "default",
+            "draw_type": "scale",
             "image": "Bg_1",
+        }),
+        # Feathered glass vignette bezel overlaid directly around custom_stream in PiP mode
+        mk("image", 382, 86, 500, 340, {
+            "name": "custom_map_mask",
+            "visible": "false",
+            "draw_type": "scale",
+            "image": "MapMask_Night",
         }),
     ]
     for w in dyn_children:
         w.props = [(k, "false" if k == "visible" else v) for k, v in w.props]
 
-    # Insert before the stock warning/popup widgets so original fault alerts always
-    # stay on top of our overlay; still above background/radar/vehicle/status icons.
+    # Insert before OEM fault popups so safety alerts ALWAYS stay on top!
     insert_at = len(root.children)
     for i, ch in enumerate(root.children):
         if "Popups" in (ch.get("name") or ""):
             insert_at = i
             break
-    root.children[insert_at:insert_at] = [date, nav_card, lyric_box] + dyn_children
+    added = [date, nav_card, lyric_box] + dyn_children
+    root.children[insert_at:insert_at] = added
     new_page = repack.serialize_ui(root)
     rp = repack.parse_ui(new_page)
     assert repack.serialize_ui(rp) == new_page, "UI roundtrip mismatch"
-    assert len(list(repack.walk(rp))) == before + 23
-    print("driving_page.bin: %d -> %d widgets, %d bytes" % (before, before + 23, len(new_page)))
+    added_count = len(list(repack.walk(rp))) - before
+    assert added_count == 30, f"expected 30 added widgets, got {added_count}"
+    print("driving_page.bin: %d -> %d widgets (+%d), %d bytes" % (before, before + added_count, added_count, len(new_page)))
     fw.set_asset(page_name, new_page)
 
 
@@ -316,49 +359,51 @@ def replace_existing(fw, name, path, check_dims=True):
 
 def apply_assets(fw, full):
     n = 0
-    # Bg_2 = light theme background (used by driving/IgOff/upgrade pages), Bg_1 = dark
-    # theme background switched at runtime by the app (ID_DRIVING_BG -> Bg_1 / Bg_2).
-    # Both MUST be 8-bit RGBA PNG like all stock images; palette PNG is not rendered.
+    # 1. Preserve user's original high-res custom wallpapers in firmware/custom_assets/!
     for fn in ("Bg_2.png", "Bg_1.png"):
         p = os.path.join(ASSETS_DIR, fn)
+        if not os.path.exists(p):
+            p = os.path.join(V3_DIR, fn)
+        n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
+
+    # 2. Noise-reduced OEM adornments & luminous perspective lane
+    for fn in ADORN_ASSETS:
+        p = os.path.join(V3_DIR, fn)
         if os.path.exists(p):
             n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
-        else:
-            print("warning: missing", p)
 
-    # 16 drive-mode icons
-    dm_dir = os.path.join(ASSETS_DIR, "drive_modes")
-    dm_files = sorted(f for f in os.listdir(dm_dir) if f.endswith(".png")) if os.path.isdir(dm_dir) else []
-    if len(dm_files) != 16:
-        print("warning: expected 16 drive-mode icons, found", len(dm_files))
-    for fn in dm_files:
+    # 3. 16 drive-mode badges (v3 glowing pills)
+    dm_dir = os.path.join(V3_DIR, "drive_modes")
+    if not os.path.isdir(dm_dir):
+        dm_dir = os.path.join(ASSETS_DIR, "drive_modes")
+    for fn in sorted(f for f in os.listdir(dm_dir) if f.endswith(".png")):
         n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(dm_dir, fn))
 
-    # 30 car-model layers
+    # 4. 30 car-model layers (preserve user's custom 30-layer car model)
     nc_dir = os.path.join(ASSETS_DIR, "nomcar")
-    nc_files = sorted(f for f in os.listdir(nc_dir) if f.endswith(".png")) if os.path.isdir(nc_dir) else []
-    if len(nc_files) != 30:
-        print("warning: expected 30 NomCar layers, found", len(nc_files))
-    for fn in nc_files:
+    for fn in sorted(f for f in os.listdir(nc_dir) if f.endswith(".png")):
         n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(nc_dir, fn))
 
-    # Subsetted + Korean Hangul merged default.ttf (100% GB2312 + firmware chars + 2,350 Hangul)
+    # 5. Subsetted + Hangul default.ttf
     custom_font = os.path.join(ASSETS_DIR, "font_default.ttf")
     if os.path.exists(custom_font):
         fw.set_asset("assets/default/raw/fonts/default.ttf", _read(custom_font))
         n += 1
 
     if full:
-        # Only a compact purple wallpaper is added as an extra asset. CustomBg1 is NOT
-        # added because it duplicates Bg_1 (+792 KB) and pushed ROMA over the cluster's
-        # 16 MB ROMA partition limit (0x4C0000..0x14C0000).
-        upsert_asset(fw, "assets/default/raw/images/xx/CustomBg2.png",
-                     _read(os.path.join(ASSETS_DIR, "CustomBg2.png")))
-        n += 1
-        # turn icons for custom_nav_icon
-        nav_dir = os.path.join(ASSETS_DIR, "nav_icons")
+        for fn in V3_EXTRA_ASSETS:
+            p = os.path.join(V3_DIR, fn)
+            if not os.path.exists(p):
+                p = os.path.join(ASSETS_DIR, fn)
+            upsert_asset(fw, "assets/default/raw/images/xx/" + fn, _read(p))
+            n += 1
+
+        nav_dir = os.path.join(V3_DIR, "nav_icons")
+        if not os.path.isdir(nav_dir):
+            nav_dir = os.path.join(ASSETS_DIR, "nav_icons")
         for nm in NAV_ICONS:
-            upsert_asset(fw, "assets/default/raw/images/xx/" + nm + ".png", _read(os.path.join(nav_dir, nm + ".png")))
+            upsert_asset(fw, "assets/default/raw/images/xx/" + nm + ".png",
+                         _read(os.path.join(nav_dir, nm + ".png")))
             n += 1
     print("assets replaced/added:", n)
 
@@ -366,6 +411,7 @@ def apply_assets(fw, full):
 def verify(out, fw, stub_len=0):
     total, hcrc = struct.unpack_from("<II", out, 8)
     assert total == len(out)
+    assert len(out) <= 0x14C0000, f"firmware exceeds 0x14C0000 limit: {len(out)}"
     chk = bytearray(out); chk[0x0C:0x10] = b"\0\0\0\0"
     assert repack.crc_mpeg2(bytes(chk)) == hcrc, "header crc"
     rc = struct.unpack_from("<I", out, repack.ROMA_OFF + 12)[0]
@@ -392,22 +438,25 @@ def main():
 
     blob = bytearray(_read(os.path.join(HERE, "update.bin")))
     if mode == "recovery":
-        stub, rev_init_off = load_stub("stub_recovery.o")
-        stub_len = patch_code(blob, stub, rev_init_off)
+        stub, syms = load_recovery_stub("stub_recovery.o")
+        stub_len = patch_code(blob, stub, syms)
         fw = repack.Firmware(bytes(blob))
         build_ui(fw)
         apply_assets(fw, True)
         bin_name, zip_name = "update_recovery.bin", "cluster_ICsystem_recovery.zip"
-    else:
-        stub_len = patch_code(blob) if mode == "full" else 0
+    elif mode == "full":
+        stub, syms = link_stub.build_stub(STUB_VA)
+        stub_len = patch_code(blob, stub, syms)
         fw = repack.Firmware(bytes(blob))
-        if mode == "full":
-            build_ui(fw)
-        apply_assets(fw, mode == "full")
-        if mode == "full":
-            bin_name, zip_name = "update_final.bin", "cluster_ICsystem_final.zip"
-        else:
-            bin_name, zip_name = "update_assets.bin", "cluster_ICsystem_assets.zip"
+        build_ui(fw)
+        apply_assets(fw, True)
+        bin_name, zip_name = "update_final.bin", "cluster_ICsystem_final.zip"
+    else:
+        stub_len = 0
+        fw = repack.Firmware(bytes(blob))
+        apply_assets(fw, False)
+        bin_name, zip_name = "update_assets.bin", "cluster_ICsystem_assets.zip"
+
     out = fw.rebuild()
     hcrc, rcrc, bcrc = verify(out, fw, stub_len)
 

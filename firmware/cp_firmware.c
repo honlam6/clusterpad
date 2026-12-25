@@ -1,0 +1,1317 @@
+/*
+ * ClusterPad v3.0 C Firmware Engine (AMT630HV100 / FreeRTOS + AWTK ARMv7).
+ *
+ * First-principles architecture:
+ *  1. 100% AWTK Main-Thread Safety:
+ *     - Neither rev_task (TCP 10004), udp_task (UDP 10005), nor hook114 (legacy 10003)
+ *       ever calls any AWTK API directly!
+ *     - Producers write into lock-free Single-Producer Single-Consumer (SPSC) ring buffers
+ *       and a double-buffered compressed video slot.
+ *     - cp_ui_tick() runs at ~60 Hz inside main_loop_simple_run (hooked at 0x201B34A8),
+ *       draining control commands and decoding ready video frames exclusively on the AWTK
+ *       GUI thread right before Vivante OpenGL frame rendering.
+ *  2. O(1) Widget Pointer Cache + Atomic Batch Commit (subtype 22):
+ *     - Eliminates O(N) 317-widget tree traversal on every frame and coalesces invalidation.
+ *  3. Dual High-Speed Compressed Video Codecs over Dedicated UDP 10005 (and TCP subtype 20):
+ *     - fmt 5: Raw RGB565 (backward compatible)
+ *     - fmt 6: Tile-Delta RLE-16 RGB565 (sub-millisecond lossless dirty-rect updates)
+ *     - fmt 7: Direct-to-RGB565 Baseline JPEG (tjpgd_mini.h, 15-45 KB/frame, zero malloc)
+ *  4. Center PiP Fusion (mode 1) + Fullscreen (mode 2) Stream Control (subtype 21):
+ *     - Mode 1 places live map cleanly inside center stage with feathered mask while
+ *       preserving speed, gear, battery, warnings, and left nav card!
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include "tjpgd_mini.h"
+
+/* =====================================================================
+ * Firmware Version & Protocol Constants
+ * ===================================================================== */
+#define CP_FW_VER           0x43500301U /* 'CP' + v3.1 (live album art + feathered PiP + UDP) */
+#define CP_FRAME_TYPE       0x00000072U
+#define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
+
+#define CP_DEF_IP           0x6302A8C0U /* 192.168.2.99 in LE memory bytes */
+#define CP_DEF_TCP_PORT     10004U
+#define CP_DEF_UDP_PORT     10005U
+
+#define CP_INIT_DELAY_MS    1500U
+#define CP_RCV_TMO_MS       3000U
+#define CP_SND_TMO_MS       3000U
+#define CP_BACKOFF_MIN      500U
+#define CP_BACKOFF_MAX      4000U
+
+#define CP_MAX_WIDGETS      31U
+#define CP_CTRL_Q_SIZE      16384U      /* Must be power of 2 */
+#define CP_LEG_Q_SIZE       4096U       /* Must be power of 2 */
+#define CP_TCP_RX_SIZE      24576U      /* 24 KB: covers control + batch + 16 KB album art */
+#define CP_VID_SLOT_SIZE    65536U      /* 64 KB compressed JPEG / Tile-RLE frame (lazy alloc!) */
+#define CP_ALBUM_MAX_BYTES  16384U      /* 16 KB max JPEG for 96x96 album cover */
+#define CP_ALBUM_W          96U
+#define CP_ALBUM_H          96U
+#define CP_MAX_RAW_W        1280U
+#define CP_MAX_RAW_H        480U
+#define CP_PIP_X            392
+#define CP_PIP_Y            96
+#define CP_PIP_W            480
+#define CP_PIP_H            320
+
+#define CP_STREAM_FMT_RAW   5U
+#define CP_STREAM_FMT_TILE  6U
+#define CP_STREAM_FMT_JPEG  7U
+
+/* =====================================================================
+ * Verified OEM Firmware Function Bindings (AMT630HV100 / app_cluster.bin)
+ * ===================================================================== */
+#ifdef HOST_TEST
+/* Provided by host test harness */
+extern void *host_find_widget(const char *name);
+extern void  host_widget_set_text(void *w, const char *utf8);
+extern void  host_widget_set_visible(void *w, int vis);
+extern void  host_widget_set_style(void *w, const char *key, const char *val);
+extern void  host_image_set(void *w, const char *name);
+extern void  host_widget_invalidate(void *w);
+extern void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
+extern void *host_image_mgr_get(void);
+extern void  host_image_mgr_add(void *m, const char *name, void *bm);
+extern void *host_malloc(uint32_t sz);
+extern void  host_free(void *p);
+#define BARRIER() __sync_synchronize()
+#else
+
+typedef void *(*fn_look_a_t)(void);
+typedef void *(*fn_look_b_t)(void *a);
+typedef void *(*fn_widget_find_t)(void *win, const char *name, int recursive);
+typedef int   (*fn_w_settext_t)(void *w, const char *utf8);
+typedef int   (*fn_w_setvis_t)(void *w, int vis);
+typedef int   (*fn_w_setstyle_t)(void *w, const char *key, const char *val);
+typedef int   (*fn_img_set_t)(void *w, const char *name);
+typedef int   (*fn_w_inval_t)(void *w);
+typedef void *(*fn_bm_create_t)(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
+typedef void *(*fn_mgr_get_t)(void);
+typedef int   (*fn_mgr_add_t)(void *mgr, const char *name, void *bm);
+
+typedef int   (*fn_xtask_create_t)(void (*fn)(void *), const char *name, uint32_t depth,
+                                   void *param, uint32_t prio, void **handle);
+typedef void  (*fn_vtask_delay_t)(uint32_t ticks);
+typedef void *(*fn_pvmalloc_t)(uint32_t sz);
+typedef void  (*fn_pvfree_t)(void *p);
+typedef void *(*fn_memcpy_t)(void *dst, const void *src, uint32_t n);
+
+typedef void *(*fn_frt_socket_t)(int domain, int type, int proto);
+typedef int   (*fn_frt_bind_t)(void *sock, const void *addr, uint32_t addrlen);
+typedef int   (*fn_frt_connect_t)(void *sock, const void *addr, uint32_t addrlen);
+typedef int   (*fn_frt_recv_t)(void *sock, void *buf, uint32_t len, uint32_t flags);
+typedef int   (*fn_frt_recvfrom_t)(void *sock, void *buf, uint32_t len, uint32_t flags,
+                                   void *src_addr, uint32_t *addrlen);
+typedef int   (*fn_frt_send_t)(void *sock, const void *buf, uint32_t len, uint32_t flags);
+typedef int   (*fn_frt_close_t)(void *sock);
+typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *val, uint32_t len);
+
+#define OEM_LOOK_A      ((fn_look_a_t)0x2014cbf8U)
+#define OEM_LOOK_B      ((fn_look_b_t)0x2014d1e8U)
+#define OEM_WIDGET_FIND ((fn_widget_find_t)0x20150e50U)
+#define OEM_W_SETTEXT   ((fn_w_settext_t)0x2014f32cU)
+#define OEM_W_SETVIS    ((fn_w_setvis_t)0x2015108cU)
+#define OEM_W_SETSTYLE  ((fn_w_setstyle_t)0x20159cd4U)
+#define OEM_IMG_SET     ((fn_img_set_t)0x201b429cU)
+#define OEM_W_INVAL     ((fn_w_inval_t)0x20157358U)
+#define OEM_BM_CREATE   ((fn_bm_create_t)0x200a48ccU)
+#define OEM_MGR_GET     ((fn_mgr_get_t)0x200aa0e8U)
+#define OEM_MGR_ADD     ((fn_mgr_add_t)0x200aa2ccU)
+
+#define OEM_XTASKCREATE ((fn_xtask_create_t)0x20051d98U)
+#define OEM_VTASKDELAY  ((fn_vtask_delay_t)0x200521b8U)
+#define OEM_PVMALLOC    ((fn_pvmalloc_t)0x200516c0U)
+#define OEM_PVFREE      ((fn_pvfree_t)0x20051898U)
+#define OEM_MEMCPY      ((fn_memcpy_t)0x2004d0a0U)
+
+#define OEM_FRT_SOCKET   ((fn_frt_socket_t)0x200b4b84U)
+#define OEM_FRT_BIND     ((fn_frt_bind_t)0x200b52a0U)
+#define OEM_FRT_CONNECT  ((fn_frt_connect_t)0x200b5e28U)
+#define OEM_FRT_RECV     ((fn_frt_recv_t)0x200b60acU)
+#define OEM_FRT_RECVFROM ((fn_frt_recvfrom_t)0x200b4f4cU)
+#define OEM_FRT_SEND     ((fn_frt_send_t)0x200b63b8U)
+#define OEM_FRT_CLOSE    ((fn_frt_close_t)0x200b548cU)
+#define OEM_FRT_SETSOPT  ((fn_frt_setsopt_t)0x200b5690U)
+
+#define BARRIER() __asm__ volatile("dmb sy" ::: "memory")
+#endif
+
+/* =====================================================================
+ * Minimal Freestanding Helpers (avoid implicit libgcc/libc calls)
+ * ===================================================================== */
+static void cp_memset(void *dst, uint8_t v, uint32_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    while (n--) *p++ = v;
+}
+
+static void cp_memcpy(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if ((((uintptr_t)d | (uintptr_t)s) & 3U) == 0U) {
+        uint32_t *dw = (uint32_t *)d;
+        const uint32_t *sw = (const uint32_t *)s;
+        while (n >= 4U) { *dw++ = *sw++; n -= 4U; }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
+    while (n--) *d++ = *s++;
+}
+
+static void cp_memmove_fwd(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n--) *d++ = *s++;
+}
+
+static int cp_streq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (*a == *b);
+}
+
+static void cp_name_copy(char *dst, const char *src, uint32_t max_len) {
+    uint32_t i = 0;
+    while (i + 1U < max_len && src[i] != '\0') { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
+static inline uint16_t rd_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline int16_t rd_le16s(const uint8_t *p) {
+    return (int16_t)rd_le16(p);
+}
+
+static inline uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* =====================================================================
+ * Widget Name Table (IDs 1..27; 1..24 100% compatible with v2.17)
+ * ===================================================================== */
+static const char *const CP_WIDGET_NAMES[CP_MAX_WIDGETS] = {
+    "custom_date",       /* 1  */
+    "custom_nav_turn",   /* 2  */
+    "custom_nav_road",   /* 3  */
+    "custom_nav_remain", /* 4  */
+    "custom_nav_eta",    /* 5  */
+    "custom_lyric_1",    /* 6  */
+    "custom_lyric_2",    /* 7  */
+    "custom_lyric_3",    /* 8  */
+    "custom_nav_card",   /* 9  */
+    "DrivingBg",         /* 10 */
+    "custom_nav_icon",   /* 11 */
+    "custom_lyric_box",  /* 12 */
+    "custom_lyric_4",    /* 13 */
+    "custom_lyric_5",    /* 14 */
+    "custom_dyn_1",      /* 15 */
+    "custom_dyn_2",      /* 16 */
+    "custom_dyn_3",      /* 17 */
+    "custom_dyn_4",      /* 18 */
+    "custom_dyn_5",      /* 19 */
+    "custom_dyn_6",      /* 20 */
+    "custom_dyn_7",      /* 21 */
+    "custom_dyn_8",      /* 22 */
+    "custom_lyric_2b",   /* 23 */
+    "custom_stream",     /* 24 */
+    "custom_nav_bg",     /* 25 (v3.0 glassmorphic nav backdrop) */
+    "custom_map_mask",   /* 26 (v3.0 feathered PiP map frame overlay) */
+    "custom_pill_bg",    /* 27 (v3.0 glassmorphic top-right info pill) */
+    "custom_album_art",  /* 28 (v3.1 live decoded RGB565 album cover bitmap) */
+    "custom_album_frame",/* 29 (v3.1 rounded glass bezel over album art) */
+    "custom_song_title", /* 30 (v3.1 live song title) */
+    "custom_song_artist" /* 31 (v3.1 live artist name) */
+};
+
+/* =====================================================================
+ * SPSC Ring Buffer (Single-Producer Single-Consumer, lock-free!)
+ * Each message stored as: [u8 subtype][u8 rsv][u16 len][payload...][pad to 4B]
+ * ===================================================================== */
+typedef struct {
+    volatile uint32_t head; /* Written only by producer */
+    volatile uint32_t tail; /* Written only by consumer */
+    uint32_t mask;
+    uint8_t *buf;
+} spsc_q_t;
+
+static void spsc_init(spsc_q_t *q, uint8_t *buf, uint32_t size_pow2) {
+    q->head = 0;
+    q->tail = 0;
+    q->mask = size_pow2 - 1U;
+    q->buf = buf;
+}
+
+static inline uint32_t spsc_used(const spsc_q_t *q) {
+    return q->head - q->tail;
+}
+
+static inline uint32_t spsc_free(const spsc_q_t *q) {
+    return (q->mask + 1U) - (q->head - q->tail);
+}
+
+static void spsc_write_bytes(spsc_q_t *q, uint32_t pos, const uint8_t *src, uint32_t n) {
+    uint32_t cap = q->mask + 1U;
+    uint32_t idx = pos & q->mask;
+    uint32_t first = cap - idx;
+    if (first >= n) {
+        cp_memcpy(q->buf + idx, src, n);
+    } else {
+        cp_memcpy(q->buf + idx, src, first);
+        cp_memcpy(q->buf, src + first, n - first);
+    }
+}
+
+static void spsc_read_bytes(spsc_q_t *q, uint32_t pos, uint8_t *dst, uint32_t n) {
+    uint32_t cap = q->mask + 1U;
+    uint32_t idx = pos & q->mask;
+    uint32_t first = cap - idx;
+    if (first >= n) {
+        cp_memcpy(dst, q->buf + idx, n);
+    } else {
+        cp_memcpy(dst, q->buf + idx, first);
+        cp_memcpy(dst + first, q->buf, n - first);
+    }
+}
+
+static int spsc_push(spsc_q_t *q, uint8_t subtype, const uint8_t *payload, uint16_t len) {
+    uint32_t rec_len = (4U + (uint32_t)len + 3U) & ~3U;
+    if (rec_len > q->mask + 1U || spsc_free(q) < rec_len) return 0;
+    uint8_t hdr[4];
+    hdr[0] = subtype;
+    hdr[1] = 0;
+    hdr[2] = (uint8_t)(len & 0xFFU);
+    hdr[3] = (uint8_t)(len >> 8);
+    uint32_t h = q->head;
+    spsc_write_bytes(q, h, hdr, 4U);
+    if (len > 0) spsc_write_bytes(q, h + 4U, payload, len);
+    BARRIER();
+    q->head = h + rec_len;
+    return 1;
+}
+
+static int spsc_pop(spsc_q_t *q, uint8_t *subtype, uint8_t *dst, uint16_t max_len, uint16_t *out_len) {
+    uint32_t avail = spsc_used(q);
+    if (avail < 4U) return 0;
+    BARRIER();
+    uint32_t t = q->tail;
+    uint8_t hdr[4];
+    spsc_read_bytes(q, t, hdr, 4U);
+    uint16_t len = (uint16_t)((uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8));
+    uint32_t rec_len = (4U + (uint32_t)len + 3U) & ~3U;
+    if (avail < rec_len) return 0;
+    *subtype = hdr[0];
+    uint16_t copy_n = len <= max_len ? len : max_len;
+    if (copy_n > 0) spsc_read_bytes(q, t + 4U, dst, copy_n);
+    *out_len = copy_n;
+    BARRIER();
+    q->tail = t + rec_len;
+    return 1;
+}
+
+/* =====================================================================
+ * Double-Buffered Compressed Video Slot + UDP Reassembly State
+ * ===================================================================== */
+typedef struct {
+    uint8_t  fmt;
+    uint8_t  flags;
+    uint16_t frame_id;
+    uint32_t len;
+    uint8_t  data[CP_VID_SLOT_SIZE];
+} cp_vid_slot_t;
+
+typedef struct {
+    /* Network config & sockets */
+    void    *tcp_sock;
+    volatile uint32_t rev_enabled;
+    volatile uint32_t target_ip;
+    volatile uint32_t target_port;
+    uint32_t backoff_ms;
+    uint32_t rx_pkt_cnt;
+    uint32_t hb_cnt;
+
+    /* Pending ACK from UI thread back to rev_task */
+    volatile uint32_t ack_pending;
+    uint8_t  ack_frame[24];
+    uint8_t  hb_frame[24];
+
+    /* SPSC queues (producer -> AWTK main thread) */
+    spsc_q_t ctrl_q;
+    spsc_q_t leg_q;
+    uint8_t  ctrl_buf[CP_CTRL_Q_SIZE];
+    uint8_t  leg_buf[CP_LEG_Q_SIZE];
+
+    /* TCP receive scratch buffer */
+    uint8_t *tcp_rx;
+    uint32_t tcp_rx_cap;
+    uint32_t tcp_rx_fill;
+
+    /* Double-buffered video slots (lazily allocated ONLY when video streaming starts!) */
+    cp_vid_slot_t *vid_slot[2];
+    volatile uint32_t vid_ready_seq;   /* Incremented when a new frame is ready */
+    volatile uint32_t vid_ready_idx;   /* 0 or 1: front slot ready for consumer */
+    volatile uint32_t vid_consumed_seq;/* Last seq consumed by AWTK thread */
+    uint32_t vid_write_idx;            /* Owned by UDP task (or TCP fallback) */
+
+    /* Live album cover art slot (subtype 23 -> AWTK main thread JPEG decode) */
+    uint8_t  album_buf[CP_ALBUM_MAX_BYTES];
+    uint32_t album_len;
+    volatile uint32_t album_ready_seq;
+    volatile uint32_t album_consumed_seq;
+    void    *album_bm;
+
+    /* UDP reassembly tracking (owned exclusively by udp_task) */
+    uint16_t udp_cur_fid;
+    uint16_t udp_total_chunks;
+    uint16_t udp_got_chunks;
+    uint32_t udp_max_end;
+    uint8_t  udp_chunk_mask[64];       /* Up to 64 chunks * 1024..1400 B = 64+ KB */
+
+    /* AWTK main-thread-only state */
+    void    *last_root_win;
+    void    *wcache[CP_MAX_WIDGETS];
+    uint32_t dyn_alloc_mask;
+    char     dyn_names[8][24];
+    void    *stream_bm_pip;
+    void    *stream_bm_full;
+    uint32_t stream_full_w;
+    uint32_t stream_full_h;
+    uint8_t  stream_mode;              /* 0=off, 1=PiP, 2=fullscreen */
+    jdec_ctx_t jdec;
+    uint8_t  ui_scratch[512];
+    uint8_t  ui_msg_buf[2048];
+    uint8_t  udp_pkt_buf[1504];
+} cp_state_t;
+
+/* Single 4-byte global pointer in .data (initialized to 0 in flash image) */
+static cp_state_t *volatile g_cp = (cp_state_t *)0;
+
+/* =====================================================================
+ * Frame Builder Helper (24-byte control/heartbeat/ack frames)
+ * ===================================================================== */
+static void cp_mkframe24(uint8_t *buf, uint32_t subtype, uint32_t payload_word) {
+    buf[0] = 0xFF; buf[1] = 0x5A; buf[2] = 0xFF; buf[3] = 0xA5;
+    wr_le32(buf + 4, CP_FRAME_TYPE);
+    wr_le32(buf + 8, subtype);
+    wr_le32(buf + 12, 4U);
+    wr_le32(buf + 16, payload_word);
+    buf[20] = 0xFF; buf[21] = 0xA5; buf[22] = 0xFF; buf[23] = 0x5A;
+}
+
+/* =====================================================================
+ * AWTK Main-Thread Helpers (ONLY called inside cp_ui_tick!)
+ * ===================================================================== */
+static void *ui_find_widget(cp_state_t *st, uint8_t id) {
+    if (id < 1U || id > CP_MAX_WIDGETS) return (void *)0;
+#ifdef HOST_TEST
+    if (!st->wcache[id - 1U]) {
+        st->wcache[id - 1U] = host_find_widget(CP_WIDGET_NAMES[id - 1U]);
+    }
+    return st->wcache[id - 1U];
+#else
+    void *a = OEM_LOOK_A();
+    void *win = OEM_LOOK_B(a);
+    if (!win) return (void *)0;
+    if (win != st->last_root_win) {
+        st->last_root_win = win;
+        for (uint32_t i = 0; i < CP_MAX_WIDGETS; i++) st->wcache[i] = (void *)0;
+    }
+    void *w = st->wcache[id - 1U];
+    if (!w) {
+        w = OEM_WIDGET_FIND(win, CP_WIDGET_NAMES[id - 1U], 1);
+        st->wcache[id - 1U] = w;
+    }
+    return w;
+#endif
+}
+
+static inline void ui_set_text(void *w, const char *s) {
+#ifdef HOST_TEST
+    host_widget_set_text(w, s);
+#else
+    OEM_W_SETTEXT(w, s);
+#endif
+}
+
+static inline void ui_set_vis(void *w, int v) {
+#ifdef HOST_TEST
+    host_widget_set_visible(w, v);
+#else
+    OEM_W_SETVIS(w, v);
+#endif
+}
+
+static inline void ui_set_style(void *w, const char *k, const char *v) {
+#ifdef HOST_TEST
+    host_widget_set_style(w, k, v);
+#else
+    OEM_W_SETSTYLE(w, k, v);
+#endif
+}
+
+static inline void ui_set_img(void *w, const char *name) {
+#ifdef HOST_TEST
+    host_image_set(w, name);
+#else
+    OEM_IMG_SET(w, name);
+#endif
+}
+
+static inline void ui_inval(void *w) {
+#ifdef HOST_TEST
+    host_widget_invalidate(w);
+#else
+    OEM_W_INVAL(w);
+#endif
+}
+
+static void ui_apply_geom(void *w, const uint8_t *p8) {
+    /* Invalidate old rect BEFORE moving/resizing to prevent ghosting */
+    ui_inval(w);
+    int32_t *fields = (int32_t *)w; /* Verified: x@0, y@4, w@8, h@12 */
+    int32_t x = rd_le16s(p8);
+    int32_t y = rd_le16s(p8 + 2);
+    int32_t ww = rd_le16s(p8 + 4);
+    int32_t hh = rd_le16s(p8 + 6);
+    if (x != -1) {
+        if (x > 2000) x = 2000;
+        if (x < -2000) x = -2000;
+        fields[0] = x;
+    }
+    if (y != -1) {
+        if (y > 2000) y = 2000;
+        if (y < -2000) y = -2000;
+        fields[1] = y;
+    }
+    if (ww > 0) {
+        if (ww > (int32_t)CP_MAX_RAW_W) ww = (int32_t)CP_MAX_RAW_W;
+        fields[2] = ww;
+    }
+    if (hh > 0) {
+        if (hh > (int32_t)CP_MAX_RAW_H) hh = (int32_t)CP_MAX_RAW_H;
+        fields[3] = hh;
+    }
+}
+
+/* =====================================================================
+ * Tile-Delta RLE-16 RGB565 Decoder (fmt = 6)
+ * Header: [u16 frame_w][u16 frame_h][u16 tile_count]
+ * Tile:   [u16 tx][u16 ty][u16 tw][u16 th][u16 payload_bytes][rle16 stream...]
+ * RLE-16 stream tokens:
+ *   byte tag:
+ *     bit7 == 1 -> run of (tag & 0x7F) + 1 identical RGB565 pixels (followed by 2B pixel)
+ *     bit7 == 0 -> literal run of (tag + 1) RGB565 pixels (followed by 2*(tag+1) bytes)
+ * Sub-millisecond on ARMv7; lossless crisp map text & incremental dirty tiles!
+ * ===================================================================== */
+static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
+                                uint16_t *dst, uint32_t dst_w, uint32_t dst_h) {
+    if (len < 6U) return -1;
+    uint32_t tile_cnt = rd_le16(src + 4);
+    uint32_t pos = 6U;
+    for (uint32_t t = 0; t < tile_cnt; t++) {
+        if (pos + 10U > len) return -2;
+        uint32_t tx = rd_le16(src + pos);
+        uint32_t ty = rd_le16(src + pos + 2);
+        uint32_t tw = rd_le16(src + pos + 4);
+        uint32_t th = rd_le16(src + pos + 6);
+        uint32_t plen = rd_le16(src + pos + 8);
+        pos += 10U;
+        if (pos + plen > len) return -3;
+        if (tw == 0 || th == 0 || tx >= dst_w || ty >= dst_h) {
+            pos += plen;
+            continue;
+        }
+        const uint8_t *p = src + pos;
+        const uint8_t *end = p + plen;
+        uint32_t total_px = tw * th;
+        uint32_t written = 0;
+        uint32_t lx = 0, ly = 0;
+        while (p < end && written < total_px) {
+            uint8_t tag = *p++;
+            if (tag & 0x80U) {
+                uint32_t run = (uint32_t)(tag & 0x7FU) + 1U;
+                if (p + 2U > end) break;
+                uint16_t pix = rd_le16(p);
+                p += 2U;
+                while (run-- && written < total_px) {
+                    if (tx + lx < dst_w && ty + ly < dst_h) {
+                        dst[(ty + ly) * dst_w + (tx + lx)] = pix;
+                    }
+                    if (++lx == tw) { lx = 0; ly++; }
+                    written++;
+                }
+            } else {
+                uint32_t lit = (uint32_t)tag + 1U;
+                if (p + lit * 2U > end) break;
+                while (lit-- && written < total_px) {
+                    uint16_t pix = rd_le16(p);
+                    p += 2U;
+                    if (tx + lx < dst_w && ty + ly < dst_h) {
+                        dst[(ty + ly) * dst_w + (tx + lx)] = pix;
+                    }
+                    if (++lx == tw) { lx = 0; ly++; }
+                    written++;
+                }
+            }
+        }
+        pos += plen;
+    }
+    return 0;
+}
+
+static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t w, uint32_t h,
+                                     const char **out_name, uint32_t *out_w, uint32_t *out_h) {
+    if (w < 1U || w > CP_MAX_RAW_W || h < 1U || h > CP_MAX_RAW_H) return (void *)0;
+    int is_pip = (w == CP_PIP_W && h == CP_PIP_H);
+    if (is_pip) {
+        if (!st->stream_bm_pip) {
+#ifdef HOST_TEST
+            void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
+            void *mgr = host_image_mgr_get();
+            if (bm && mgr) host_image_mgr_add(mgr, "STRM", bm);
+#else
+            void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
+            void *mgr = OEM_MGR_GET();
+            if (bm && mgr) OEM_MGR_ADD(mgr, "STRM", bm);
+#endif
+            st->stream_bm_pip = bm;
+        }
+        *out_name = "STRM";
+        *out_w = CP_PIP_W;
+        *out_h = CP_PIP_H;
+        return st->stream_bm_pip;
+    }
+    if (!st->stream_bm_full) {
+#ifdef HOST_TEST
+        void *bm = host_bitmap_create_ex(w, h, w * 2U, CP_STREAM_FMT_RAW);
+        void *mgr = host_image_mgr_get();
+        if (bm && mgr) host_image_mgr_add(mgr, "STRF", bm);
+#else
+        void *bm = OEM_BM_CREATE(w, h, w * 2U, CP_STREAM_FMT_RAW);
+        void *mgr = OEM_MGR_GET();
+        if (bm && mgr) OEM_MGR_ADD(mgr, "STRF", bm);
+#endif
+        if (!bm) return (void *)0;
+        st->stream_bm_full = bm;
+        st->stream_full_w = w;
+        st->stream_full_h = h;
+    }
+    *out_name = "STRF";
+    *out_w = st->stream_full_w;
+    *out_h = st->stream_full_h;
+    return st->stream_bm_full;
+}
+
+static void ui_process_video(cp_state_t *st, uint8_t fmt, const uint8_t *payload, uint32_t len) {
+    if (len < 4U) return;
+    uint32_t fw = rd_le16(payload);
+    uint32_t fh = rd_le16(payload + 2);
+    const char *bname = "STRM";
+    uint32_t bw = 0, bh = 0;
+    void *bm = ui_ensure_stream_bitmap(st, fw, fh, &bname, &bw, &bh);
+    if (!bm) return;
+
+    /* Verified in ANALYSIS.md: AWTK bitmap pixel data pointer is @ bm + 0x14 */
+    uint8_t *pixels = *(uint8_t **)((uint8_t *)bm + 0x14);
+    if (!pixels) return;
+
+    int ok = -1;
+    if (fmt == CP_STREAM_FMT_RAW) {
+        uint32_t copy_n = len - 4U;
+        uint32_t max_b = bw * bh * 2U;
+        if (copy_n > max_b) copy_n = max_b;
+        cp_memcpy(pixels, payload + 4U, copy_n);
+        ok = 0;
+    } else if (fmt == CP_STREAM_FMT_TILE) {
+        ok = cp_decode_tile_rle16(payload, len, (uint16_t *)pixels, bw, bh);
+    } else if (fmt == CP_STREAM_FMT_JPEG) {
+        ok = jdec_decode_rgb565(&st->jdec, payload + 4U, len - 4U,
+                                (uint16_t *)pixels, bw, bh);
+    }
+    if (ok == 0) {
+        void *sw = ui_find_widget(st, 24U);
+        if (sw) {
+            ui_set_img(sw, bname);
+            ui_inval(sw);
+        }
+    }
+}
+
+/* =====================================================================
+ * Single Widget Command Execution (runs strictly on AWTK main thread)
+ * Returns touched widget pointer (for coalesced invalidation in batches).
+ * ===================================================================== */
+static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t len, int defer_inval) {
+    if (sub >= 1U && sub <= 8U) {
+        if (len < 1U) return (void *)0;
+        uint8_t wid = p[0];
+        void *w = ui_find_widget(st, wid);
+        if (!w) return (void *)0;
+        uint16_t slen = (uint16_t)(len - 1U);
+        if (slen > 255U) slen = 255U;
+        uint8_t *tmp = st->ui_scratch;
+        if (slen > 0) cp_memcpy(tmp, p + 1U, slen);
+        tmp[slen] = 0;
+
+        if (sub == 1U) {
+            ui_set_text(w, (const char *)tmp);
+        } else if (sub == 2U) {
+            ui_set_vis(w, (slen > 0 && tmp[0] == '1') ? 1 : 0);
+        } else if (sub == 3U) {
+            ui_set_style(w, "text_color", (const char *)tmp);
+        } else if (sub == 4U) {
+            ui_set_img(w, (const char *)tmp);
+        } else if (sub == 5U) {
+            ui_set_style(w, "bg_color", (const char *)tmp);
+        } else if (sub == 6U) {
+            ui_set_style(w, "border_color", (const char *)tmp);
+        } else if (sub == 7U) {
+            /* key\0value\0 */
+            uint16_t sep = 0;
+            while (sep < slen && tmp[sep] != 0) sep++;
+            if (sep + 1U <= slen) {
+                ui_set_style(w, (const char *)tmp, (const char *)(tmp + sep + 1U));
+            }
+        } else if (sub == 8U) {
+            if (slen >= 8U) ui_apply_geom(w, tmp);
+        }
+        if (!defer_inval) ui_inval(w);
+        return w;
+    }
+
+    if (sub == 9U) { /* createWidget (activate spare slot 15..22, idempotent) */
+        if (len < 13U) return (void *)0;
+        uint8_t tcode = p[3];
+        uint8_t base_id = 0, count = 0;
+        if (tcode == 1U) { base_id = 15U; count = 5U; }
+        else if (tcode == 2U) { base_id = 20U; count = 1U; }
+        else if (tcode == 3U) { base_id = 21U; count = 2U; }
+        else { return (void *)0; }
+
+        char nm[24];
+        cp_name_copy(nm, (const char *)(p + 12U), 24U);
+        uint8_t chosen = 0, status = 2U;
+
+        /* Pass 1: already bound to same name */
+        for (uint8_t i = 0; i < count; i++) {
+            uint8_t id = (uint8_t)(base_id + i);
+            uint32_t bit = 1U << (id - 15U);
+            if ((st->dyn_alloc_mask & bit) && cp_streq(st->dyn_names[id - 15U], nm)) {
+                chosen = id; status = 0U; break;
+            }
+        }
+        /* Pass 2: first free slot */
+        if (chosen == 0) {
+            for (uint8_t i = 0; i < count; i++) {
+                uint8_t id = (uint8_t)(base_id + i);
+                uint32_t bit = 1U << (id - 15U);
+                if (!(st->dyn_alloc_mask & bit)) {
+                    chosen = id; status = 0U;
+                    st->dyn_alloc_mask |= bit;
+                    cp_name_copy(st->dyn_names[id - 15U], nm, 24U);
+                    break;
+                }
+            }
+        }
+        void *w = (status == 0U) ? ui_find_widget(st, chosen) : (void *)0;
+        if (w) {
+            ui_apply_geom(w, p + 4U);
+            ui_set_vis(w, 1);
+            if (!defer_inval) ui_inval(w);
+        } else if (status == 0U) {
+            status = 1U; chosen = 0U;
+        }
+        /* Queue subtype-12 ACK back to rev_task */
+        uint32_t ack_word = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+                          | ((uint32_t)status << 16) | ((uint32_t)chosen << 24);
+        cp_mkframe24(st->ack_frame, 12U, ack_word);
+        BARRIER();
+        st->ack_pending = 1U;
+        return w;
+    }
+
+    if (sub == 14U) { /* releaseWidget */
+        if (len < 1U) return (void *)0;
+        uint8_t id = p[0];
+        if (id >= 15U && id <= 22U) {
+            uint32_t bit = 1U << (id - 15U);
+            st->dyn_alloc_mask &= ~bit;
+            st->dyn_names[id - 15U][0] = '\0';
+            void *w = ui_find_widget(st, id);
+            if (w) {
+                ui_set_vis(w, 0);
+                if (!defer_inval) ui_inval(w);
+                return w;
+            }
+        }
+        return (void *)0;
+    }
+
+    if (sub == 15U) { /* setOpacity [id][u8 0..255] */
+        if (len < 2U) return (void *)0;
+        void *w = ui_find_widget(st, p[0]);
+        if (!w) return (void *)0;
+        uint32_t v = p[1];
+        char num[4];
+        uint32_t pos = 0;
+        uint32_t h = 0, t = 0;
+        while (v >= 100U) { v -= 100U; h++; }
+        while (v >= 10U)  { v -= 10U;  t++; }
+        if (h > 0U) { num[pos++] = (char)('0' + h); num[pos++] = (char)('0' + t); }
+        else if (t > 0U) { num[pos++] = (char)('0' + t); }
+        num[pos++] = (char)('0' + v);
+        num[pos] = '\0';
+        ui_set_style(w, "opacity", num);
+        if (!defer_inval) ui_inval(w);
+        return w;
+    }
+
+    if (sub == 21U) { /* stream surface control: 0=off, 1=PiP Fusion, 2=Fullscreen */
+        if (len < 1U) return (void *)0;
+        uint8_t mode = p[0];
+        st->stream_mode = mode;
+        void *sw = ui_find_widget(st, 24U);
+        void *mw = ui_find_widget(st, 26U); /* custom_map_mask */
+        void *lb = ui_find_widget(st, 12U); /* custom_lyric_box */
+        void *nc = ui_find_widget(st, 9U);  /* custom_nav_card */
+        if (!sw) return (void *)0;
+        if (mode == 0U) {
+            ui_set_vis(sw, 0);
+            if (mw) { ui_set_vis(mw, 0); ui_inval(mw); }
+            ui_inval(sw);
+        } else {
+            /* Optional explicit rect: [mode][i16 x][i16 y][i16 w][i16 h] */
+            uint8_t rect_buf[8];
+            if (len >= 9U) {
+                cp_memcpy(rect_buf, p + 1U, 8U);
+            } else if (mode == 1U) {
+                /* Center PiP Fusion: keeps speed, gear, battery, warnings & left nav card visible! */
+                int16_t rx = CP_PIP_X, ry = CP_PIP_Y, rw = CP_PIP_W, rh = CP_PIP_H;
+                rect_buf[0] = (uint8_t)(rx & 0xFF); rect_buf[1] = (uint8_t)(rx >> 8);
+                rect_buf[2] = (uint8_t)(ry & 0xFF); rect_buf[3] = (uint8_t)(ry >> 8);
+                rect_buf[4] = (uint8_t)(rw & 0xFF); rect_buf[5] = (uint8_t)(rw >> 8);
+                rect_buf[6] = (uint8_t)(rh & 0xFF); rect_buf[7] = (uint8_t)(rh >> 8);
+            } else {
+                int16_t rx = 0, ry = 0, rw = 1280, rh = 480;
+                rect_buf[0] = (uint8_t)(rx & 0xFF); rect_buf[1] = (uint8_t)(rx >> 8);
+                rect_buf[2] = (uint8_t)(ry & 0xFF); rect_buf[3] = (uint8_t)(ry >> 8);
+                rect_buf[4] = (uint8_t)(rw & 0xFF); rect_buf[5] = (uint8_t)(rw >> 8);
+                rect_buf[6] = (uint8_t)(rh & 0xFF); rect_buf[7] = (uint8_t)(rh >> 8);
+            }
+            ui_apply_geom(sw, rect_buf);
+            ui_set_img(sw, "STRM");
+            ui_set_vis(sw, 1);
+            if (mode == 1U) {
+                if (mw) { ui_set_vis(mw, 1); ui_inval(mw); }
+                /* Only hide lyrics when lyrics overlap center stage (x >= 320);
+                 * in Fusion Pro mode lyrics live on left wing (x < 320) and stay visible! */
+                if (lb && ((int32_t *)lb)[0] >= 320) { ui_set_vis(lb, 0); ui_inval(lb); }
+            } else {
+                if (mw) { ui_set_vis(mw, 0); ui_inval(mw); }
+                if (lb) { ui_set_vis(lb, 0); ui_inval(lb); }
+                if (nc) { ui_set_vis(nc, 0); ui_inval(nc); }
+            }
+            ui_inval(sw);
+        }
+        return sw;
+    }
+
+    if (sub == 22U) { /* Atomic Batch Commit: repeated [u8 sub][u16 len][data...] */
+        uint32_t pos = 0;
+        void *dirty[32];
+        uint32_t ndirty = 0;
+        while (pos + 3U <= len) {
+            uint8_t csub = p[pos];
+            uint16_t clen = rd_le16(p + pos + 1U);
+            pos += 3U;
+            if (pos + clen > len) break;
+            if (csub != 22U) {
+                void *tw = ui_exec_one(st, csub, p + pos, clen, 1);
+                if (tw && ndirty < 32U) {
+                    int seen = 0;
+                    for (uint32_t i = 0; i < ndirty; i++) if (dirty[i] == tw) { seen = 1; break; }
+                    if (!seen) dirty[ndirty++] = tw;
+                }
+            }
+            pos += clen;
+        }
+        for (uint32_t i = 0; i < ndirty; i++) ui_inval(dirty[i]);
+        return (void *)0;
+    }
+
+    return (void *)0;
+}
+
+static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_t len) {
+    if (len < 6U) return;
+    if (!st->album_bm) {
+#ifdef HOST_TEST
+        void *bm = host_bitmap_create_ex(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 2U, CP_STREAM_FMT_RAW);
+        void *mgr = host_image_mgr_get();
+        if (bm && mgr) host_image_mgr_add(mgr, "ALBM", bm);
+#else
+        void *bm = OEM_BM_CREATE(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 2U, CP_STREAM_FMT_RAW);
+        void *mgr = OEM_MGR_GET();
+        if (bm && mgr) OEM_MGR_ADD(mgr, "ALBM", bm);
+#endif
+        st->album_bm = bm;
+    }
+    if (!st->album_bm) return;
+    uint8_t *pixels = *(uint8_t **)((uint8_t *)st->album_bm + 0x14);
+    if (!pixels) return;
+    /* Payload: [u16 w][u16 h][Baseline JPEG bytes] */
+    if (jdec_decode_rgb565(&st->jdec, payload + 4U, len - 4U,
+                           (uint16_t *)pixels, CP_ALBUM_W, CP_ALBUM_H) == 0) {
+        void *aw = ui_find_widget(st, 28U);
+        if (aw) {
+            ui_set_img(aw, "ALBM");
+            ui_inval(aw);
+        }
+    }
+}
+
+/* =====================================================================
+ * AWTK Main-Thread Tick (Hook #3 @ 0x201B34A8 -> runs ~60 Hz on GUI thread!)
+ * ===================================================================== */
+void cp_ui_tick(void) {
+    cp_state_t *st = g_cp;
+    if (!st) return;
+
+    uint8_t *msg_buf = st->ui_msg_buf;
+    uint8_t sub = 0;
+    uint16_t mlen = 0;
+
+    /* 1. Drain control queue (TCP 10004) - up to 64 messages per frame */
+    for (uint32_t n = 0; n < 64U; n++) {
+        if (!spsc_pop(&st->ctrl_q, &sub, msg_buf, sizeof(st->ui_msg_buf), &mlen)) break;
+        ui_exec_one(st, sub, msg_buf, mlen, 0);
+    }
+
+    /* 2. Drain legacy queue (port 10003 cmd 114) - up to 16 messages per frame */
+    for (uint32_t n = 0; n < 16U; n++) {
+        if (!spsc_pop(&st->leg_q, &sub, msg_buf, sizeof(st->ui_msg_buf), &mlen)) break;
+        ui_exec_one(st, sub, msg_buf, mlen, 0);
+    }
+
+    /* 3. Consume latest live album art JPEG (subtype 23 -> 96x96 RGB565 "ALBM") */
+    uint32_t aseq = st->album_ready_seq;
+    if (aseq != st->album_consumed_seq) {
+        BARRIER();
+        ui_process_album_art(st, st->album_buf, st->album_len);
+        st->album_consumed_seq = aseq;
+    }
+
+    /* 4. Consume latest ready video frame (double-buffered, zero tearing!) */
+    uint32_t seq = st->vid_ready_seq;
+    if (seq != st->vid_consumed_seq) {
+        BARRIER();
+        uint32_t idx = st->vid_ready_idx & 1U;
+        cp_vid_slot_t *slot = st->vid_slot[idx];
+        if (slot) ui_process_video(st, slot->fmt, slot->data, slot->len);
+        st->vid_consumed_seq = seq;
+    }
+}
+
+/* =====================================================================
+ * Hook #1 Producer: Legacy Port 10003 cmd 114 -> SPSC leg_q (Thread-Safe!)
+ * ===================================================================== */
+void cp_hook114_enqueue(uint32_t subtype, const uint8_t *payload, uint32_t len) {
+    cp_state_t *st = g_cp;
+    if (!st || !payload || len == 0 || len > 1024U) return;
+    if ((subtype >= 1U && subtype <= 8U) || subtype == 15U || subtype == 21U || subtype == 22U) {
+        spsc_push(&st->leg_q, (uint8_t)subtype, payload, (uint16_t)len);
+    }
+}
+
+/* =====================================================================
+ * IP:Port Parser (subtype 10)
+ * ===================================================================== */
+static void cp_parse_ipport(cp_state_t *st, const uint8_t *p, uint32_t len) {
+    uint32_t ip = 0, part = 0, dots = 0, shift = 0, in_port = 0;
+    for (uint32_t i = 0; i < len && p[i] != 0; i++) {
+        uint8_t c = p[i];
+        if (c == '.') {
+            if (in_port || dots >= 3U || part > 255U) return;
+            ip |= (part << shift);
+            shift += 8U; dots++; part = 0;
+        } else if (c == ':') {
+            if (in_port || dots != 3U || part > 255U) return;
+            ip |= (part << shift);
+            dots++; in_port = 1U; part = 0;
+        } else if (c >= '0' && c <= '9') {
+            part = part * 10U + (uint32_t)(c - '0');
+            if (part > 65535U) return;
+        } else {
+            break;
+        }
+    }
+    if (dots == 4U && in_port && part >= 1U && part <= 65535U) {
+        st->target_ip = ip;
+        st->target_port = part;
+    }
+}
+
+static cp_vid_slot_t *cp_ensure_vid_slot(cp_state_t *st, uint32_t idx) {
+    idx &= 1U;
+    if (!st->vid_slot[idx]) {
+#ifdef HOST_TEST
+        cp_vid_slot_t *s = (cp_vid_slot_t *)host_malloc(sizeof(cp_vid_slot_t));
+#else
+        cp_vid_slot_t *s = (cp_vid_slot_t *)OEM_PVMALLOC(sizeof(cp_vid_slot_t));
+#endif
+        if (!s) return (cp_vid_slot_t *)0;
+        cp_memset(s, 0, sizeof(cp_vid_slot_t));
+        BARRIER();
+        st->vid_slot[idx] = s;
+    }
+    return st->vid_slot[idx];
+}
+
+/* =====================================================================
+ * Video Slot Publisher (Shared by UDP 10005 & TCP subtype 20)
+ * ===================================================================== */
+static void cp_publish_video(cp_state_t *st, uint8_t fmt, uint8_t flags,
+                             uint16_t fid, const uint8_t *data, uint32_t len) {
+    if (len < 4U || len > CP_VID_SLOT_SIZE) return;
+    uint32_t widx = (st->vid_ready_idx ^ 1U) & 1U;
+    cp_vid_slot_t *slot = cp_ensure_vid_slot(st, widx);
+    if (!slot) return;
+    slot->fmt = fmt;
+    slot->flags = flags;
+    slot->frame_id = fid;
+    slot->len = len;
+    if (data && data != slot->data) cp_memcpy(slot->data, data, len);
+    BARRIER();
+    st->vid_ready_idx = widx;
+    st->vid_ready_seq = st->vid_ready_seq + 1U;
+}
+
+/* =====================================================================
+ * UDP Fast Video Datagram Reassembler (Port 10005)
+ * Packet format:
+ *   [0..3]  magic 0x33565043 ("CPV3")
+ *   [4..5]  u16 frame_id
+ *   [6..7]  u16 chunk_idx
+ *   [8..9]  u16 total_chunks (1..64)
+ *   [10]    u8 fmt (6=Tile-RLE16, 7=JPEG)
+ *   [11]    u8 flags (bit0=chunk_size_1024, else 1400)
+ *   [12..13] u16 byte_offset (direct offset inside frame buffer!)
+ *   [14..]  payload bytes
+ * ===================================================================== */
+static void cp_handle_udp_packet(cp_state_t *st, const uint8_t *pkt, uint32_t len) {
+    if (len < 15U) return;
+    if (rd_le32(pkt) != CP_UDP_MAGIC) return;
+    uint16_t fid = rd_le16(pkt + 4U);
+    uint16_t cidx = rd_le16(pkt + 6U);
+    uint16_t ctot = rd_le16(pkt + 8U);
+    uint8_t  fmt  = pkt[10U];
+    uint8_t  flg  = pkt[11U];
+    uint16_t off  = rd_le16(pkt + 12U);
+    uint32_t plen = len - 14U;
+
+    if (ctot == 0U || ctot > 64U || cidx >= ctot) return;
+    if ((uint32_t)off + plen > CP_VID_SLOT_SIZE) return;
+
+    uint32_t widx = (st->vid_ready_idx ^ 1U) & 1U;
+    cp_vid_slot_t *slot = cp_ensure_vid_slot(st, widx);
+    if (!slot) return;
+
+    if (fid != st->udp_cur_fid) {
+        /* New frame starts: immediately abandon any incomplete stale frame */
+        st->udp_cur_fid = fid;
+        st->udp_total_chunks = ctot;
+        st->udp_got_chunks = 0;
+        st->udp_max_end = 0;
+        cp_memset(st->udp_chunk_mask, 0, ctot);
+    }
+
+    if (ctot != st->udp_total_chunks) return;
+    cp_memcpy(slot->data + off, pkt + 14U, plen);
+    uint32_t end = (uint32_t)off + plen;
+    if (end > st->udp_max_end) st->udp_max_end = end;
+    if (!st->udp_chunk_mask[cidx]) {
+        st->udp_chunk_mask[cidx] = 1U;
+        st->udp_got_chunks++;
+    }
+
+    if (st->udp_got_chunks == st->udp_total_chunks) {
+        st->udp_got_chunks = 0;
+        cp_publish_video(st, fmt, flg, fid, slot->data, st->udp_max_end);
+    }
+}
+
+/* =====================================================================
+ * TCP Stream Frame Parser (Port 10004)
+ * ===================================================================== */
+static void cp_parse_tcp_frames(cp_state_t *st) {
+    while (st->tcp_rx_fill >= 4U) {
+        uint8_t *buf = st->tcp_rx;
+        uint32_t fill = st->tcp_rx_fill;
+        uint32_t pos = 0;
+        int found = 0;
+        while (pos + 4U <= fill) {
+            if (buf[pos] == 0xFF && buf[pos + 1] == 0x5A &&
+                buf[pos + 2] == 0xFF && buf[pos + 3] == 0xA5) {
+                found = 1;
+                break;
+            }
+            pos++;
+        }
+        if (!found) {
+            if (fill > 3U) {
+                cp_memmove_fwd(buf, buf + fill - 3U, 3U);
+                st->tcp_rx_fill = 3U;
+            }
+            return;
+        }
+        if (pos > 0) {
+            cp_memmove_fwd(buf, buf + pos, fill - pos);
+            fill -= pos;
+            st->tcp_rx_fill = fill;
+        }
+        if (fill < 20U) return;
+        if (rd_le32(buf + 4U) != CP_FRAME_TYPE) {
+            cp_memmove_fwd(buf, buf + 4U, fill - 4U);
+            st->tcp_rx_fill = fill - 4U;
+            continue;
+        }
+        uint32_t sub = rd_le32(buf + 8U);
+        uint32_t plen = rd_le32(buf + 12U);
+        if (plen + 20U > st->tcp_rx_cap) {
+            /* Oversized frame guard */
+            cp_memmove_fwd(buf, buf + 4U, fill - 4U);
+            st->tcp_rx_fill = fill - 4U;
+            continue;
+        }
+        if (fill < plen + 20U) return;
+        uint8_t *tail = buf + 16U + plen;
+        if (tail[0] != 0xFF || tail[1] != 0xA5 || tail[2] != 0xFF || tail[3] != 0x5A) {
+            cp_memmove_fwd(buf, buf + 4U, fill - 4U);
+            st->tcp_rx_fill = fill - 4U;
+            continue;
+        }
+
+        const uint8_t *payload = buf + 16U;
+        if (sub == 10U) {
+            cp_parse_ipport(st, payload, plen);
+        } else if (sub == 11U && plen >= 1U) {
+            st->rev_enabled = (payload[0] == '1') ? 1U : 0U;
+        } else if (sub == 20U && plen >= 5U) {
+            uint8_t fmt = payload[0];
+            cp_publish_video(st, fmt, 0, 0, payload + 1U, plen - 1U);
+        } else if (sub == 23U && plen >= 6U && plen <= CP_ALBUM_MAX_BYTES) {
+            cp_memcpy(st->album_buf, payload, plen);
+            st->album_len = plen;
+            BARRIER();
+            st->album_ready_seq = st->album_ready_seq + 1U;
+        } else if (plen <= 2048U) {
+            spsc_push(&st->ctrl_q, (uint8_t)sub, payload, (uint16_t)plen);
+        }
+
+        uint32_t rem = fill - (plen + 20U);
+        if (rem > 0) cp_memmove_fwd(buf, buf + plen + 20U, rem);
+        st->tcp_rx_fill = rem;
+    }
+}
+
+#ifndef HOST_TEST
+/* =====================================================================
+ * FreeRTOS Tasks (TCP 10004 Control + UDP 10005 Video)
+ * ===================================================================== */
+static void cp_sockaddr_build(uint8_t *sa16, uint32_t ip_le, uint32_t port) {
+    cp_memset(sa16, 0, 16U);
+    sa16[2] = (uint8_t)(port >> 8);
+    sa16[3] = (uint8_t)(port & 0xFFU);
+    sa16[4] = (uint8_t)(ip_le & 0xFFU);
+    sa16[5] = (uint8_t)((ip_le >> 8) & 0xFFU);
+    sa16[6] = (uint8_t)((ip_le >> 16) & 0xFFU);
+    sa16[7] = (uint8_t)((ip_le >> 24) & 0xFFU);
+}
+
+static void cp_udp_task(void *param);
+
+static void cp_rev_task(void *param) {
+    (void)param;
+    /* Let AWTK, Vivante GPU, FreeRTOS-Plus-TCP, and CAN/MCU finish 100% of boot FIRST */
+    OEM_VTASKDELAY(CP_INIT_DELAY_MS);
+
+    cp_state_t *st = (cp_state_t *)0;
+    while (!st) {
+        st = (cp_state_t *)OEM_PVMALLOC(sizeof(cp_state_t));
+        if (!st) OEM_VTASKDELAY(200U);
+    }
+    cp_memset(st, 0, sizeof(cp_state_t));
+
+    uint8_t *rx = (uint8_t *)0;
+    while (!rx) {
+        rx = (uint8_t *)OEM_PVMALLOC(CP_TCP_RX_SIZE);
+        if (!rx) OEM_VTASKDELAY(200U);
+    }
+    st->tcp_rx = rx;
+    st->tcp_rx_cap = CP_TCP_RX_SIZE;
+    st->rev_enabled = 1U;
+    st->target_ip = CP_DEF_IP;
+    st->target_port = CP_DEF_TCP_PORT;
+    st->backoff_ms = CP_BACKOFF_MIN;
+
+    spsc_init(&st->ctrl_q, st->ctrl_buf, CP_CTRL_Q_SIZE);
+    spsc_init(&st->leg_q, st->leg_buf, CP_LEG_Q_SIZE);
+    cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
+
+    BARRIER();
+    g_cp = st;
+
+    /* Spawn dedicated UDP 10005 video task only AFTER state & IP stack are 100% ready */
+    OEM_XTASKCREATE(cp_udp_task, "CPVid", 1024U, (void *)0, 1U, (void **)0);
+
+    for (;;) {
+        if (!st->rev_enabled) {
+            if (st->tcp_sock) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+            }
+            OEM_VTASKDELAY(200U);
+            continue;
+        }
+
+        if (!st->tcp_sock) {
+            void *s = OEM_FRT_SOCKET(2, 1, 6); /* AF_INET, SOCK_STREAM, TCP */
+            if (!s || s == (void *)(uintptr_t)-1) {
+                OEM_VTASKDELAY(st->backoff_ms);
+                st->backoff_ms = (st->backoff_ms * 2U > CP_BACKOFF_MAX) ? CP_BACKOFF_MAX : st->backoff_ms * 2U;
+                continue;
+            }
+            uint32_t tmo = CP_RCV_TMO_MS;
+            OEM_FRT_SETSOPT(s, 0, 0, &tmo, 4U); /* RCVTIMEO */
+            tmo = CP_SND_TMO_MS;
+            OEM_FRT_SETSOPT(s, 0, 1, &tmo, 4U); /* SNDTIMEO */
+
+            uint8_t sa[16];
+            cp_sockaddr_build(sa, st->target_ip, st->target_port);
+            if (OEM_FRT_CONNECT(s, sa, 8U) != 0) {
+                OEM_FRT_CLOSE(s);
+                OEM_VTASKDELAY(st->backoff_ms);
+                st->backoff_ms = (st->backoff_ms * 2U > CP_BACKOFF_MAX) ? CP_BACKOFF_MAX : st->backoff_ms * 2U;
+                continue;
+            }
+            st->tcp_sock = s;
+            st->tcp_rx_fill = 0;
+            st->backoff_ms = CP_BACKOFF_MIN;
+            /* Immediate heartbeat announcing v3.0 */
+            cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
+            if (OEM_FRT_SEND(s, st->hb_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(s);
+                st->tcp_sock = (void *)0;
+                continue;
+            }
+        }
+
+        /* Flush pending createAck from AWTK thread */
+        if (st->ack_pending) {
+            st->ack_pending = 0U;
+            BARRIER();
+            if (OEM_FRT_SEND(st->tcp_sock, st->ack_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                continue;
+            }
+        }
+
+        if (st->tcp_rx_fill >= st->tcp_rx_cap) st->tcp_rx_fill = 0;
+        int n = OEM_FRT_RECV(st->tcp_sock,
+                             st->tcp_rx + st->tcp_rx_fill,
+                             st->tcp_rx_cap - st->tcp_rx_fill, 0U);
+        if (n < 0) {
+            OEM_FRT_CLOSE(st->tcp_sock);
+            st->tcp_sock = (void *)0;
+            st->tcp_rx_fill = 0;
+            OEM_VTASKDELAY(CP_BACKOFF_MIN);
+            continue;
+        }
+        if (n == 0) {
+            /* Idle timeout -> send heartbeat probe */
+            st->hb_cnt++;
+            cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
+            if (OEM_FRT_SEND(st->tcp_sock, st->hb_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+            }
+            continue;
+        }
+        st->tcp_rx_fill += (uint32_t)n;
+        cp_parse_tcp_frames(st);
+        if (++st->rx_pkt_cnt >= 16U) {
+            st->rx_pkt_cnt = 0;
+            cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
+            if (OEM_FRT_SEND(st->tcp_sock, st->hb_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+            }
+        }
+    }
+}
+
+static void cp_udp_task(void *param) {
+    (void)param;
+    cp_state_t *st = g_cp;
+    while (!st) { OEM_VTASKDELAY(100U); st = g_cp; }
+
+    OEM_VTASKDELAY(CP_INIT_DELAY_MS + 300U);
+
+    uint8_t *pkt = st->udp_pkt_buf;
+    uint8_t src_sa[16];
+    for (;;) {
+        void *s = OEM_FRT_SOCKET(2, 2, 17); /* AF_INET, SOCK_DGRAM, IPPROTO_UDP */
+        if (!s || s == (void *)(uintptr_t)-1) {
+            OEM_VTASKDELAY(1000U);
+            continue;
+        }
+        uint32_t tmo = 2000U;
+        OEM_FRT_SETSOPT(s, 0, 0, &tmo, 4U);
+
+        uint8_t bind_sa[16];
+        cp_sockaddr_build(bind_sa, 0U, CP_DEF_UDP_PORT);
+        if (OEM_FRT_BIND(s, bind_sa, 8U) != 0) {
+            OEM_FRT_CLOSE(s);
+            OEM_VTASKDELAY(1000U);
+            continue;
+        }
+
+        for (;;) {
+            uint32_t slen = 8U;
+            int n = OEM_FRT_RECVFROM(s, pkt, sizeof(st->udp_pkt_buf), 0U, src_sa, &slen);
+            if (n < 0) break;
+            if (n > 0) {
+                cp_handle_udp_packet(st, pkt, (uint32_t)n);
+            }
+        }
+        OEM_FRT_CLOSE(s);
+        OEM_VTASKDELAY(500U);
+    }
+}
+
+/* =====================================================================
+ * Hook #2 Boot Entry (runs once inside vTaskStartScheduler)
+ * Minimal & identical to proven boot contract: ONLY creates CPRev task!
+ * Zero large mallocs before scheduler & OEM drivers finish booting.
+ * ===================================================================== */
+void cp_boot_init(void) {
+    OEM_XTASKCREATE(cp_rev_task, "CPRev", 1024U, (void *)0, 1U, (void **)0);
+}
+#endif /* !HOST_TEST */

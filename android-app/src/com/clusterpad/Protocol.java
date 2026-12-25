@@ -38,7 +38,9 @@ public class Protocol {
             ID_NAV_ICON = 11, ID_LYRIC_BOX = 12, ID_LYRIC4 = 13, ID_LYRIC5 = 14,
             ID_DYN1 = 15, ID_DYN2 = 16, ID_DYN3 = 17, ID_DYN4 = 18,
             ID_DYN5 = 19, ID_DYN6 = 20, ID_DYN7 = 21, ID_DYN8 = 22,
-            ID_LYRIC2B = 23;
+            ID_LYRIC2B = 23, ID_STREAM = 24,
+            ID_NAV_BG = 25, ID_MAP_MASK = 26, ID_PILL_BG = 27,
+            ID_ALBUM_ART = 28, ID_ALBUM_FRAME = 29, ID_SONG_TITLE = 30, ID_SONG_ARTIST = 31;
 
     public static final String DEFAULT_HOST = "192.168.2.100";
     public static final int DEFAULT_PORT = 10003;
@@ -124,6 +126,56 @@ public class Protocol {
 
     /** subtype 14: [id] -> release a dynamic widget slot (hide + free for reuse). */
     public static byte[] releaseWidget(int id) { return frame(14, new byte[]{(byte) id}); }
+
+    /** subtype 15 (v3.0+): [id][u8 opacity 0..255] -> smooth widget opacity. */
+    public static byte[] setOpacity(int id, int opacity) {
+        int v = Math.max(0, Math.min(255, opacity));
+        return frame(15, new byte[]{(byte) id, (byte) v});
+    }
+
+    /** subtype 21: stream control (0=off, 1=Center PiP Fusion, 2=Fullscreen). */
+    public static byte[] streamControl(int mode) {
+        return frame(21, new byte[]{(byte) mode});
+    }
+
+    /** subtype 23 (v3.1+): live 96x96 album cover art [u16 w][u16 h][Baseline JPEG bytes]. */
+    public static byte[] albumArt(byte[] wrappedJpeg) {
+        return frame(23, wrappedJpeg);
+    }
+
+    /**
+     * subtype 22 (v3.0+): Atomic Batch Commit! Packs multiple framed control messages
+     * into one atomic AWTK main-thread transaction (coalesced single invalidate, zero flicker).
+     */
+    public static byte[] packAtomicBatch(java.util.Collection<byte[]> frames) {
+        if (frames == null || frames.isEmpty()) return null;
+        int total = 0;
+        int count = 0;
+        for (byte[] f : frames) {
+            if (f == null || f.length < 20) continue;
+            int sub = (f[8] & 0xFF) | ((f[9] & 0xFF) << 8);
+            int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8)
+                    | ((f[14] & 0xFF) << 16) | ((f[15] & 0xFF) << 24);
+            if (sub <= 0 || sub == 20 || sub == 22 || sub == 23 || plen < 0 || plen + 20 != f.length) return null;
+            if (total + 3 + plen > 1900) return null; // Keep well under 2048B firmware message buffer
+            total += 3 + plen;
+            count++;
+        }
+        if (count < 2) return null;
+        byte[] payload = new byte[total];
+        int p = 0;
+        for (byte[] f : frames) {
+            if (f == null || f.length < 20) continue;
+            int sub = f[8] & 0xFF;
+            int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8);
+            payload[p++] = (byte) sub;
+            payload[p++] = (byte) (plen & 0xFF);
+            payload[p++] = (byte) ((plen >> 8) & 0xFF);
+            System.arraycopy(f, 16, payload, p, plen);
+            p += plen;
+        }
+        return frame(22, payload);
+    }
 
     public static Sender fromPrefs(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences("cluster_prefs", Context.MODE_PRIVATE);
@@ -349,11 +401,15 @@ public class Protocol {
                     pending.clear();
                 }
 
-                // Default: keep the verified 10003 path active. Only switch daily frames to the
-                // reverse channel (10004) when the user explicitly opts in AND at least one real
-                // subtype-13 heartbeat has been received on the current connection.
+                // Route through ReverseChannel (TCP 10004) whenever v3.0+ is detected (100% AWTK
+                // main-thread-safe, zero risk to OEM port 10003) OR when explicitly enabled.
                 ReverseChannel rev = ReverseChannel.get();
-                if (rev.isPrimaryReady() && rev.sendBatchIfActive(batch.values())) {
+                java.util.Collection<byte[]> toSend = batch.values();
+                if (rev.supportsV3() && batch.size() >= 2) {
+                    byte[] atomic = packAtomicBatch(toSend);
+                    if (atomic != null) toSend = java.util.Collections.singletonList(atomic);
+                }
+                if (rev.isPrimaryReady() && rev.sendBatchIfActive(toSend)) {
                     framesSent.addAndGet(batch.size());
                     synchronized (lock) {
                         lastState.putAll(batch);
@@ -365,13 +421,25 @@ public class Protocol {
                     continue;
                 }
 
-                // Rate-limit legacy port 10003 reconnect attempts so a stalled OEM server is never hammered
+                // Rate-limit legacy port 10003 reconnect attempts so a stalled OEM server is never hammered.
+                // While 10003 is in backoff, fall back to the live reverse channel (10004) if it has a
+                // real heartbeat, so a stuck OEM server can never silently swallow nav/font/layout frames.
                 long nowMs = android.os.SystemClock.elapsedRealtime();
                 if (sock == null && nowMs < nextLegacyAttemptAt) {
-                    framesDropped.addAndGet(batch.size());
-                    synchronized (lock) {
-                        lastState.putAll(batch);
-                        confirmedState.clear();
+                    boolean revOk = rev.isActive() && rev.getConnBeats() > 0
+                            && rev.sendBatchIfActive(batch.values());
+                    if (revOk) {
+                        framesSent.addAndGet(batch.size());
+                        synchronized (lock) {
+                            lastState.putAll(batch);
+                            confirmedState.putAll(batch);
+                        }
+                    } else {
+                        framesDropped.addAndGet(batch.size());
+                        synchronized (lock) {
+                            lastState.putAll(batch);
+                            confirmedState.clear();
+                        }
                     }
                     continue;
                 }
@@ -426,10 +494,20 @@ public class Protocol {
                     }
                 }
                 if (!sentOk && !closed) {
-                    framesDropped.addAndGet(batch.size());
-                    synchronized (lock) {
-                        lastState.putAll(batch);
-                        confirmedState.clear(); // NEVER suppress retries after failure!
+                    boolean revOk = rev.isActive() && rev.getConnBeats() > 0
+                            && rev.sendBatchIfActive(batch.values());
+                    if (revOk) {
+                        framesSent.addAndGet(batch.size());
+                        synchronized (lock) {
+                            lastState.putAll(batch);
+                            confirmedState.putAll(batch);
+                        }
+                    } else {
+                        framesDropped.addAndGet(batch.size());
+                        synchronized (lock) {
+                            lastState.putAll(batch);
+                            confirmedState.clear(); // NEVER suppress retries after failure!
+                        }
                     }
                     nextLegacyAttemptAt = android.os.SystemClock.elapsedRealtime() + legacyBackoffMs;
                     legacyBackoffMs = Math.min(10000L, legacyBackoffMs * 2L);

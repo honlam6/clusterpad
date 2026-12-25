@@ -90,6 +90,7 @@ public final class PermissionAutoGrant {
                 + "pm grant com.clusterpad android.permission.READ_EXTERNAL_STORAGE 2>/dev/null; "
                 + "pm grant com.clusterpad android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null; "
                 + "appops set com.clusterpad SYSTEM_ALERT_WINDOW allow 2>/dev/null; "
+                + "appops set com.clusterpad PROJECT_MEDIA allow 2>/dev/null; "
                 + "dumpsys deviceidle whitelist +com.clusterpad 2>/dev/null; "
                 + "cmd notification allow_listener " + NL_COMP + " 2>/dev/null; "
                 + "cur=$(settings get secure enabled_notification_listeners); "

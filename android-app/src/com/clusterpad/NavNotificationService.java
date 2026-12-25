@@ -113,6 +113,14 @@ public class NavNotificationService extends NotificationListenerService {
     private static volatile boolean listenerConnected = false;
     public static boolean isListenerConnected() { return listenerConnected; }
 
+    /** Last lyric lines pushed to the cluster, for the live preview. */
+    private static volatile String lastPrev2 = "", lastPrev = "", lastCur = "", lastNext = "", lastNext2 = "";
+    private static volatile long lastLyricAt = 0;
+    public static String[] lastLyricLines() {
+        return new String[]{lastPrev2, lastPrev, lastCur, lastNext, lastNext2};
+    }
+    public static long lastLyricAt() { return lastLyricAt; }
+
     private final java.util.concurrent.ExecutorService lrcExec =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "clusterpad-lrc");
@@ -578,7 +586,8 @@ public class NavNotificationService extends NotificationListenerService {
 
     private void runMarquee(long now) {
         if (!lyricBoxShown || curLineShown.isEmpty()) return;
-        double curMax = maxUnitsFor(592, UiStyle.lyricFont(this));
+        int curW = UiStyle.geometry(this, Protocol.ID_LYRIC2)[2];
+        double curMax = maxUnitsFor(curW, UiStyle.lyricFont(this));
         if (textUnits(curLineShown) <= curMax) return;
         if (now < marqueeNextAt) return;
         marqueeOffset++;
@@ -592,9 +601,12 @@ public class NavNotificationService extends NotificationListenerService {
 
     private void showLyrics(String prev2, String prev, String cur, String next, String next2) {
         boolean five = UiStyle.lyricLines(this) == 5;
-        double curMax = maxUnitsFor(592, UiStyle.lyricFont(this));
-        double sideMax = maxUnitsFor(580, UiStyle.lyricSideFont(this));
-        double farMax = maxUnitsFor(580, UiStyle.lyricFarFont(this));
+        int curW = UiStyle.geometry(this, Protocol.ID_LYRIC2)[2];
+        int sideW = UiStyle.geometry(this, Protocol.ID_LYRIC1)[2];
+        int farW = UiStyle.geometry(this, Protocol.ID_LYRIC4)[2];
+        double curMax = maxUnitsFor(curW, UiStyle.lyricFont(this));
+        double sideMax = maxUnitsFor(sideW, UiStyle.lyricSideFont(this));
+        double farMax = maxUnitsFor(farW, UiStyle.lyricFarFont(this));
 
         prev2 = five ? clipSingleLine(prev2 == null ? "" : prev2, farMax) : "";
         prev = clipSingleLine(prev == null ? "" : prev, sideMax);
@@ -603,6 +615,8 @@ public class NavNotificationService extends NotificationListenerService {
         next2 = five ? clipSingleLine(next2 == null ? "" : next2, farMax) : "";
 
         curLineShown = cur;
+        lastPrev2 = prev2; lastPrev = prev; lastCur = cur; lastNext = next; lastNext2 = next2;
+        lastLyricAt = SystemClock.elapsedRealtime();
         marqueeOffset = 0;
         lastMarqueeDisp = marqueeSlice(cur, 0, curMax);
         marqueeNextAt = SystemClock.elapsedRealtime() + 500;
@@ -639,7 +653,32 @@ public class NavNotificationService extends NotificationListenerService {
         lastShownKey = "";
         curLineShown = "";
         lastMarqueeDisp = "";
+        lastPrev2 = lastPrev = lastCur = lastNext = lastNext2 = "";
+        lastLyricAt = 0;
         Protocol.fromPrefs(this).send(Protocol.setVisible(Protocol.ID_LYRIC_BOX, false));
+    }
+
+    /** Push a sample lyric layout so the user can verify fonts/positions on the cluster. */
+    public static void sendTestLyric(Context ctx) {
+        if (ctx == null) return;
+        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
+        List<byte[]> f = new ArrayList<>();
+        f.addAll(UiStyle.lyricStyleFrames(ctx));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
+        String[] s = {"上一句的上一句", "上一句歌词", "当前这一句歌词", "下一句歌词", "下一句的下一句"};
+        f.add(Protocol.setText(Protocol.ID_LYRIC4, s[0]));
+        f.add(Protocol.setText(Protocol.ID_LYRIC1, s[1]));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2, s[2]));
+        f.add(Protocol.setText(Protocol.ID_LYRIC3, s[3]));
+        f.add(Protocol.setText(Protocol.ID_LYRIC5, s[4]));
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
+        lastPrev2 = s[0]; lastPrev = s[1]; lastCur = s[2]; lastNext = s[3]; lastNext2 = s[4];
+        lastLyricAt = SystemClock.elapsedRealtime();
+        Protocol.fromPrefs(ctx).sendAllForce(f);
     }
 
     // ------------------------------------------------------------ media session
@@ -700,6 +739,7 @@ public class NavNotificationService extends NotificationListenerService {
         curArtist = singer;
         metaLyric = (slash && !t.equals(song) && !isCreditLine(t)) ? t : "";
         lastShownKey = "";
+        pushSongMetaAndAlbumArt(md, song, singer);
 
         if (video) {
             lrc = LrcData.EMPTY;
@@ -903,5 +943,75 @@ public class NavNotificationService extends NotificationListenerService {
         if (isNavNotification(sbn)) {
             NavController.clearSource(this, NavController.SRC_NOTIF, "通知移除");
         }
+    }
+
+    private static volatile int lastAlbumHash = 0;
+    private static volatile android.graphics.Bitmap lastAlbumThumb = null;
+    private static volatile String lastSongTitle = "", lastSongArtist = "";
+
+    public static android.graphics.Bitmap lastAlbumArtBitmap() { return lastAlbumThumb; }
+    public static String lastSongTitle() { return lastSongTitle; }
+    public static String lastSongArtist() { return lastSongArtist; }
+
+    /**
+     * Extract live album cover art from MediaMetadata (QQ Music / NetEase / Spotify / Apple Music / BT AVRCP),
+     * center-crop to 96x96 Baseline JPEG (~3 KB), and push to firmware v3.1 via subtype 23 ("ALBM")
+     * along with song title & artist labels.
+     */
+    private void pushSongMetaAndAlbumArt(MediaMetadata md, String song, String singer) {
+        if (!ReverseChannel.get().supportsV3()) return;
+        lastSongTitle = song == null ? "" : song;
+        lastSongArtist = singer == null ? "" : singer;
+        Protocol.Sender sender = Protocol.fromPrefs(this);
+        java.util.List<byte[]> metaFrames = new java.util.ArrayList<>(5);
+        ThemeState.Profile prof = ThemeState.forName(ThemeState.effectiveTheme(this));
+        metaFrames.add(Protocol.setColor(Protocol.ID_SONG_TITLE, prof.lyricCur));
+        metaFrames.add(Protocol.setColor(Protocol.ID_SONG_ARTIST, prof.lyricOth));
+        metaFrames.add(Protocol.setText(Protocol.ID_SONG_TITLE, lastSongTitle));
+        metaFrames.add(Protocol.setText(Protocol.ID_SONG_ARTIST, lastSongArtist));
+        metaFrames.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, prof.albumFrame));
+
+        android.graphics.Bitmap art = null;
+        try {
+            art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+        } catch (Throwable ignored) {}
+
+        if (art != null && !art.isRecycled() && art.getWidth() > 0 && art.getHeight() > 0) {
+            final android.graphics.Bitmap src = art;
+            lrcExec.submit(() -> {
+                try {
+                    int sw = src.getWidth(), sh = src.getHeight();
+                    int side = Math.min(sw, sh);
+                    int sx = (sw - side) / 2, sy = (sh - side) / 2;
+                    android.graphics.Bitmap sq = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.RGB_565);
+                    android.graphics.Canvas c = new android.graphics.Canvas(sq);
+                    android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+                    c.drawBitmap(src, new android.graphics.Rect(sx, sy, sx + side, sy + side),
+                            new android.graphics.Rect(0, 0, 96, 96), pt);
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
+                    sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos);
+                    byte[] jb = bos.toByteArray();
+                    int h = java.util.Arrays.hashCode(jb);
+                    lastAlbumThumb = sq;
+                    if (h != lastAlbumHash && jb.length + 4 <= 16384) {
+                        lastAlbumHash = h;
+                        byte[] wrapped = VideoEncoderV3.wrapJpegFrame(96, 96, jb);
+                        if (wrapped != null) {
+                            Protocol.fromPrefs(getApplicationContext()).send(Protocol.albumArt(wrapped));
+                            slog("已推送实时专辑封面 (" + jb.length + " B): " + lastSongTitle);
+                        }
+                    }
+                } catch (Throwable t) {
+                    slog("专辑封面编码失败: " + t.getMessage());
+                }
+            });
+        } else {
+            lastAlbumHash = 0;
+            lastAlbumThumb = null;
+            metaFrames.add(Protocol.setImage(Protocol.ID_ALBUM_ART, "AlbumDefault"));
+        }
+        sender.sendAll(metaFrames);
     }
 }

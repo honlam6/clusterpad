@@ -19,13 +19,14 @@ public final class GeometryStore {
         return UiStyle.widgetName(id);
     }
 
-    /** Persisted geometry or firmware default (never null). */
+    /** Persisted/custom/auto geometry in absolute screen pixels (never null). */
     public static int[] get(Context ctx, int id) {
-        return UiStyle.geometry(ctx, id);
+        return UiStyle.absoluteGeometry(ctx, id);
     }
 
+    /** Save geometry expressed in absolute screen pixels (children converted to parent-relative). */
     public static void save(Context ctx, int id, int x, int y, int w, int h) {
-        UiStyle.saveGeometry(ctx, id, x, y, w, h);
+        UiStyle.saveAbsoluteGeometry(ctx, id, x, y, w, h);
     }
 
     public static void clear(Context ctx, int id) {
@@ -44,12 +45,6 @@ public final class GeometryStore {
 
     public static void sendDefault(Context ctx, Protocol.Sender sender, int id) {
         if (sender == null) return;
-        int[] d = UiStyle.defaultGeometry(id);
-        if (id == Protocol.ID_LYRIC2B) {
-            int[] g2 = UiStyle.geometry(ctx, Protocol.ID_LYRIC2);
-            sender.send(Protocol.setGeometry(id, g2[0] + 1, g2[1] + 1, g2[2], g2[3]));
-            return;
-        }
-        sender.send(Protocol.setGeometry(id, d[0], d[1], d[2], d[3]));
+        sender.send(UiStyle.geometryFrame(ctx, id));
     }
 }

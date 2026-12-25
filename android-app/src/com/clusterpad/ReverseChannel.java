@@ -149,6 +149,31 @@ public final class ReverseChannel {
     public String endpoint() { return endpoint; }
     public String lastCreateAck() { return lastAck; }
 
+    /** Firmware version reported in the subtype-13 heartbeat (0 = legacy firmware without version). */
+    private volatile int fwVersion = 0;
+    public int getFirmwareVersion() { return fwVersion; }
+    public String firmwareVersionLabel() {
+        int v = fwVersion;
+        if (v <= 0) return "未知(旧版)";
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return "v" + major + "." + minor;
+    }
+    /** v2.16+ reports its version and is safe for subtype-8 geometry (fixed widget offsets + old-rect invalidation). */
+    public boolean supportsGeometryFix() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return major > 2 || (major == 2 && minor >= 16);
+    }
+
+    /** v3.0+ runs our C engine with AWTK main-thread SPSC dispatch, atomic batching, and UDP 10005 JPEG/Tile video. */
+    public boolean supportsV3() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF;
+        return major >= 3;
+    }
+
     // ------------------------------------------------------------ health / ack accessors
     public long getFramesDropped() { return framesDropped.get(); }
     public long getHeartbeatCount() { return heartbeats.get(); }
@@ -158,10 +183,15 @@ public final class ReverseChannel {
     public long getAcceptCount() { return accepts.get(); }
     public long getRejectedPeers() { return rejectedPeers.get(); }
     public String getLastRejectedPeer() { return lastRejectedPeer; }
-    /** true only if the user explicitly enabled reverse-channel primary routing AND a real heartbeat arrived. */
+    /**
+     * Primary routing readiness:
+     *  - v3.0+ firmware is 100% AWTK main-thread-safe, so reverse channel is ALWAYS preferred
+     *    once a real heartbeat arrives (completely avoiding risky OEM port 10003).
+     *  - Legacy v2.x firmware requires explicit user opt-in.
+     */
     public boolean isPrimaryReady() {
-        if (!preferReverse) return false;
-        return isActive() && connBeats.get() > 0;
+        if (!isActive() || connBeats.get() <= 0) return false;
+        return supportsV3() || preferReverse;
     }
     public boolean isPreferReverse() { return preferReverse; }
     public void setPreferReverse(boolean on) { preferReverse = on; }
@@ -299,6 +329,7 @@ public final class ReverseChannel {
             connBeats.set(0);
             connTxBytes.set(0);
             connRxBytes.set(0);
+            fwVersion = 0;
             unknownLogged.clear();
         }
         clearQueue(); // avoid replaying stale frames queued for the previous socket
@@ -491,6 +522,23 @@ public final class ReverseChannel {
                 lastBeatAt = SystemClock.elapsedRealtime();
                 heartbeats.incrementAndGet();
                 connBeats.incrementAndGet();
+                if (plen >= 4) {
+                    int v = (data[off] & 0xFF) | ((data[off + 1] & 0xFF) << 8)
+                            | ((data[off + 2] & 0xFF) << 16) | ((data[off + 3] & 0xFF) << 24);
+                    // Magic 0x4350 ('CP') + major + minor. Legacy firmware sent an incrementing
+                    // sequence number here, so requiring the magic avoids any false positive.
+                    if ((v & 0xFFFF0000) == 0x43500000) {
+                        int major = (v >> 8) & 0xFF, minor = v & 0xFF;
+                        int full = (major << 16) | minor;
+                        if (full != fwVersion) {
+                            fwVersion = full;
+                            String cap = supportsV3()
+                                    ? " (v3.0 C引擎·主线程安全·原子批处理·UDP极速视频)"
+                                    : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
+                            AppLog.log(appCtx, "REV", "仪表固件版本: " + firmwareVersionLabel() + cap);
+                        }
+                    }
+                }
                 break;
             }
             default: {

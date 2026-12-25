@@ -69,6 +69,7 @@
 .equ SND_TMO_MS,  3000            /* prevent stalled send from hanging task */
 .equ BACKOFF_MIN, 500
 .equ BACKOFF_MAX, 4000
+.equ FW_VER,      0x43500211      /* magic 'CP' 0x4350 + major 0x02 + minor 0x11 = v2.17 (old firmware seq can never collide) */
 
 stub_start:
 /* ------------------------------------------------------------------
@@ -111,8 +112,14 @@ fw_none:
  * size to [1,1280]x[1,480]. Preserves r4-r11.
  * ------------------------------------------------------------------ */
 apply_geom:
-    push    {r4, lr}
-    ldrsh   r2, [r1]
+    push    {r4, r5, lr}
+    mov     r4, r0
+    mov     r5, r1
+    /* Invalidate the old rect before moving/resizing so the cluster never
+     * leaves a ghost of the previous text/card position. */
+    ldr     r12, =W_INVAL
+    blx     r12
+    ldrsh   r2, [r5]
     cmn     r2, #1
     beq     ag_y
     ldr     r3, =2000
@@ -121,9 +128,9 @@ apply_geom:
     rsb     r3, r3, #0
     cmp     r2, r3
     movlt   r2, r3
-    str     r2, [r0]                /* widget->x (int32_t @ +0x00, verified 0x201573f4) */
+    str     r2, [r4]                /* widget->x (int32_t @ +0x00, verified 0x201573f4) */
 ag_y:
-    ldrsh   r2, [r1, #2]
+    ldrsh   r2, [r5, #2]
     cmn     r2, #1
     beq     ag_w
     ldr     r3, =2000
@@ -132,25 +139,25 @@ ag_y:
     rsb     r3, r3, #0
     cmp     r2, r3
     movlt   r2, r3
-    str     r2, [r0, #4]            /* widget->y (int32_t @ +0x04) */
+    str     r2, [r4, #4]            /* widget->y (int32_t @ +0x04) */
 ag_w:
-    ldrsh   r2, [r1, #4]
+    ldrsh   r2, [r5, #4]
     cmp     r2, #0
     ble     ag_h
     ldr     r3, =MAX_STREAM_W
     cmp     r2, r3
     movgt   r2, r3
-    str     r2, [r0, #8]            /* widget->w (int32_t @ +0x08) */
+    str     r2, [r4, #8]            /* widget->w (int32_t @ +0x08) */
 ag_h:
-    ldrsh   r2, [r1, #6]
+    ldrsh   r2, [r5, #6]
     cmp     r2, #0
     ble     ag_done
     ldr     r3, =MAX_STREAM_H
     cmp     r2, r3
     movgt   r2, r3
-    str     r2, [r0, #0xc]          /* widget->h (int32_t @ +0x0c) */
+    str     r2, [r4, #0xc]          /* widget->h (int32_t @ +0x0c) */
 ag_done:
-    pop     {r4, pc}
+    pop     {r4, r5, pc}
 
 /* ------------------------------------------------------------------
  * Shared frame core. r8 = subtype (1..8), r6 = payload, r7 = len.
@@ -510,7 +517,8 @@ rt_send_hb:
     add     r0, r1, #1
     str     r0, [r4, #ST_HBCNT]
     ldr     r2, [r4, #ST_HBP]
-    str     r1, [r2, #16]
+    ldr     r1, =FW_VER
+    str     r1, [r2, #16]           /* heartbeat payload = firmware version (legacy = 0) */
     ldr     r0, [r4, #ST_SOCK]
     mov     r1, r2
     mov     r2, #24

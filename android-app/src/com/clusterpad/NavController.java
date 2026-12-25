@@ -52,7 +52,7 @@ public class NavController {
         return f;
     }
 
-    private static final long NAV_TIMEOUT_MS = 45_000L;
+    public static final long NAV_TIMEOUT_MS = 120_000L;
     private static volatile String lastBcastSig = "";
     private static volatile long lastBcastAt = 0;
 
@@ -79,6 +79,15 @@ public class NavController {
     private static volatile String lastRawLog = "";
     private static volatile String lastNotification = "";
     private static volatile String lastLogKey = "";
+
+    // Last card content actually pushed, for the live preview / diagnostics.
+    private static volatile String lastIcon = "NavTurn_Straight", lastTurn = "", lastRoad = "", lastRemain = "", lastEta = "";
+    private static volatile long lastNavShownAt = 0;
+    public static String[] lastNavState() {
+        return new String[]{lastIcon, lastTurn, lastRoad, lastRemain, lastEta};
+    }
+    public static long lastNavShownAt() { return lastNavShownAt; }
+    public static boolean isCardVisible() { return cardVisible; }
 
     private static final Pattern DIST_PATTERN =
             Pattern.compile("(\\d+(?:\\.\\d+)?\\s*(?:公里|千米|米|km|m))", Pattern.CASE_INSENSITIVE);
@@ -280,7 +289,7 @@ public class NavController {
             }
         }
         if (win.isEmpty()) {
-            sb.append("当前源：无活跃导航（45 秒无更新自动隐藏导航卡）");
+            sb.append("当前源：无活跃导航（").append(NAV_TIMEOUT_MS / 1000L).append(" 秒无更新自动隐藏导航卡）");
         } else {
             long age = (now - snap.get(win)) / 1000L;
             sb.append("当前源：").append(sourceName(win)).append("（").append(age).append(" 秒前更新）");
@@ -359,13 +368,27 @@ public class NavController {
         }
     }
 
+    private static String broadcastSig(Intent intent) {
+        Bundle b = intent.getExtras();
+        if (b == null) return String.valueOf(intent.getAction());
+        StringBuilder sb = new StringBuilder(String.valueOf(intent.getAction()));
+        String[] keys = {"KEY_TYPE", "TYPE", "ICON", "NEW_ICON", "KEY_ICON", "EXTRA_ICON",
+                "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "EXTRA_SEG_REMAIN_DIS",
+                "NEXT_ROAD_NAME", "CUR_ROAD_NAME", "ROUTE_REMAIN_DIS", "ROUTE_REMAIN_TIME",
+                "EXTRA_STATE", "STATE", "NAVI_STATE", "DATA_JSON", "KEY_DATA_JSON"};
+        for (String k : keys) {
+            Object v = b.get(k);
+            if (v != null) sb.append('|').append(k).append('=').append(v);
+        }
+        return sb.toString();
+    }
+
     // ------------------------------------------------------------ tier 2/3: broadcasts
     public static void handleBroadcast(Context ctx, Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
         long now = SystemClock.elapsedRealtime();
-        Bundle b = intent.getExtras();
-        String sig = (action == null ? "" : action) + "|" + (b == null ? "" : b.size() + ":" + b.get("KEY_TYPE") + ":" + b.get("SEG_REMAIN_DIS") + ":" + b.get("NEXT_ROAD_NAME"));
+        String sig = broadcastSig(intent);
         synchronized (NavController.class) {
             if (sig.equals(lastBcastSig) && now - lastBcastAt < 80L) return;
             lastBcastSig = sig;
@@ -406,7 +429,10 @@ public class NavController {
             // Map state: 3 foreground, 4 background, 8 navigating, 9 navigation ended,
             // 25 cruise ended, 50/51 window front/background.
             int state = intExtra(intent, dj, -1, "EXTRA_STATE", "KEY_STATE", "STATE", "NAVI_STATE");
-            if (state == 9 || state == 25 || state == 0) {
+            String endFlag = strExtra(intent, dj, "END_NAVI", "NAVI_END", "END");
+            boolean ended = state == 9 || state == 25 || state == 0
+                    || "true".equalsIgnoreCase(endFlag) || "1".equals(endFlag);
+            if (ended) {
                 AppLog.log(ctx, "NAV", "AMAP 10019 导航结束 state=" + state + " -> 隐藏导航卡");
                 clearSource(ctx, SRC_AMAP, "navigation ended state=" + state);
             }
@@ -422,29 +448,35 @@ public class NavController {
             }
             return;
         }
-        boolean hasGuideFields = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME", "EXTRA_NEXT_ROAD_NAME").length() > 0
-                || strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME", "EXTRA_CUR_ROAD_NAME").length() > 0
-                || intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON", "EXTRA_ICON") >= 0
-                || intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "EXTRA_SEG_REMAIN_DIS") >= 0
-                || intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS", "EXTRA_ROUTE_REMAIN_DIS") >= 0;
+        String[] roadNextKeys = {"NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME", "EXTRA_NEXT_ROAD_NAME", "NEXT_ROAD", "NEXTROADNAME"};
+        String[] roadCurKeys = {"CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME", "EXTRA_CUR_ROAD_NAME", "CUR_ROAD", "CURROADNAME"};
+        String[] iconKeys = {"ICON", "NEW_ICON", "KEY_ICON", "EXTRA_ICON", "NEWICON", "ICON_ID"};
+        String[] segKeys = {"SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "EXTRA_SEG_REMAIN_DIS", "NEXT_SEG_REMAIN_DIS", "SEG_REMAIN_DISTANCE"};
+        String[] routeDisKeys = {"ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS", "EXTRA_ROUTE_REMAIN_DIS", "ROUTE_REMAIN_DISTANCE"};
+        String[] routeTimeKeys = {"ROUTE_REMAIN_TIME", "KEY_ROUTE_REMAIN_TIME", "EXTRA_ROUTE_REMAIN_TIME", "ROUTE_REMAIN_TIME_SEC"};
+        boolean hasGuideFields = strExtra(intent, dj, roadNextKeys).length() > 0
+                || strExtra(intent, dj, roadCurKeys).length() > 0
+                || intExtra(intent, dj, -1, iconKeys) >= 0
+                || intExtra(intent, dj, -1, segKeys) >= 0
+                || intExtra(intent, dj, -1, routeDisKeys) >= 0;
         if (type != 10001 && type != -1 && !hasGuideFields) return;
 
-        String nextRoad = strExtra(intent, dj, "NEXT_ROAD_NAME", "KEY_NEXT_ROAD_NAME", "EXTRA_NEXT_ROAD_NAME");
+        String nextRoad = strExtra(intent, dj, roadNextKeys);
         if (nextRoad.isEmpty()) nextRoad = strExtra(intent, dj, "EXIT_NAME_INFO", "KEY_EXIT_NAME_INFO");
-        String curRoad = strExtra(intent, dj, "CUR_ROAD_NAME", "KEY_CUR_ROAD_NAME", "EXTRA_CUR_ROAD_NAME");
-        int icon = intExtra(intent, dj, -1, "ICON", "NEW_ICON", "KEY_ICON", "EXTRA_ICON");
-        int segDis = intExtra(intent, dj, -1, "SEG_REMAIN_DIS", "KEY_SEG_REMAIN_DIS", "EXTRA_SEG_REMAIN_DIS", "NEXT_SEG_REMAIN_DIS");
-        if (segDis < 0) segDis = leadingInt(strExtra(intent, dj, "SEG_REMAIN_DIS_AUTO", "KEY_SEG_REMAIN_DIS_AUTO"));
-        int routeDis = intExtra(intent, dj, -1, "ROUTE_REMAIN_DIS", "KEY_ROUTE_REMAIN_DIS", "EXTRA_ROUTE_REMAIN_DIS");
-        if (routeDis < 0) routeDis = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_DIS_AUTO", "KEY_ROUTE_REMAIN_DIS_AUTO"));
-        int routeTime = intExtra(intent, dj, -1, "ROUTE_REMAIN_TIME", "KEY_ROUTE_REMAIN_TIME", "EXTRA_ROUTE_REMAIN_TIME");
-        if (routeTime < 0) routeTime = leadingDurationSeconds(strExtra(intent, dj, "ROUTE_REMAIN_TIME_AUTO", "KEY_ROUTE_REMAIN_TIME_AUTO"));
-        String etaText = strExtra(intent, dj, "ETA_TEXT", "KEY_ETA_TEXT", "EXTRA_ETA_TEXT");
-        int limit = intExtra(intent, dj, 0, "LIMITED_SPEED", "KEY_LIMITED_SPEED", "LIMIT_SPEED");
-        int curSpeed = intExtra(intent, dj, -1, "CUR_SPEED", "KEY_CUR_SPEED");
+        String curRoad = strExtra(intent, dj, roadCurKeys);
+        int icon = intExtra(intent, dj, -1, iconKeys);
+        int segDis = intExtra(intent, dj, -1, segKeys);
+        if (segDis < 0) segDis = leadingInt(strExtra(intent, dj, "SEG_REMAIN_DIS_AUTO", "KEY_SEG_REMAIN_DIS_AUTO", "EXTRA_SEG_REMAIN_DIS_AUTO"));
+        int routeDis = intExtra(intent, dj, -1, routeDisKeys);
+        if (routeDis < 0) routeDis = leadingInt(strExtra(intent, dj, "ROUTE_REMAIN_DIS_AUTO", "KEY_ROUTE_REMAIN_DIS_AUTO", "EXTRA_ROUTE_REMAIN_DIS_AUTO"));
+        int routeTime = intExtra(intent, dj, -1, routeTimeKeys);
+        if (routeTime < 0) routeTime = leadingDurationSeconds(strExtra(intent, dj, "ROUTE_REMAIN_TIME_AUTO", "KEY_ROUTE_REMAIN_TIME_AUTO", "EXTRA_ROUTE_REMAIN_TIME_AUTO"));
+        String etaText = strExtra(intent, dj, "ETA_TEXT", "KEY_ETA_TEXT", "EXTRA_ETA_TEXT", "ETA");
+        int limit = intExtra(intent, dj, 0, "LIMITED_SPEED", "KEY_LIMITED_SPEED", "LIMIT_SPEED", "EXTRA_LIMITED_SPEED");
+        int curSpeed = intExtra(intent, dj, -1, "CUR_SPEED", "KEY_CUR_SPEED", "EXTRA_CUR_SPEED");
         if (limit > 0 || curSpeed > 0) DynInfo.updateSpeed(ctx, limit, curSpeed);
         List<TrafficLights.DirLight> guideLights = TrafficLights.parse(
-                strExtra(intent, dj, "lightsData", "LIGHTS_DATA"));
+                strExtra(intent, dj, "lightsData", "LIGHTS_DATA", "EXTRA_LIGHTS_DATA"));
         if (!guideLights.isEmpty()) DynInfo.updateTraffic(ctx, guideLights);
 
         String road = !nextRoad.isEmpty() ? nextRoad : curRoad;
@@ -719,6 +751,8 @@ public class NavController {
         f.add(Protocol.setText(Protocol.ID_NAV_REMAIN, remain));
         f.add(Protocol.setText(Protocol.ID_NAV_ETA, eta));
         f.add(Protocol.setVisible(Protocol.ID_NAV_CARD, true));
+        lastIcon = iconRes; lastTurn = turn; lastRoad = road; lastRemain = remain; lastEta = eta;
+        lastNavShownAt = SystemClock.elapsedRealtime();
         long now = SystemClock.elapsedRealtime();
         boolean force = !cardVisible || (now - lastNavForceAt >= 15_000L);
         if (force) {
@@ -776,7 +810,50 @@ public class NavController {
             req.putExtra("SOURCE_APP", "ClusterPad");
             req.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             ctx.sendBroadcast(req);
+            Intent direct = new Intent(req);
+            direct.setPackage("com.autonavi.amapauto");
+            ctx.sendBroadcast(direct);
         } catch (Throwable ignored) {}
+    }
+
+    /** Push a sample nav card through the real broadcast parser to verify display & layout. */
+    public static void pushTestNav(Context ctx) {
+        if (ctx == null) return;
+        Intent i = new Intent(AMAP_ACTION);
+        i.putExtra("KEY_TYPE", 10001);
+        i.putExtra("ICON", 2);
+        i.putExtra("SEG_REMAIN_DIS", 200);
+        i.putExtra("NEXT_ROAD_NAME", "深南大道");
+        i.putExtra("ROUTE_REMAIN_DIS", 1200);
+        i.putExtra("ROUTE_REMAIN_TIME", 180);
+        handleAmap(ctx, i);
+    }
+
+    /** Multi-line navigation diagnostics for the in-app "导航诊断" dialog. */
+    public static String diagnostics(Context ctx) {
+        long now = SystemClock.elapsedRealtime();
+        StringBuilder sb = new StringBuilder();
+        sb.append("导航卡: ").append(cardVisible ? "显示" : "隐藏")
+          .append(" · ").append(sourceSummary()).append('\n');
+        synchronized (NavController.class) {
+            if (SOURCE_AT.isEmpty()) sb.append("各源最近更新: (无)\n");
+            for (Map.Entry<String, Long> e : SOURCE_AT.entrySet()) {
+                sb.append("  - ").append(sourceName(e.getKey()))
+                  .append(": ").append((now - e.getValue()) / 1000L).append(" 秒前\n");
+            }
+        }
+        sb.append("最近广播: ").append(lastRawLog.isEmpty() ? "(无)" : lastRawLog).append('\n');
+        sb.append("最近通知: ").append(lastNotification.isEmpty() ? "(无)" : lastNotification).append('\n');
+        sb.append("最近解析: ").append(lastLogKey.isEmpty() ? "(无)" : lastLogKey).append('\n');
+        sb.append("psmap AIDL: ").append(PsmapAidlBridge.statusLine()).append('\n');
+        sb.append("无障碍: ").append(NavAccessibilityService.statusLine()).append('\n');
+        sb.append("通知监听: ").append(NavNotificationService.isListenerConnected() ? "已连接" : "未连接").append('\n');
+        ReverseChannel rev = ReverseChannel.get();
+        sb.append("反向通道: ").append(rev.isActive() ? "在线" : "离线")
+          .append(" · 仪表固件: ").append(rev.firmwareVersionLabel())
+          .append(rev.supportsGeometryFix() ? " (支持拖动/自动排版)" : " (旧固件: 字号自动限幅, 请刷 v2.16)")
+          .append('\n');
+        return sb.toString();
     }
 
     public static void checkTimeout(Context ctx) {
@@ -800,6 +877,8 @@ public class NavController {
         displayedSource = "";
         lastNotification = "";
         lastLogKey = "";
+        lastIcon = "NavTurn_Straight"; lastTurn = ""; lastRoad = ""; lastRemain = ""; lastEta = "";
+        lastNavShownAt = 0;
         Protocol.fromPrefs(ctx).send(Protocol.setVisible(Protocol.ID_NAV_CARD, false));
     }
 

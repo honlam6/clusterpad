@@ -12,7 +12,6 @@ import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -66,7 +65,8 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int REQ_DAY = 2001, REQ_NIGHT = 2002, REQ_SINGLE = 2003,
             REQ_ICON_ECO = 2004, REQ_ICON_STD = 2005, REQ_ICON_SPT = 2006,
-            REQ_BASE = 2007, REQ_BACKUP = 2008, REQ_NOMCAR_DIR = 2009, REQ_MIRROR = 2010;
+            REQ_BASE = 2007, REQ_BACKUP = 2008, REQ_NOMCAR_DIR = 2009, REQ_MIRROR = 2010,
+            REQ_NOMCAR_ZIP = 2011;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -75,7 +75,11 @@ public class MainActivity extends Activity {
     private TextView tvConn, tvRev, tvLog, tvDayName, tvNightName, tvDimVal, tvIconEco, tvIconStd, tvIconSpt,
             tvCarStatus, tvBase, tvBackupStatus, tvSafety, tvProgress, tvConfirm, tvLyricOffset;
     private SeekBar sbDim, sbLyricFont, sbNavFont, sbLyricOpacity;
+    private SeekBar sbBrightness, sbContrast, sbSaturation;
     private TextView tvLyricFontVal, tvNavFontVal, tvLyricOpacityVal;
+    private TextView tvBrightnessVal, tvContrastVal, tvSaturationVal;
+    private Button btnRecropDay, btnRecropNight;
+    private int wpBrightness, wpContrast, wpSaturation = 100;
     private CheckBox cbLyricLines;
     private EditText etHost, etPort, etSrc;
     private CheckBox cbAmap, cbBt, cbDate, cbConfirm;
@@ -103,9 +107,39 @@ public class MainActivity extends Activity {
     private File lastZip;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
-    private static final int BUNDLE_BASE_VER = 19;
+    private static final int BUNDLE_BASE_VER = 31;
 
     private final AmapNavReceiver activityAmapReceiver = new AmapNavReceiver();
+    private boolean amapRxRegistered = false;
+    private boolean lastAutoLayoutSupported = false;
+    private long previewNavSeenAt = -1, previewLyricSeenAt = -1;
+
+    private final Runnable previewTick = new Runnable() {
+        @Override public void run() {
+            if (isFinishing()) return;
+            boolean sup = ReverseChannel.get().supportsGeometryFix();
+            if (sup != lastAutoLayoutSupported) {
+                lastAutoLayoutSupported = sup;
+                if (preview != null) {
+                    preview.setStyle(UiStyle.lyricFont(MainActivity.this), UiStyle.navFont(MainActivity.this),
+                            UiStyle.lyricLines(MainActivity.this));
+                    preview.invalidate();
+                }
+                UiStyle.sendAll(MainActivity.this);
+                refreshGeoFwLabel();
+                refreshHealth();
+                log("固件能力: " + (sup ? "v2.16 自动排版/拖动已启用" : "旧固件模式(字号限幅)"));
+            }
+            long na = NavController.lastNavShownAt();
+            long la = NavNotificationService.lastLyricAt();
+            if (preview != null && (na != previewNavSeenAt || la != previewLyricSeenAt)) {
+                previewNavSeenAt = na;
+                previewLyricSeenAt = la;
+                preview.invalidate();
+            }
+            ui.postDelayed(this, 500);
+        }
+    };
 
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
@@ -391,12 +425,38 @@ public class MainActivity extends Activity {
         previewWrap.setBackground(rr(0xFF03060C, 14, 0xFF22324A, 1));
         previewWrap.setPadding(dp(4), dp(4), dp(4), dp(4));
         preview = new ClusterPreviewView(this);
-        preview.setContentDescription("仪表盘实时预览");
+        preview.setContentDescription("仪表盘实时预览，可点选控件后上下左右拖动");
+        preview.setListener(new ClusterPreviewView.Listener() {
+            @Override public void onWidgetSelected(int id) {
+                int idx = UiStyle.widgetIndex(id);
+                if (idx >= 0 && spGeoWidget != null) {
+                    final int pos = idx;
+                    ui.post(() -> {
+                        if (spGeoWidget != null) spGeoWidget.setSelection(pos);
+                        fillGeoFields(id);
+                    });
+                }
+            }
+            @Override public void onWidgetDrag(int id, int x, int y, boolean finished) {
+                if (!ReverseChannel.get().supportsGeometryFix()) {
+                    if (finished) toast("需先刷写 v2.16 仪表固件后才能拖动布局");
+                    return;
+                }
+                int[] cur = UiStyle.absoluteGeometry(MainActivity.this, id);
+                UiStyle.saveAbsoluteGeometry(MainActivity.this, id, x, y, cur[2], cur[3]);
+                if (sender != null) sender.send(UiStyle.geometryFrame(MainActivity.this, id));
+                if (finished) {
+                    fillGeoFields(id);
+                    preview.refreshGeometry();
+                    log("拖动已保存: " + UiStyle.widgetName(id) + " → " + x + "," + y);
+                }
+            }
+        });
         previewWrap.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, 0, 1f);
         plp.setMargins(0, dp(4), 0, 0);
         left.addView(previewWrap, plp);
-        TextView pvCap = tv("预览为示例数据（导航卡/歌词）；实际内容由高德广播与蓝牙歌词实时填充。", 12, 0xFF8FA6C0, false);
+        TextView pvCap = tv("预览按真实坐标/字号绘制；有实时导航/歌词时显示真实内容，否则显示示例；点选后可直接上下左右拖动。", 12, 0xFF8FA6C0, false);
         pvCap.setPadding(0, dp(5), 0, 0);
         left.addView(pvCap);
 
@@ -575,27 +635,103 @@ public class MainActivity extends Activity {
 
     // ---------------- tab 0 wallpaper
     private View buildWallpaperTab() {
-        LinearLayout l = panel("壁纸工坊 · 1280×480");
-        addFull(l, note("选择本地图片后自动裁切缩放为 1280×480。夜间壁纸会在固件内再叠加护眼暗层和底部渐暗蒙版。"));
+        LinearLayout l = panel("壁纸工坊 · 自动/手动裁剪 · 1280×480");
+        addFull(l, note("支持 PNG/JPG/WebP/GIF/BMP，自动识别 EXIF 方向并转 sRGB。选图后弹出裁剪框：默认自动居中铺满，可直接确认，也可拖动/双指或滑块缩放微调。输出统一为 8-bit RGBA PNG 1280×480，并做尺寸/格式/CRC 校验。"));
+        ImagePipeline.ColorAdj adj = ImagePipeline.loadAdj(this);
+        wpBrightness = adj.brightness;
+        wpContrast = adj.contrast;
+        wpSaturation = adj.saturation;
+
         LinearLayout r1 = row();
-        addRow(r1, button("选择白天壁纸", () -> pickImage(REQ_DAY)), 0.55f);
+        addRow(r1, button("选择白天壁纸", () -> pickImage(REQ_DAY)), 0.30f);
+        btnRecropDay = button("重新裁剪", () -> recropWallpaper("day"));
+        addRow(r1, btnRecropDay, 0.18f);
         tvDayName = tv("内置默认", 13, 0xFF9FB3D1, false);
-        addRow(r1, tvDayName, 0.45f);
+        addRow(r1, tvDayName, 0.52f);
         addFull(l, r1);
 
         LinearLayout r2 = row();
-        addRow(r2, button("选择夜间壁纸", () -> pickImage(REQ_NIGHT)), 0.55f);
+        addRow(r2, button("选择夜间壁纸", () -> pickImage(REQ_NIGHT)), 0.30f);
+        btnRecropNight = button("重新裁剪", () -> recropWallpaper("night"));
+        addRow(r2, btnRecropNight, 0.18f);
         tvNightName = tv("内置默认", 13, 0xFF9FB3D1, false);
-        addRow(r2, tvNightName, 0.45f);
+        addRow(r2, tvNightName, 0.52f);
         addFull(l, r2);
 
         LinearLayout r3 = row();
-        addRow(r3, button("单图生成日/夜", () -> pickImage(REQ_SINGLE)), 0.55f);
-        addRow(r3, button("恢复内置", () -> resetWallpapers()), 0.45f);
+        addRow(r3, button("单图生成日/夜", () -> pickImage(REQ_SINGLE)), 0.40f);
+        addRow(r3, button("恢复内置", () -> resetWallpapers()), 0.30f);
+        addRow(r3, button("重置调色", () -> resetColorAdjust()), 0.30f);
         addFull(l, r3);
 
+        LinearLayout rb = row();
+        addRow(rb, tv("亮度", 13, 0xFFB9C7DA, false), 0.16f);
+        sbBrightness = new SeekBar(this);
+        sbBrightness.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
+        sbBrightness.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
+        sbBrightness.setMax(100);
+        sbBrightness.setProgress(wpBrightness + 50);
+        tvBrightnessVal = tv(signedLabel(wpBrightness), 13, 0xFFB9C7DA, false);
+        sbBrightness.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                wpBrightness = progress - 50;
+                tvBrightnessVal.setText(signedLabel(wpBrightness));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                saveColorAdjust();
+            }
+        });
+        addRow(rb, sbBrightness, 0.60f);
+        addRow(rb, tvBrightnessVal, 0.16f);
+        addFull(l, rb);
+
+        LinearLayout rc = row();
+        addRow(rc, tv("对比度", 13, 0xFFB9C7DA, false), 0.16f);
+        sbContrast = new SeekBar(this);
+        sbContrast.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
+        sbContrast.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
+        sbContrast.setMax(100);
+        sbContrast.setProgress(wpContrast + 50);
+        tvContrastVal = tv(signedLabel(wpContrast), 13, 0xFFB9C7DA, false);
+        sbContrast.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                wpContrast = progress - 50;
+                tvContrastVal.setText(signedLabel(wpContrast));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                saveColorAdjust();
+            }
+        });
+        addRow(rc, sbContrast, 0.60f);
+        addRow(rc, tvContrastVal, 0.16f);
+        addFull(l, rc);
+
+        LinearLayout rs = row();
+        addRow(rs, tv("饱和度", 13, 0xFFB9C7DA, false), 0.16f);
+        sbSaturation = new SeekBar(this);
+        sbSaturation.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
+        sbSaturation.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
+        sbSaturation.setMax(200);
+        sbSaturation.setProgress(wpSaturation);
+        tvSaturationVal = tv(wpSaturation + "%", 13, 0xFFB9C7DA, false);
+        sbSaturation.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                wpSaturation = progress;
+                tvSaturationVal.setText(progress + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                saveColorAdjust();
+            }
+        });
+        addRow(rs, sbSaturation, 0.60f);
+        addRow(rs, tvSaturationVal, 0.16f);
+        addFull(l, rs);
+
         LinearLayout rd = row();
-        addRow(rd, tv("夜间暗度", 13, 0xFFB9C7DA, false), 0.28f);
+        addRow(rd, tv("夜间暗度", 13, 0xFFB9C7DA, false), 0.22f);
         sbDim = new SeekBar(this);
         sbDim.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
         sbDim.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
@@ -607,23 +743,30 @@ public class MainActivity extends Activity {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 nightDim = progress;
                 tvDimVal.setText(progress + "%");
+                if (preview != null) preview.setNightDim(nightDim);
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 sp.edit().putInt("night_dim", nightDim).apply();
             }
         });
-        addRow(rd, sbDim, 0.57f);
-        addRow(rd, tvDimVal, 0.15f);
+        addRow(rd, sbDim, 0.58f);
+        addRow(rd, tvDimVal, 0.16f);
         addFull(l, rd);
-        addFull(l, note("提示：修改壁纸后可在「固件安全」页生成升级包。实时预览使用当前选择的壁纸。"));
+        if (preview != null) preview.setNightDim(nightDim);
+        addFull(l, note("夜间暗度只作用于夜间壁纸；亮度/对比度/饱和度实时作用于已选日/夜壁纸（从保存的源图重新渲染）。修改后在「④ 刷写仪表」生成升级包即可。"));
+        refreshWallpaperLabels();
         return l;
+    }
+
+    private static String signedLabel(int v) {
+        return v > 0 ? "+" + v : String.valueOf(v);
     }
 
     // ---------------- tab 1 icons & car
     private View buildIconCarTab() {
         LinearLayout l = panel("驾驶模式图标 & 30 件套车模");
-        addFull(l, note("基础包已内置 16 张高精动漫模式图标（经济/标准/运动 × EV/HPEV × 日/夜，含 ECO1）。只有手动选择本地图标时，才覆盖对应模式的图标。"));
+        addFull(l, note("基础包已内置 16 张高精动漫模式图标（经济/标准/运动 × EV/HPEV × 日/夜，含 ECO1）。本地图标自动识别格式/方向，居中裁成方形并保留透明通道，统一输出 256×256 8-bit RGBA PNG。"));
         LinearLayout r1 = row();
         addRow(r1, button("选择经济图标", () -> pickImage(REQ_ICON_ECO)), 0.55f);
         tvIconEco = tv("内置高精", 13, 0xFF9FB3D1, false);
@@ -641,12 +784,13 @@ public class MainActivity extends Activity {
         addFull(l, r3);
 
         LinearLayout r4 = row();
-        addRow(r4, button("选择车模文件夹(30张)", () -> pickNomCarFolder()), 0.55f);
-        addRow(r4, button("载入内置示例", () -> loadBuiltinNomCar()), 0.45f);
+        addRow(r4, button("选择车模文件夹", () -> pickNomCarFolder()), 0.36f);
+        addRow(r4, button("选择车模 ZIP", () -> pickNomCarZip()), 0.32f);
+        addRow(r4, button("载入内置示例", () -> loadBuiltinNomCar()), 0.32f);
         addFull(l, r4);
         tvCarStatus = tv("车模：未导入（保持原厂）", 13, 0xFF9FB3D1, false);
         addFull(l, tvCarStatus);
-        addFull(l, note("车模由 30 张散图层组成（车门/尾门/转向灯/刹车灯/远光近光/雾灯/倒车灯等）。选择文件夹后按同名同尺寸覆盖，缺一张或尺寸不符会拒绝替换。"));
+        addFull(l, note("车模 30 张散图层支持文件夹或 ZIP：不区分大小写、可嵌套目录，自动识别 PNG/JPG/WebP 等格式，按原厂尺寸居中缩放并统一转 8-bit RGBA PNG；30 张全部校验通过后才原子替换，缺图/坏图不会破坏现有车模。"));
         return l;
     }
 
@@ -687,9 +831,9 @@ public class MainActivity extends Activity {
         refreshHealth();
 
         CheckBox cbPreferRev = new CheckBox(this);
-        cbPreferRev.setText("优先使用反向通道 10004（实验；默认走稳定 10003）");
+        cbPreferRev.setText("优先使用反向通道 10004（v3.0 固件主线程安全，自动启用并绕开 10003）");
         styleCheckBox(cbPreferRev);
-        cbPreferRev.setChecked(sp.getBoolean("prefer_reverse", false));
+        cbPreferRev.setChecked(sp.getBoolean("prefer_reverse", true));
         cbPreferRev.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (loadingUi) return;
             sp.edit().putBoolean("prefer_reverse", isChecked).apply();
@@ -727,11 +871,38 @@ public class MainActivity extends Activity {
         }), 0.50f);
         addFull(l, rnotif);
 
-        addFull(l, note("手动同步（只发送真实数据，不预设任何导航/歌词示例）："));
+        addFull(l, note("手动同步与自检（测试按钮仅用于验证仪表显示与布局，不影响真实导航/歌词数据）："));
         LinearLayout rtest = row();
         addRow(rtest, button("同步当前日期", () -> sendDate(ThemeState.todayLabel())), 0.5f);
         addRow(rtest, button("应用当前主题配色", () -> { if (sender != null) ThemeState.applyCurrent(sender, this); }), 0.5f);
         addFull(l, rtest);
+        LinearLayout rtest2 = row();
+        addRow(rtest2, button("测试导航卡", () -> {
+            showNav = true;
+            preview.setShowNav(true);
+            updateChips();
+            NavController.pushTestNav(this);
+            preview.invalidate();
+            log("已发送测试导航卡（仅验证显示，不影响真实导航）");
+        }), 0.26f);
+        addRow(rtest2, button("隐藏导航卡", () -> {
+            showNav = false;
+            preview.setShowNav(false);
+            updateChips();
+            NavController.hideCard(this);
+            preview.invalidate();
+            log("已隐藏导航卡");
+        }), 0.24f);
+        addRow(rtest2, button("测试歌词", () -> {
+            showLyric = true;
+            preview.setShowLyric(true);
+            updateChips();
+            NavNotificationService.sendTestLyric(this);
+            preview.invalidate();
+            log("已发送测试歌词");
+        }), 0.24f);
+        addRow(rtest2, button("导航诊断", () -> showNavDiagnostics()), 0.26f);
+        addFull(l, rtest2);
         LinearLayout rlyric = row();
         addRow(rlyric, button("搜索当前歌词候选", () -> searchLyricCandidates()), 0.52f);
         addRow(rlyric, button("打开无障碍设置", () -> {
@@ -747,26 +918,78 @@ public class MainActivity extends Activity {
         addFull(l, roff);
         updateLyricOffsetLabel();
 
+        // ---- v3.0: 4套一键实时切换座舱布局风格 ----
+        addFull(l, tv("仪表布局风格（实时生效，无需重刷）", 14, 0xFF7FC1FF, true));
+        final TextView tvPresetCur = tv("当前风格：" + UiStyle.presetLabel(UiStyle.currentPreset(this)), 12, 0xFF9FB3D1, false);
+        addFull(l, tvPresetCur);
+        Runnable applyPresetUi = () -> {
+            tvPresetCur.setText("当前风格：" + UiStyle.presetLabel(UiStyle.currentPreset(this)));
+            if (sbLyricFont != null) {
+                sbLyricFont.setProgress(Math.max(0, UiStyle.rawLyricFont(this) - 16));
+                tvLyricFontVal.setText(UiStyle.lyricFont(this) + "px");
+            }
+            if (sbNavFont != null) {
+                sbNavFont.setProgress(Math.max(0, UiStyle.rawNavFont(this) - 16));
+                tvNavFontVal.setText(UiStyle.navFont(this) + "px");
+            }
+            preview.setStyle(UiStyle.lyricFont(this), UiStyle.navFont(this), UiStyle.lyricLines(this));
+            preview.refreshGeometry();
+        };
+        LinearLayout rp1 = row();
+        addRow(rp1, button("① 天幕均衡(不挡胎压)", () -> {
+            UiStyle.applyLayoutPreset(this, UiStyle.PRESET_SKY_BALANCED);
+            applyPresetUi.run();
+            log("布局切换：天幕均衡（默认·零遮挡左翼胎压/功率）");
+        }), 0.50f);
+        addRow(rp1, button("② 极简领航(大留白)", () -> {
+            UiStyle.applyLayoutPreset(this, UiStyle.PRESET_HUD_MINIMAL);
+            applyPresetUi.run();
+            log("布局切换：极简领航（灵动岛胶囊·不挡胎压）");
+        }), 0.50f);
+        addFull(l, rp1);
+        LinearLayout rp2 = row();
+        addRow(rp2, button("③ 歌词剧场(大字C位)", () -> {
+            UiStyle.applyLayoutPreset(this, UiStyle.PRESET_LYRIC_CINEMA);
+            applyPresetUi.run();
+            log("布局切换：歌词剧场（34px大歌词·不挡胎压）");
+        }), 0.50f);
+        addRow(rp2, button("④ 领航大卡(左翼大卡)", () -> {
+            UiStyle.applyLayoutPreset(this, UiStyle.PRESET_LEFT_COCKPIT);
+            applyPresetUi.run();
+            log("布局切换：领航大卡（左翼大卡片·可随时一键切回零遮挡）");
+        }), 0.50f);
+        addFull(l, rp2);
+        LinearLayout rp3 = row();
+        addRow(rp3, button("⑤ 全能融合（左翼专辑封面歌词 + 中路羽化地图同屏）", () -> {
+            UiStyle.applyLayoutPreset(this, UiStyle.PRESET_FUSION_PRO);
+            applyPresetUi.run();
+            log("布局切换：全能融合（实时专辑封面+歌词+羽化地图+车速同屏）");
+        }), 1.0f);
+        addFull(l, rp3);
+
         LinearLayout rlf = row();
         addRow(rlf, tv("歌词字号", 13, 0xFFB9C7DA, false), 0.22f);
         sbLyricFont = new SeekBar(this);
         sbLyricFont.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
         sbLyricFont.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
         sbLyricFont.setMax(28);
-        sbLyricFont.setProgress(UiStyle.lyricFont(this) - 16);
+        sbLyricFont.setProgress(UiStyle.rawLyricFont(this) - 16);
         tvLyricFontVal = tv(UiStyle.lyricFont(this) + "px", 13, 0xFFB9C7DA, false);
         sbLyricFont.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 int v = 16 + progress;
                 tvLyricFontVal.setText(v + "px");
-                preview.setStyle(v, UiStyle.navFont(MainActivity.this), UiStyle.lyricLines(MainActivity.this));
+                preview.setStyle(Math.min(v, UiStyle.supportsAutoLayout() ? 44 : 40),
+                        UiStyle.navFont(MainActivity.this), UiStyle.lyricLines(MainActivity.this));
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 int v = 16 + seekBar.getProgress();
                 sp.edit().putInt(UiStyle.KEY_LYRIC_FONT, v).apply();
+                preview.setStyle(UiStyle.lyricFont(MainActivity.this), UiStyle.navFont(MainActivity.this),
+                        UiStyle.lyricLines(MainActivity.this));
                 UiStyle.sendLyricStyleForce(MainActivity.this);
-                log("歌词字号: " + v + "px");
+                log("歌词字号: " + v + "px (生效 " + UiStyle.lyricFont(MainActivity.this) + "px)");
             }
         });
         addRow(rlf, sbLyricFont, 0.58f);
@@ -779,25 +1002,30 @@ public class MainActivity extends Activity {
         sbNavFont.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
         sbNavFont.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
         sbNavFont.setMax(24);
-        sbNavFont.setProgress(UiStyle.navFont(this) - 16);
+        sbNavFont.setProgress(UiStyle.rawNavFont(this) - 16);
         tvNavFontVal = tv(UiStyle.navFont(this) + "px", 13, 0xFFB9C7DA, false);
         sbNavFont.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 int v = 16 + progress;
                 tvNavFontVal.setText(v + "px");
-                preview.setStyle(UiStyle.lyricFont(MainActivity.this), v, UiStyle.lyricLines(MainActivity.this));
+                preview.setStyle(UiStyle.lyricFont(MainActivity.this),
+                        Math.min(v, UiStyle.supportsAutoLayout() ? 40 : 26),
+                        UiStyle.lyricLines(MainActivity.this));
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 int v = 16 + seekBar.getProgress();
                 sp.edit().putInt(UiStyle.KEY_NAV_FONT, v).apply();
+                preview.setStyle(UiStyle.lyricFont(MainActivity.this), UiStyle.navFont(MainActivity.this),
+                        UiStyle.lyricLines(MainActivity.this));
                 UiStyle.sendNavStyleForce(MainActivity.this);
-                log("导航字号: " + v + "px");
+                log("导航字号: " + v + "px (生效 " + UiStyle.navFont(MainActivity.this) + "px)");
             }
         });
         addRow(rnf, sbNavFont, 0.58f);
         addRow(rnf, tvNavFontVal, 0.20f);
         addFull(l, rnf);
+        addFull(l, note("字号实时下发：v2.16+ 固件自动调整文本框高度避免裁剪/重叠；旧固件自动限幅（歌词≤40px、导航≤26px）。"));
 
         LinearLayout rop = row();
         addRow(rop, tv("歌词透明度", 13, 0xFFB9C7DA, false), 0.22f);
@@ -845,16 +1073,133 @@ public class MainActivity extends Activity {
         return l;
     }
 
-    // ---------------- screen mirror experiment (instrument = display, head unit = body) ----------------
+    // ---------------- map page / full-screen mirror (instrument = display, head unit = body) ----------------
+    private TextView tvMirrorRegion, tvMirrorFpsVal;
+    private SeekBar sbMirrorFps;
+    private CheckBox cbMirrorFlatten, cbMirrorSwap, cbMirrorAuto, cbMirrorPip;
+
     private void addStreamSection(LinearLayout l) {
-        addFull(l, tv("投屏实验（中控 → 仪表镜像）", 14, 0xFF7FC1FF, true));
+        addFull(l, tv("极速地图页 / 投屏（v3.0 UDP 10005 压缩流）", 14, 0xFF7FC1FF, true));
+        addFull(l, note("v3.0 采用独立 UDP 10005 + 自适应无损Tile/JPEG 压缩（单帧仅 15-40KB，速度提升 30-75×，零卡顿不阻塞导航/歌词）。默认「中路画中画」完整保留左翼胎压、右翼大车速、挡位与电量。"));
         LinearLayout rs = row();
-        addRow(rs, button("开始推流", this::startMirror), 0.5f);
-        addRow(rs, button("停止推流", () -> StreamingController.stop(this)), 0.5f);
+        addRow(rs, button("开启地图页(免授权)", this::startAdbMirror), 0.34f);
+        addRow(rs, button("开启地图页(极速录屏)", this::startMirror), 0.34f);
+        addRow(rs, button("停止地图页", () -> {
+            StreamingController.stop(this);
+            updateMirrorLabels();
+            log("地图页已停止");
+        }), 0.32f);
         addFull(l, rs);
-        tvStreamStats = tv("帧率 - · 已发 0 · 丢 0", 12, 0xFF9FB3D1, false);
+
+        cbMirrorPip = new CheckBox(this);
+        cbMirrorPip.setText("中路画中画融合模式（推荐：480×320 羽化嵌中路，保留左翼胎压与右翼车速；关闭=全景）");
+        styleCheckBox(cbMirrorPip);
+        cbMirrorPip.setChecked(StreamingController.pipModeEnabled(this));
+        cbMirrorPip.setOnCheckedChangeListener((v, checked) -> {
+            if (loadingUi) return;
+            StreamingController.setPipMode(MainActivity.this, checked);
+            updateMirrorLabels();
+            log("地图页形态: " + (checked ? "中路画中画(480×320)" : "全景缩放(800×300->1280×480)"));
+        });
+        addFull(l, cbMirrorPip);
+
+        LinearLayout rr = row();
+        addRow(rr, button("框选地图区域", this::pickMirrorRegion), 0.36f);
+        addRow(rr, button("全屏区域", () -> {
+            StreamingController.resetRegion(this);
+            updateMirrorLabels();
+            log("地图区域已重置为全屏");
+        }), 0.32f);
+        tvMirrorRegion = tv("", 12, 0xFF9FB3D1, false);
+        addRow(rr, tvMirrorRegion, 0.32f);
+        addFull(l, rr);
+
+        LinearLayout rf = row();
+        addRow(rf, tv("帧率", 13, 0xFFB9C7DA, false), 0.15f);
+        sbMirrorFps = new SeekBar(this);
+        sbMirrorFps.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
+        sbMirrorFps.setThumbTintList(ColorStateList.valueOf(0xFF7FBAFF));
+        sbMirrorFps.setMax(29);
+        int mfps = StreamingController.fps(this);
+        sbMirrorFps.setProgress(Math.max(0, mfps - 1));
+        tvMirrorFpsVal = tv(mfps + " FPS", 13, 0xFFB9C7DA, false);
+        sbMirrorFps.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                tvMirrorFpsVal.setText((progress + 1) + " FPS");
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                int v = seekBar.getProgress() + 1;
+                StreamingController.setFps(MainActivity.this, v);
+                log("地图页目标帧率: " + v + " FPS");
+            }
+        });
+        addRow(rf, sbMirrorFps, 0.60f);
+        addRow(rf, tvMirrorFpsVal, 0.22f);
+        addFull(l, rf);
+
+        cbMirrorFlatten = new CheckBox(this);
+        cbMirrorFlatten.setText("铺满（压扁不留黑边；关闭=等比缩放+黑边）");
+        styleCheckBox(cbMirrorFlatten);
+        cbMirrorFlatten.setChecked(StreamingController.flattenEnabled(this));
+        cbMirrorFlatten.setOnCheckedChangeListener((v, checked) -> {
+            if (loadingUi) return;
+            StreamingController.setFlatten(MainActivity.this, checked);
+            log("地图页显示方式: " + (checked ? "铺满压扁" : "等比黑边"));
+        });
+        addFull(l, cbMirrorFlatten);
+
+        cbMirrorSwap = new CheckBox(this);
+        cbMirrorSwap.setText("红蓝互换补偿（镜像颜色偏蓝/偏紫时开启）");
+        styleCheckBox(cbMirrorSwap);
+        cbMirrorSwap.setChecked(StreamingController.swapRbEnabled(this));
+        cbMirrorSwap.setOnCheckedChangeListener((v, checked) -> {
+            if (loadingUi) return;
+            StreamingController.setSwapRb(MainActivity.this, checked);
+            log("地图页红蓝补偿: " + (checked ? "开" : "关"));
+        });
+        addFull(l, cbMirrorSwap);
+
+        cbMirrorAuto = new CheckBox(this);
+        cbMirrorAuto.setText("导航时自动显示地图页（ADB截图；导航结束自动停止并恢复浮层）");
+        styleCheckBox(cbMirrorAuto);
+        cbMirrorAuto.setChecked(StreamingController.autoNavEnabled(this));
+        cbMirrorAuto.setOnCheckedChangeListener((v, checked) -> {
+            if (loadingUi) return;
+            StreamingController.setAutoNav(MainActivity.this, checked);
+            if (checked) StreamingController.autoTick(MainActivity.this);
+            else if (StreamingController.isAutoStarted()) StreamingController.stop(MainActivity.this);
+            updateMirrorLabels();
+            log("导航自动地图页: " + (checked ? "开" : "关"));
+        });
+        addFull(l, cbMirrorAuto);
+
+        tvStreamStats = tv("状态：未运行 · 帧率 - · 已发 0 · 丢 0", 12, 0xFF9FB3D1, false);
         addFull(l, tvStreamStats);
-        addFull(l, note("中控屏幕实时镜像到仪表全屏（RGB565 裸帧，仪表零解码、纯内存拷贝），用于实测传输帧率上限。推流时文字浮层自动隐藏、停止后恢复；触摸等操作都在中控屏完成。"));
+        updateMirrorLabels();
+        addFull(l, note("区域框选按 1280×480 比例从整屏截图取景；ADB截图模式通常 1–3 张/秒（受 screencap 与 adbd 传输限制），录屏授权模式可到设定帧率但系统可能不定时要求重新授权。"));
+    }
+
+    private void updateMirrorLabels() {
+        if (tvMirrorRegion != null) {
+            tvMirrorRegion.setText("区域 " + StreamingController.regionLabel(this));
+        }
+        if (tvStreamStats != null && !StreamingController.isRunning()) {
+            tvStreamStats.setText("状态：未运行 · 模式 " + StreamingController.modeLabel()
+                    + " · 区域 " + StreamingController.regionLabel(this));
+        }
+    }
+
+    private void startAdbMirror() {
+        if (!ReverseChannel.get().isActive()) {
+            toast("需反向通道在线（仪表已连入 10004）");
+            return;
+        }
+        if (StreamingController.isRunning()) StreamingController.stop(this);
+        StreamingController.startAdb(this,
+                (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+        updateMirrorLabels();
+        log("已开启 ADB 截图地图页（无需授权）");
     }
 
     private void startMirror() {
@@ -862,6 +1207,7 @@ public class MainActivity extends Activity {
             toast("需反向通道在线（仪表已连入 10004）");
             return;
         }
+        if (StreamingController.isRunning()) StreamingController.stop(this);
         mirrorPending = true;
         try {
             startActivityForResult(StreamingController.consentIntent(this), REQ_MIRROR);
@@ -871,10 +1217,47 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickMirrorRegion() {
+        toast("正在抓取当前屏幕截图…");
+        io.execute(() -> {
+            final Bitmap shot = StreamingController.grabScreenshot(this);
+            if (shot == null) {
+                final String detail = LocalAdb.getLastDetail();
+                ui.post(() -> {
+                    toast("截图失败: " + detail);
+                    log("地图区域截图失败: " + detail);
+                });
+                return;
+            }
+            final int sw = shot.getWidth(), sh = shot.getHeight();
+            float[] reg = StreamingController.currentRegion(this);
+            float[] cs = ScreenFrameConverter.cropSpecFromRegion(reg[0], reg[1], reg[2], reg[3],
+                    sw, sh, ScreenFrameConverter.OUT_W, ScreenFrameConverter.OUT_H);
+            final ImagePipeline.CropSpec init = new ImagePipeline.CropSpec(cs[0], cs[1], cs[2]);
+            ui.post(() -> {
+                try {
+                    WallpaperCropDialog.show(this, shot, init, "框选地图区域 · 1280×480", spec -> {
+                        float[] nr = ScreenFrameConverter.regionFromCropSpec(spec.cx, spec.cy, spec.zoom,
+                                sw, sh, ScreenFrameConverter.OUT_W, ScreenFrameConverter.OUT_H);
+                        StreamingController.setRegion(this, nr[0], nr[1], nr[2], nr[3]);
+                        updateMirrorLabels();
+                        log("地图区域已更新: " + StreamingController.regionLabel(this));
+                    });
+                } catch (Exception e) {
+                    log("打开区域框选失败: " + e.getMessage());
+                    toast("打开区域框选失败: " + e.getMessage());
+                }
+            });
+        });
+    }
+
     private void onMirrorStats(double fps, long sent, long dropped, String note) {
         if (tvStreamStats == null) return;
-        String head = fps > 0 ? String.format(Locale.US, "帧率 %.1f fps", fps) : (note.isEmpty() ? "推流中…" : note);
-        tvStreamStats.setText(head + " · 已发 " + sent + " · 丢 " + dropped);
+        String head = fps > 0 ? String.format(Locale.US, "帧率 %.1f fps", fps)
+                : (note == null || note.isEmpty() ? "投流中…" : note);
+        tvStreamStats.setText("状态：" + StreamingController.modeLabel() + " · " + head
+                + " · 已发 " + sent + " · 丢 " + dropped
+                + " · 区域 " + StreamingController.regionLabel(this));
     }
 
     private void updateLyricOffsetLabel() {
@@ -958,12 +1341,52 @@ public class MainActivity extends Activity {
     // ---------------- live widget geometry tuning (subtype 8) ----------------
     private Spinner spGeoWidget, spDynType, spDynParent;
     private EditText etGeoX, etGeoY, etGeoW, etGeoH, etDynName;
-    private TextView tvDynAck, tvHealth, tvStreamStats;
+    private TextView tvDynAck, tvHealth, tvStreamStats, tvGeoFw;
+    private Button btnGeoStep;
+    private int geoStep = 5;
     private boolean mirrorPending;
     private int dynReqId = 0, dynSeq = 0;
 
+    private void refreshGeoFwLabel() {
+        if (tvGeoFw == null) return;
+        ReverseChannel rev = ReverseChannel.get();
+        boolean ok = rev.supportsGeometryFix();
+        tvGeoFw.setText("仪表固件: " + rev.firmwareVersionLabel()
+                + (ok ? " · 支持拖动布局与字号自动排版"
+                      : " · 旧固件：字号自动限幅；刷写 v2.16 后可拖动布局"));
+        tvGeoFw.setTextColor(ok ? 0xFF6FF0A0 : 0xFFFFB454);
+    }
+
+    private boolean canEditGeometry() {
+        if (ReverseChannel.get().supportsGeometryFix()) return true;
+        toast("需先刷写 v2.16 仪表固件后才能改坐标/拖动布局（旧固件会损坏控件）");
+        return false;
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    private void nudgeSelected(int dx, int dy) {
+        if (!canEditGeometry()) return;
+        int id = selGeoId();
+        int[] g = GeometryStore.get(this, id);
+        int nx = clampInt(g[0] + dx, -g[2] + 20, 1280 - 20);
+        int ny = clampInt(g[1] + dy, -g[3] + 10, 480 - 10);
+        GeometryStore.save(this, id, nx, ny, g[2], g[3]);
+        if (sender != null) sender.send(UiStyle.geometryFrame(this, id));
+        preview.setSelectedWidget(id);
+        preview.refreshGeometry();
+        fillGeoFields(id);
+        log("微调: " + GeometryStore.name(id) + " → " + nx + "," + ny);
+    }
+
     private void addLayoutTuning(LinearLayout l) {
-        addFull(l, tv("布局微调（实时生效，无需刷机）", 14, 0xFF7FC1FF, true));
+        addFull(l, tv("布局微调（点选预览后直接上下左右拖动）", 14, 0xFF7FC1FF, true));
+        tvGeoFw = tv("", 12, 0xFFB9C7DA, false);
+        addFull(l, tvGeoFw);
+        refreshGeoFwLabel();
+        addFull(l, note("傻瓜操作：在上方预览里点一下要移动的文字/卡片，按住上下左右滑动，松手自动保存并下发。也可先用下拉框选控件，再用方向键微调。"));
         LinearLayout rw = row();
         addRow(rw, tv("控件", 13, 0xFFB9C7DA, false), 0.14f);
         spGeoWidget = new Spinner(this);
@@ -975,7 +1398,9 @@ public class MainActivity extends Activity {
         spGeoWidget.setAdapter(ad);
         spGeoWidget.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                fillGeoFields(GeometryStore.ids()[position]);
+                int wid = GeometryStore.ids()[position];
+                if (preview != null) preview.setSelectedWidget(wid);
+                fillGeoFields(wid);
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });
@@ -984,6 +1409,9 @@ public class MainActivity extends Activity {
             int id = selGeoId();
             GeometryStore.clear(this, id);
             GeometryStore.sendDefault(this, sender, id);
+            UiStyle.sendLyricStyleForce(this);
+            UiStyle.sendNavStyleForce(this);
+            preview.refreshGeometry();
             fillGeoFields(id);
             log("已恢复默认布局: " + GeometryStore.name(id));
         }), 0.23f);
@@ -992,10 +1420,25 @@ public class MainActivity extends Activity {
                 GeometryStore.clear(this, id);
                 GeometryStore.sendDefault(this, sender, id);
             }
+            UiStyle.sendLyricStyleForce(this);
+            UiStyle.sendNavStyleForce(this);
+            preview.refreshGeometry();
             fillGeoFields(selGeoId());
             log("已全部恢复默认布局");
         }), 0.23f);
         addFull(l, rw);
+
+        LinearLayout rpad = row();
+        addRow(rpad, button("← 左移", () -> nudgeSelected(-geoStep, 0)), 0.20f);
+        addRow(rpad, button("↑ 上移", () -> nudgeSelected(0, -geoStep)), 0.20f);
+        addRow(rpad, button("↓ 下移", () -> nudgeSelected(0, geoStep)), 0.20f);
+        addRow(rpad, button("右移 →", () -> nudgeSelected(geoStep, 0)), 0.20f);
+        btnGeoStep = button("步进 " + geoStep + "px", () -> {
+            geoStep = geoStep == 5 ? 1 : (geoStep == 1 ? 10 : 5);
+            if (btnGeoStep != null) btnGeoStep.setText("步进 " + geoStep + "px");
+        });
+        addRow(rpad, btnGeoStep, 0.20f);
+        addFull(l, rpad);
 
         LinearLayout rg1 = row();
         etGeoX = numField();
@@ -1008,7 +1451,7 @@ public class MainActivity extends Activity {
         addRow(rg1, labeledField("高", etGeoH), 0.25f);
         addFull(l, rg1);
         addFull(l, button("应用几何（X/Y 为 -1 表示不改变位置）", this::applyGeometry));
-        addFull(l, note("坐标为仪表屏像素；歌词行坐标相对于歌词容器。修改立即下发并记住，下次连接自动重放。"));
+        addFull(l, note("X/Y/宽/高 均为仪表屏绝对像素（1280×480）；子控件会自动换算成相对容器的坐标。修改立即下发并记住，下次连接自动重放。"));
         fillGeoFields(GeometryStore.ids()[0]);
     }
 
@@ -1057,14 +1500,40 @@ public class MainActivity extends Activity {
     }
 
     private void applyGeometry() {
+        if (!canEditGeometry()) return;
         if (sender == null) { toast("未连接仪表"); return; }
         int id = selGeoId();
+        int[] cur = GeometryStore.get(this, id);
         int x = fieldVal(etGeoX, -1), y = fieldVal(etGeoY, -1);
+        if (x == -1) x = cur[0];
+        if (y == -1) y = cur[1];
         int w = fieldVal(etGeoW, 0), h = fieldVal(etGeoH, 0);
         if (w <= 0 || h <= 0) { toast("宽高必须大于 0"); return; }
-        sender.send(Protocol.setGeometry(id, x, y, w, h));
         GeometryStore.save(this, id, x, y, w, h);
+        sender.send(UiStyle.geometryFrame(this, id));
+        preview.refreshGeometry();
+        fillGeoFields(id);
         log("几何已下发: " + GeometryStore.name(id) + " → " + x + "," + y + " " + w + "x" + h);
+    }
+
+    private void showNavDiagnostics() {
+        String text = NavController.diagnostics(this);
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("导航诊断")
+                    .setMessage(text)
+                    .setPositiveButton("复制到剪贴板", (d, w) -> {
+                        try {
+                            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("clusterpad_nav_diag", text));
+                            toast("诊断信息已复制");
+                        } catch (Exception ignored) {}
+                    })
+                    .setNegativeButton("关闭", null)
+                    .show();
+        } catch (Exception e) {
+            log("诊断: " + text.replace('\n', ' '));
+        }
     }
 
     // ---------------- dynamic widget activation (subtype 9, up to 8 live widgets) ----------------
@@ -1520,7 +1989,10 @@ public class MainActivity extends Activity {
             sb.append(" · 10003:").append(sender.getLastError());
         }
         sb.append("\n").append(NavController.sourceSummary());
+        sb.append(" · 固件:").append(rev.firmwareVersionLabel())
+          .append(rev.supportsGeometryFix() ? "(可拖动/自动排版)" : "(旧版:字号限幅)");
         tvHealth.setText(sb.toString());
+        refreshGeoFwLabel();
     }
 
     private void bindSender() {
@@ -1615,15 +2087,21 @@ public class MainActivity extends Activity {
             final boolean fBackupCreated = backupCreated;
 
             File wd = new File(getFilesDir(), "wallpapers");
-            File df = new File(wd, "day.png"), nf = new File(wd, "night.png");
-            Bitmap d = df.isFile() ? decodeFile(df, 1920) : null;
-            Bitmap n = nf.isFile() ? decodeFile(nf, 1920) : null;
+            migrateWallpapers(wd);
+            Bitmap d = ImagePipeline.decodeCanonical(new File(wd, "day.png"));
+            Bitmap n = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
             File icd = new File(getFilesDir(), "icons");
-            Bitmap ie = loadFileOrNull(new File(icd, "eco.png"));
-            Bitmap is = loadFileOrNull(new File(icd, "std.png"));
-            Bitmap ip = loadFileOrNull(new File(icd, "spt.png"));
+            migrateIcons(icd);
+            Bitmap ie = ImagePipeline.decodeCanonical(new File(icd, "eco.png"));
+            Bitmap is = ImagePipeline.decodeCanonical(new File(icd, "std.png"));
+            Bitmap ip = ImagePipeline.decodeCanonical(new File(icd, "spt.png"));
             int ncCount = countNomCar(new File(getFilesDir(), "nomcar"));
-            Bitmap car = ncCount == 30 ? decodeFile(new File(getFilesDir(), "nomcar/NomCar.png"), 512) : null;
+            Bitmap car = ncCount == 30 ? ImagePipeline.decodeCanonical(new File(getFilesDir(), "nomcar/NomCar.png")) : null;
+            final boolean dayReady = new File(wd, "day.png").isFile();
+            final boolean nightReady = new File(wd, "night.png").isFile();
+            final boolean ecoReady = new File(icd, "eco.png").isFile();
+            final boolean stdReady = new File(icd, "std.png").isFile();
+            final boolean sptReady = new File(icd, "spt.png").isFile();
             boolean baseExists = base.isFile();
             boolean baseStock = baseExists && BackupManager.isStockFirmware(base);
             String baseSha = "";
@@ -1634,17 +2112,20 @@ public class MainActivity extends Activity {
             final String fBaseSha = baseSha;
             ui.post(() -> {
                 if (fBackupCreated) refreshBackupStatus();
-                if (d != null || n != null) {
-                    preview.setCustomWallpapers(d, n);
-                    if (d != null) tvDayName.setText(df.getName() + " ✓");
-                    if (n != null) tvNightName.setText(nf.getName() + " ✓");
+                preview.setNightDim(nightDim);
+                preview.setCustomWallpapers(d, n);
+                if (d == null && n == null) {
+                    if (tvDayName != null) tvDayName.setText("内置默认");
+                    if (tvNightName != null) tvNightName.setText("内置默认");
+                } else {
+                    refreshWallpaperLabels();
                 }
                 if (ie != null || is != null || ip != null) {
                     preview.setCustomIcons(ie, is, ip);
-                    if (ie != null) tvIconEco.setText("已选择 ✓");
-                    if (is != null) tvIconStd.setText("已选择 ✓");
-                    if (ip != null) tvIconSpt.setText("已选择 ✓");
                 }
+                if (ecoReady) tvIconEco.setText("已处理 ✓");
+                if (stdReady) tvIconStd.setText("已处理 ✓");
+                if (sptReady) tvIconSpt.setText("已处理 ✓");
                 if (ncCount == 30) {
                     tvCarStatus.setText("车模：已导入 30/30 张" + (car != null ? " ✓" : ""));
                     if (car != null) preview.setCustomCar(car);
@@ -1662,6 +2143,69 @@ public class MainActivity extends Activity {
                 refreshBackupStatus();
             });
         });
+    }
+
+    /** Upgrade old raw files (day.png could be a JPEG/WebP or non-canonical PNG) to 1280x480 RGBA8. */
+    private void migrateWallpapers(File wd) {
+        try { if (!wd.exists()) wd.mkdirs(); } catch (Exception ignored) {}
+        for (String slot : new String[]{"day", "night"}) {
+            File canon = new File(wd, slot + ".png");
+            File src = new File(wd, slot + "_src");
+            if (canon.isFile()) {
+                String err = ImagePipeline.validateCanonicalWallpaper(canon);
+                if (err == null) continue;
+                AppLog.log(this, "WP", "发现旧版/非规范壁纸 " + slot + " (" + err + ")，自动迁移");
+                if (!src.isFile()) {
+                    try { ImagePipeline.atomicCopy(canon, src); } catch (Exception ignored) {}
+                }
+                //noinspection ResultOfMethodCallIgnored
+                canon.delete();
+            }
+            if (src.isFile()) {
+                try {
+                    ImagePipeline.ColorAdj adj = ImagePipeline.loadAdj(this);
+                    ImagePipeline.CropSpec spec = ImagePipeline.loadCropSpec(this, slot);
+                    Bitmap in = ImagePipeline.decodeOriented(src, 2560);
+                    Bitmap out;
+                    try {
+                        out = ImagePipeline.renderWallpaper(in, spec, adj);
+                    } finally {
+                        in.recycle();
+                    }
+                    try {
+                        ImagePipeline.atomicWrite(canon, ImagePipeline.encodeRgbaPng(out));
+                    } finally {
+                        out.recycle();
+                    }
+                    AppLog.log(this, "WP", "壁纸已规范化 1280×480 RGBA: " + slot);
+                } catch (Exception e) {
+                    AppLog.log(this, "WP", "壁纸迁移失败 " + slot + ": " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private void migrateIcons(File icd) {
+        if (icd == null || !icd.isDirectory()) return;
+        for (String name : new String[]{"eco.png", "std.png", "spt.png"}) {
+            File f = new File(icd, name);
+            if (!f.isFile()) continue;
+            String err = ImagePipeline.validateRgbaPng(f, ImagePipeline.ICON_SIZE, ImagePipeline.ICON_SIZE);
+            if (err == null) continue;
+            try {
+                Bitmap bmp = ImagePipeline.normalizeIcon(f, ImagePipeline.ICON_SIZE);
+                byte[] png;
+                try {
+                    png = ImagePipeline.encodeRgbaPng(bmp);
+                } finally {
+                    bmp.recycle();
+                }
+                ImagePipeline.atomicWrite(f, png);
+                AppLog.log(this, "ICON", "图标已规范化 256×256 RGBA: " + name);
+            } catch (Exception e) {
+                AppLog.log(this, "ICON", "图标迁移失败 " + name + ": " + e.getMessage());
+            }
+        }
     }
 
     private void copyAssetToFile(String asset, File dst) throws Exception {
@@ -1736,6 +2280,7 @@ public class MainActivity extends Activity {
         preview.setShowLyric(showLyric);
         preview.setMode(previewMode);
         if (sbDim != null) nightDim = sbDim.getProgress();
+        preview.setNightDim(nightDim);
         if (rbAssets != null) expectedMode = rbAssets.isChecked() ? "assets-only" : "full";
         updateChips();
     }
@@ -1758,11 +2303,26 @@ public class MainActivity extends Activity {
             sendDate(ThemeState.todayLabel());
         } catch (Throwable ignored) {}
         UpgradeService.setListener(upgradeListener);
+        if (!amapRxRegistered) {
+            try {
+                registerReceiver(amapRx, NavController.navIntentFilter());
+                amapRxRegistered = true;
+            } catch (Throwable ignored) {}
+        }
+        refreshGeoFwLabel();
+        StreamingController.reloadOptions(this);
+        updateMirrorLabels();
         ui.post(clockTick);
+        ui.post(previewTick);
     }
 
     @Override protected void onStop() {
         ui.removeCallbacks(clockTick);
+        ui.removeCallbacks(previewTick);
+        if (amapRxRegistered) {
+            try { unregisterReceiver(amapRx); } catch (Throwable ignored) {}
+            amapRxRegistered = false;
+        }
         UpgradeService.setListener(null);
         ReverseChannel.get().setListener(null);
         super.onStop();
@@ -1779,10 +2339,12 @@ public class MainActivity extends Activity {
         if (requestCode == REQ_MIRROR && mirrorPending) {
             mirrorPending = false;
             if (resultCode == Activity.RESULT_OK) {
-                StreamingController.start(this, resultCode, data,
+                StreamingController.startProjection(this, resultCode, data,
                         (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+                updateMirrorLabels();
+                log("已开启录屏授权地图页");
             } else {
-                toast("未授权投屏");
+                toast("未授权投屏（可改用 ADB截图 地图页，无需授权）");
             }
         }
     }
@@ -1891,7 +2453,8 @@ public class MainActivity extends Activity {
     }
 
     private void pickImage(int req) {
-        showFilePicker("选择图片", pickerStartDir(), new String[]{".png", ".jpg", ".jpeg", ".webp"},
+        showFilePicker("选择图片", pickerStartDir(),
+                new String[]{".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"},
                 false, f -> handleFilePicked(req, f));
     }
 
@@ -1902,12 +2465,17 @@ public class MainActivity extends Activity {
     }
 
     private void pickNomCarFolder() {
-        showFilePicker("选择车模文件夹（需含30张 NomCar*.png）", pickerStartDir(),
+        showFilePicker("选择车模文件夹（内含30张 NomCar* 图层）", pickerStartDir(),
                 null, true, f -> handleFilePicked(REQ_NOMCAR_DIR, f));
     }
 
+    private void pickNomCarZip() {
+        showFilePicker("选择车模 ZIP 包（内含30张 NomCar* 图层）", pickerStartDir(),
+                new String[]{".zip"}, false, f -> handleFilePicked(REQ_NOMCAR_ZIP, f));
+    }
+
     private void handleFilePicked(int req, File src) {
-        if (src == null || !src.isFile() && req != REQ_NOMCAR_DIR) {
+        if (src == null || (!src.isFile() && req != REQ_NOMCAR_DIR)) {
             toast("文件无效");
             return;
         }
@@ -1930,70 +2498,260 @@ public class MainActivity extends Activity {
                 handleBackupFile(src);
                 break;
             case REQ_NOMCAR_DIR:
-                handleNomCarFolderDir(src);
+            case REQ_NOMCAR_ZIP:
+                handleNomCarImport(src);
                 break;
         }
     }
 
-    private void handleWallpaperFile(int req, File src) {
+    // ------------------------------------------------------------ image pipeline UI
+    private void handleWallpaperFile(final int req, final File src) {
         io.execute(() -> {
             try {
-                File wd = new File(getFilesDir(), "wallpapers");
-                if (!wd.exists()) wd.mkdirs();
-                File dayF = new File(wd, "day.png");
-                File nightF = new File(wd, "night.png");
-                if (req == REQ_SINGLE) {
-                    copyFile(src, dayF);
-                    copyFile(src, nightF);
-                } else {
-                    copyFile(src, req == REQ_DAY ? dayF : nightF);
-                }
-                Bitmap d = decodeFile(dayF, 1920);
-                Bitmap n = decodeFile(nightF, 1920);
+                String fmt = ImagePipeline.detectFormat(src);
+                if (fmt == null) throw new Exception("不支持的图片格式（支持 PNG/JPG/WebP/GIF/BMP）");
+                int[] dims = ImagePipeline.imageSize(src);
+                final String info = fmt + " " + dims[0] + "×" + dims[1];
+                Bitmap previewBmp = ImagePipeline.decodeOriented(src, 2560);
+                final String label = req == REQ_NIGHT ? "夜间" : (req == REQ_DAY ? "白天" : "日/夜");
                 ui.post(() -> {
-                    preview.setCustomWallpapers(d, n);
-                    if (req == REQ_DAY || req == REQ_SINGLE) tvDayName.setText("已选择: " + src.getName());
-                    if (req == REQ_NIGHT || req == REQ_SINGLE) tvNightName.setText("已选择: " + src.getName());
-                    log("壁纸已更新并载入预览: " + src.getName());
+                    try {
+                        WallpaperCropDialog.show(this, previewBmp, new ImagePipeline.CropSpec(),
+                                "裁剪" + label + "壁纸 · 1280×480",
+                                spec -> applyWallpaper(req, src, spec, info));
+                    } catch (Exception e) {
+                        log("裁剪窗口失败: " + e.getMessage());
+                        toast("无法打开裁剪窗口: " + e.getMessage());
+                    }
                 });
             } catch (Exception e) {
-                ui.post(() -> log("壁纸读取失败: " + e.getMessage()));
+                ui.post(() -> { log("壁纸读取失败: " + e.getMessage()); toast("壁纸读取失败: " + e.getMessage()); });
             }
         });
     }
 
-    private void handleIconFile(int req, File src) {
+    private void applyWallpaper(final int req, final File src, final ImagePipeline.CropSpec spec, final String info) {
         io.execute(() -> {
             try {
-                File d = new File(getFilesDir(), "icons");
-                if (!d.exists()) d.mkdirs();
-                String name = req == REQ_ICON_ECO ? "eco.png" : (req == REQ_ICON_STD ? "std.png" : "spt.png");
-                File f = new File(d, name);
-                copyFile(src, f);
-                Bitmap e = decodeFile(new File(d, "eco.png"), 256);
-                Bitmap s = decodeFile(new File(d, "std.png"), 256);
-                Bitmap t = decodeFile(new File(d, "spt.png"), 256);
+                ImagePipeline.ColorAdj adj = ImagePipeline.loadAdj(this);
+                File wd = new File(getFilesDir(), "wallpapers");
+                if (!wd.exists()) wd.mkdirs();
+                Bitmap in = ImagePipeline.decodeOriented(src, 2560);
+                Bitmap out;
+                try {
+                    out = ImagePipeline.renderWallpaper(in, spec, adj);
+                } finally {
+                    in.recycle();
+                }
+                byte[] png;
+                try {
+                    png = ImagePipeline.encodeRgbaPng(out);
+                } finally {
+                    out.recycle();
+                }
+                if (png.length > 14 * 1024 * 1024) throw new Exception("壁纸编码过大: " + png.length + " B");
+                boolean day = req == REQ_DAY || req == REQ_SINGLE;
+                boolean night = req == REQ_NIGHT || req == REQ_SINGLE;
+                if (day) {
+                    ImagePipeline.atomicCopy(src, new File(wd, "day_src"));
+                    ImagePipeline.atomicWrite(new File(wd, "day.png"), png);
+                    ImagePipeline.saveCropSpec(this, "day", spec);
+                    sp.edit().putString("wp_day_name", src.getName()).putString("wp_day_info", info).apply();
+                }
+                if (night) {
+                    ImagePipeline.atomicCopy(src, new File(wd, "night_src"));
+                    ImagePipeline.atomicWrite(new File(wd, "night.png"), png);
+                    ImagePipeline.saveCropSpec(this, "night", spec);
+                    sp.edit().putString("wp_night_name", src.getName()).putString("wp_night_info", info).apply();
+                }
+                loadWallpaperPreview();
                 ui.post(() -> {
-                    preview.setCustomIcons(e, s, t);
-                    if (req == REQ_ICON_ECO) tvIconEco.setText("已选择: " + src.getName());
-                    if (req == REQ_ICON_STD) tvIconStd.setText("已选择: " + src.getName());
-                    if (req == REQ_ICON_SPT) tvIconSpt.setText("已选择: " + src.getName());
-                    log("模式图标已更新: " + src.getName());
+                    log("壁纸已裁剪保存 1280×480 RGBA: " + src.getName() + " (" + info + ")");
+                    toast("壁纸已更新");
                 });
             } catch (Exception e) {
-                ui.post(() -> log("图标读取失败: " + e.getMessage()));
+                ui.post(() -> { log("壁纸处理失败: " + e.getMessage()); toast("壁纸处理失败: " + e.getMessage()); });
             }
         });
+    }
+
+    private void recropWallpaper(final String slot) {
+        File wd = new File(getFilesDir(), "wallpapers");
+        final File src = new File(wd, slot + "_src");
+        if (!src.isFile()) {
+            toast("尚未选择" + ("day".equals(slot) ? "白天" : "夜间") + "壁纸源图");
+            return;
+        }
+        final ImagePipeline.CropSpec initial = ImagePipeline.loadCropSpec(this, slot);
+        final boolean isDay = "day".equals(slot);
+        io.execute(() -> {
+            try {
+                final String info = ImagePipeline.describe(src);
+                Bitmap bmp = ImagePipeline.decodeOriented(src, 2560);
+                ui.post(() -> {
+                    try {
+                        WallpaperCropDialog.show(this, bmp, initial,
+                                "重新裁剪" + (isDay ? "白天" : "夜间") + "壁纸 · 1280×480",
+                                spec -> applyWallpaper(isDay ? REQ_DAY : REQ_NIGHT, src, spec, info));
+                    } catch (Exception e) {
+                        log("裁剪窗口失败: " + e.getMessage());
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> { log("读取壁纸源图失败: " + e.getMessage()); toast(e.getMessage()); });
+            }
+        });
+    }
+
+    private void saveColorAdjust() {
+        ImagePipeline.ColorAdj adj = new ImagePipeline.ColorAdj();
+        adj.brightness = wpBrightness;
+        adj.contrast = wpContrast;
+        adj.saturation = wpSaturation;
+        ImagePipeline.saveAdj(this, adj);
+        rerenderWallpapers();
+    }
+
+    private void resetColorAdjust() {
+        wpBrightness = 0;
+        wpContrast = 0;
+        wpSaturation = 100;
+        if (sbBrightness != null) sbBrightness.setProgress(50);
+        if (sbContrast != null) sbContrast.setProgress(50);
+        if (sbSaturation != null) sbSaturation.setProgress(100);
+        if (tvBrightnessVal != null) tvBrightnessVal.setText("0");
+        if (tvContrastVal != null) tvContrastVal.setText("0");
+        if (tvSaturationVal != null) tvSaturationVal.setText("100%");
+        saveColorAdjust();
+    }
+
+    private void rerenderWallpapers() {
+        final ImagePipeline.ColorAdj adj = ImagePipeline.loadAdj(this);
+        io.execute(() -> {
+            boolean any = false;
+            try {
+                File wd = new File(getFilesDir(), "wallpapers");
+                for (String slot : new String[]{"day", "night"}) {
+                    File src = new File(wd, slot + "_src");
+                    if (!src.isFile()) continue;
+                    ImagePipeline.CropSpec spec = ImagePipeline.loadCropSpec(this, slot);
+                    Bitmap in = ImagePipeline.decodeOriented(src, 2560);
+                    Bitmap out;
+                    try {
+                        out = ImagePipeline.renderWallpaper(in, spec, adj);
+                    } finally {
+                        in.recycle();
+                    }
+                    try {
+                        ImagePipeline.atomicWrite(new File(wd, slot + ".png"), ImagePipeline.encodeRgbaPng(out));
+                    } finally {
+                        out.recycle();
+                    }
+                    any = true;
+                }
+                if (any) loadWallpaperPreview();
+                final boolean fa = any;
+                ui.post(() -> log(fa ? "调色已实时应用到已选壁纸" : "未选择自定义壁纸，调色已保存（下次选图生效）"));
+            } catch (Exception e) {
+                ui.post(() -> { log("调色重渲染失败: " + e.getMessage()); toast("调色失败: " + e.getMessage()); });
+            }
+        });
+    }
+
+    private void loadWallpaperPreview() {
+        File wd = new File(getFilesDir(), "wallpapers");
+        Bitmap d = ImagePipeline.decodeCanonical(new File(wd, "day.png"));
+        Bitmap n = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
+        ui.post(() -> {
+            preview.setCustomWallpapers(d, n);
+            refreshWallpaperLabels();
+        });
+    }
+
+    private void refreshWallpaperLabels() {
+        File wd = new File(getFilesDir(), "wallpapers");
+        boolean day = new File(wd, "day.png").isFile();
+        boolean night = new File(wd, "night.png").isFile();
+        if (tvDayName != null) {
+            tvDayName.setText(day ? "已处理 1280×480 ✓" + shortSourceName("wp_day_name") : "内置默认");
+        }
+        if (tvNightName != null) {
+            tvNightName.setText(night ? "已处理 1280×480 ✓" + shortSourceName("wp_night_name") : "内置默认");
+        }
+        if (btnRecropDay != null) btnRecropDay.setEnabled(new File(wd, "day_src").isFile());
+        if (btnRecropNight != null) btnRecropNight.setEnabled(new File(wd, "night_src").isFile());
+    }
+
+    private String shortSourceName(String key) {
+        String n = sp.getString(key, "");
+        if (n.isEmpty()) return "";
+        if (n.length() > 10) n = n.substring(0, 9) + "…";
+        return " · " + n;
+    }
+
+    private void handleIconFile(final int req, final File src) {
+        io.execute(() -> {
+            try {
+                if (ImagePipeline.detectFormat(src) == null) {
+                    throw new Exception("不支持的图片格式（支持 PNG/JPG/WebP/GIF/BMP）");
+                }
+                String name = req == REQ_ICON_ECO ? "eco.png" : (req == REQ_ICON_STD ? "std.png" : "spt.png");
+                File d = new File(getFilesDir(), "icons");
+                if (!d.exists()) d.mkdirs();
+                Bitmap icon = ImagePipeline.normalizeIcon(src, ImagePipeline.ICON_SIZE);
+                byte[] png;
+                try {
+                    png = ImagePipeline.encodeRgbaPng(icon);
+                } finally {
+                    icon.recycle();
+                }
+                ImagePipeline.atomicWrite(new File(d, name), png);
+                loadIconsPreview();
+                final String info = ImagePipeline.describe(src);
+                ui.post(() -> {
+                    if (req == REQ_ICON_ECO) tvIconEco.setText("已处理 ✓");
+                    if (req == REQ_ICON_STD) tvIconStd.setText("已处理 ✓");
+                    if (req == REQ_ICON_SPT) tvIconSpt.setText("已处理 ✓");
+                    log("模式图标已规范化 256×256 RGBA: " + src.getName() + " (" + info + ")");
+                    toast("模式图标已更新");
+                });
+            } catch (Exception e) {
+                ui.post(() -> { log("图标处理失败: " + e.getMessage()); toast("图标处理失败: " + e.getMessage()); });
+            }
+        });
+    }
+
+    private void loadIconsPreview() {
+        File d = new File(getFilesDir(), "icons");
+        Bitmap e = ImagePipeline.decodeCanonical(new File(d, "eco.png"));
+        Bitmap s = ImagePipeline.decodeCanonical(new File(d, "std.png"));
+        Bitmap t = ImagePipeline.decodeCanonical(new File(d, "spt.png"));
+        ui.post(() -> preview.setCustomIcons(e, s, t));
     }
 
     private void handleBaseFile(File src) {
         ui.post(() -> log("正在复制基础固件…"));
         io.execute(() -> {
+            File tmp = null;
             try {
                 File base = new File(getFilesDir(), "base_update.bin");
-                if (!src.getAbsolutePath().equals(base.getAbsolutePath())) copyFile(src, base);
-                ui.post(() -> log("正在校验基础固件 CRC 与结构…"));
-                new FirmwarePacker(base);
+                File validateFile = base;
+                boolean same = src.getAbsolutePath().equals(base.getAbsolutePath());
+                if (!same) {
+                    ui.post(() -> log("正在复制并校验基础固件…"));
+                    tmp = new File(getFilesDir(), "base_update.tmp");
+                    copyFile(src, tmp);
+                    validateFile = tmp;
+                }
+                new FirmwarePacker(validateFile);
+                if (!same) {
+                    if (!tmp.renameTo(base)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        base.delete();
+                        if (!tmp.renameTo(base)) throw new Exception("无法写入 base_update.bin");
+                    }
+                    tmp = null;
+                }
                 sp.edit().putBoolean("base_imported", true).apply();
                 String baseSha = BackupManager.sha256(base);
                 boolean stock = BackupManager.isStockFirmware(base);
@@ -2026,6 +2784,11 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 ui.post(() -> log("基础固件校验失败: " + e.getMessage()));
+            } finally {
+                if (tmp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
             }
         });
     }
@@ -2064,47 +2827,33 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void handleNomCarFolderDir(File srcDir) {
-        ui.post(() -> log("正在读取车模文件夹: " + srcDir.getAbsolutePath()));
+    private void handleNomCarImport(final File src) {
+        ui.post(() -> log("正在导入车模: " + (src.isDirectory() ? src.getAbsolutePath() : src.getName())));
         io.execute(() -> {
-            try {
-                if (srcDir == null || !srcDir.isDirectory()) throw new Exception("不是有效文件夹");
-                File[] files = srcDir.listFiles();
-                File dst = new File(getFilesDir(), "nomcar");
-                if (dst.exists()) {
-                    File[] old = dst.listFiles();
-                    if (old != null) for (File f : old) {
-                        //noinspection ResultOfMethodCallIgnored
-                        f.delete();
-                    }
-                }
-                dst.mkdirs();
-                int copied = 0;
-                if (files != null) {
-                    for (File f : files) {
-                        String name = f.getName();
-                        if (!f.isFile() || !name.startsWith("NomCar") || !name.endsWith(".png")) continue;
-                        copyFile(f, new File(dst, name));
-                        copied++;
-                    }
-                }
-                int total = countNomCar(dst);
-                final int ft = total;
-                if (total == 30) {
-                    Bitmap car = decodeFile(new File(dst, "NomCar.png"), 512);
-                    ui.post(() -> {
-                        preview.setCustomCar(car);
-                        tvCarStatus.setText("车模：已导入 30/30 张 ✓");
-                        log("车模 30 张已导入");
-                    });
-                } else {
-                    ui.post(() -> {
-                        tvCarStatus.setText("车模：仅找到 " + ft + "/30 张 NomCar*.png");
-                        log("车模图层不完整: " + ft + "/30");
-                    });
-                }
-            } catch (Exception e) {
-                ui.post(() -> log("读取车模文件夹失败: " + e.getMessage()));
+            File base = new File(getFilesDir(), "base_update.bin");
+            if (!base.isFile()) {
+                ui.post(() -> { toast("内置固件未就绪，请稍后重试"); log("车模导入失败: 基础固件未就绪"); });
+                return;
+            }
+            File dst = new File(getFilesDir(), "nomcar");
+            CarModelImporter.Result r = CarModelImporter.importFrom(base, src, dst,
+                    msg -> AppLog.log(this, "NOMCAR", msg));
+            if (r.ok) {
+                Bitmap car = ImagePipeline.decodeCanonical(new File(dst, "NomCar.png"));
+                final String msg = r.message;
+                ui.post(() -> {
+                    tvCarStatus.setText("车模：" + msg.replace("车模导入成功 ", "已导入 "));
+                    if (car != null) preview.setCustomCar(car);
+                    log(msg);
+                    toast("车模导入成功");
+                });
+            } else {
+                final String msg = r.message;
+                ui.post(() -> {
+                    tvCarStatus.setText("车模导入失败，已保留原车模");
+                    log(msg);
+                    toast("车模导入失败: " + msg);
+                });
             }
         });
     }
@@ -2112,15 +2861,16 @@ public class MainActivity extends Activity {
     private void resetWallpapers() {
         io.execute(() -> {
             File wd = new File(getFilesDir(), "wallpapers");
-            File df = new File(wd, "day.png"), nf = new File(wd, "night.png");
-            //noinspection ResultOfMethodCallIgnored
-            df.delete();
-            //noinspection ResultOfMethodCallIgnored
-            nf.delete();
+            new File(wd, "day.png").delete();
+            new File(wd, "night.png").delete();
+            new File(wd, "day_src").delete();
+            new File(wd, "night_src").delete();
+            sp.edit().remove("wp_day_crop").remove("wp_night_crop")
+                    .remove("wp_day_name").remove("wp_night_name")
+                    .remove("wp_day_info").remove("wp_night_info").apply();
             ui.post(() -> {
                 preview.setCustomWallpapers(null, null);
-                tvDayName.setText("内置默认");
-                tvNightName.setText("内置默认");
+                refreshWallpaperLabels();
                 log("已恢复内置壁纸");
             });
         });
@@ -2129,41 +2879,49 @@ public class MainActivity extends Activity {
     private void loadBuiltinNomCar() {
         ui.post(() -> log("正在载入内置示例车模…"));
         io.execute(() -> {
+            File tmp = null;
             try {
-                File dst = new File(getFilesDir(), "nomcar");
-                if (dst.exists()) {
-                    File[] old = dst.listFiles();
-                    if (old != null) for (File f : old) {
-                        //noinspection ResultOfMethodCallIgnored
-                        f.delete();
-                    }
-                }
-                dst.mkdirs();
+                File base = new File(getFilesDir(), "base_update.bin");
+                if (!base.isFile()) throw new Exception("内置固件未就绪");
+                tmp = new File(getCacheDir(), "nomcar_builtin_" + System.currentTimeMillis());
+                if (!tmp.mkdirs()) throw new Exception("无法创建临时目录");
                 String[] list = getAssets().list("nomcar_default");
-                int n = 0;
-                if (list != null) {
-                    for (String name : list) {
-                        if (!name.endsWith(".png")) continue;
-                        try (InputStream in = getAssets().open("nomcar_default/" + name);
-                             FileOutputStream out = new FileOutputStream(new File(dst, name))) {
-                            byte[] buf = new byte[16384];
-                            int r;
-                            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
-                        }
-                        n++;
+                if (list == null || list.length < 30) throw new Exception("内置车模资源不完整");
+                for (String name : list) {
+                    if (!name.endsWith(".png")) continue;
+                    try (InputStream in = getAssets().open("nomcar_default/" + name);
+                         OutputStream out = new FileOutputStream(new File(tmp, name))) {
+                        byte[] buf = new byte[16384];
+                        int r;
+                        while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
                     }
                 }
-                Bitmap car = decodeFile(new File(dst, "NomCar.png"), 512);
-                final int fn = n;
+                File dst = new File(getFilesDir(), "nomcar");
+                CarModelImporter.Result res = CarModelImporter.importFrom(base, tmp, dst,
+                        msg -> AppLog.log(this, "NOMCAR", msg));
+                if (!res.ok) throw new Exception(res.message);
+                Bitmap car = ImagePipeline.decodeCanonical(new File(dst, "NomCar.png"));
                 ui.post(() -> {
-                    tvCarStatus.setText("车模：内置示例 " + fn + "/30 张 ✓");
+                    tvCarStatus.setText("车模：内置示例 30/30 ✓");
                     if (car != null) preview.setCustomCar(car);
-                    log("已载入内置示例车模 " + fn + " 张");
+                    log("已载入内置示例车模 30 张");
                 });
             } catch (Exception e) {
-                ui.post(() -> log("载入内置车模失败: " + e.getMessage()));
+                ui.post(() -> { log("载入内置车模失败: " + e.getMessage()); toast("载入内置车模失败: " + e.getMessage()); });
+            } finally {
+                if (tmp != null) deleteRecursive(tmp);
             }
         });
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null) return;
+        if (f.isDirectory()) {
+            File[] cs = f.listFiles();
+            if (cs != null) for (File c : cs) deleteRecursive(c);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     // ------------------------------------------------------------ build & flash
@@ -2197,27 +2955,37 @@ public class MainActivity extends Activity {
                 // Only touch wallpapers/icons the user explicitly selected. Otherwise the
                 // high-resolution production assets already baked into the base stay intact.
                 if (daySelected) {
-                    day = decodeFile(df, 1920);
+                    String verr = ImagePipeline.validateCanonicalWallpaper(df);
+                    if (verr != null) throw new Exception("白天壁纸未通过校验: " + verr + "（请重新选择裁剪）");
+                    day = ImagePipeline.decodeCanonical(df);
                     if (day == null) throw new Exception("无法解码白天壁纸");
                     fp.replaceDayWallpaper(day);
                 }
                 if (nightSelected) {
-                    night = decodeFile(nf, 1920);
+                    String verr = ImagePipeline.validateCanonicalWallpaper(nf);
+                    if (verr != null) throw new Exception("夜间壁纸未通过校验: " + verr + "（请重新选择裁剪）");
+                    night = ImagePipeline.decodeCanonical(nf);
                     if (night == null) throw new Exception("无法解码夜间壁纸");
                     fp.replaceNightWallpaper(night, nightDim / 100f);
                 }
                 if (ecoSelected) {
-                    eco = decodeFile(ef, 256);
+                    String verr = ImagePipeline.validateRgbaPng(ef, ImagePipeline.ICON_SIZE, ImagePipeline.ICON_SIZE);
+                    if (verr != null) throw new Exception("经济模式图标未通过校验: " + verr);
+                    eco = ImagePipeline.decodeCanonical(ef);
                     if (eco == null) throw new Exception("无法解码经济模式图标");
                     fp.replaceDriveModeIcon("ECO", eco);
                 }
                 if (stdSelected) {
-                    std = decodeFile(sf, 256);
+                    String verr = ImagePipeline.validateRgbaPng(sf, ImagePipeline.ICON_SIZE, ImagePipeline.ICON_SIZE);
+                    if (verr != null) throw new Exception("标准模式图标未通过校验: " + verr);
+                    std = ImagePipeline.decodeCanonical(sf);
                     if (std == null) throw new Exception("无法解码标准模式图标");
                     fp.replaceDriveModeIcon("Std", std);
                 }
                 if (sptSelected) {
-                    spt = decodeFile(pf, 256);
+                    String verr = ImagePipeline.validateRgbaPng(pf, ImagePipeline.ICON_SIZE, ImagePipeline.ICON_SIZE);
+                    if (verr != null) throw new Exception("运动模式图标未通过校验: " + verr);
+                    spt = ImagePipeline.decodeCanonical(pf);
                     if (spt == null) throw new Exception("无法解码运动模式图标");
                     fp.replaceDriveModeIcon("Spt", spt);
                 }
@@ -2231,6 +2999,7 @@ public class MainActivity extends Activity {
                         + " nightDim=" + (nightSelected ? nightDim : 0) + " eco=" + ecoSelected
                         + " std=" + stdSelected + " spt=" + sptSelected + " nomcar=" + carReplaced);
                 byte[] out = fp.buildUpdateBin();
+                AppLog.log(this, "BUILD", "固件包大小: " + out.length + " / " + FirmwarePacker.MAX_FIRMWARE_BYTES);
                 File outDir = new File(getFilesDir(), "build");
                 if (!outDir.exists()) outDir.mkdirs();
                 File updateBin = new File(outDir, "update.bin");
@@ -2346,39 +3115,6 @@ public class MainActivity extends Activity {
             byte[] buf = new byte[65536];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        }
-    }
-
-    private Bitmap loadAssetBitmap(String path) {
-        try (InputStream is = getAssets().open(path)) {
-            return BitmapFactory.decodeStream(is);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private Bitmap loadFileOrNull(File f) {
-        return f != null && f.isFile() ? decodeFile(f, 256) : null;
-    }
-
-    private static Bitmap decodeFile(File f, int maxDim) {
-        if (f == null || !f.isFile()) return null;
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(f.getAbsolutePath(), bounds);
-        int sample = 1;
-        if (maxDim > 0 && bounds.outWidth > 0 && bounds.outHeight > 0) {
-            while (bounds.outWidth / (sample * 2) >= maxDim || bounds.outHeight / (sample * 2) >= maxDim) {
-                sample *= 2;
-            }
-        }
-        BitmapFactory.Options opt = new BitmapFactory.Options();
-        opt.inSampleSize = sample;
-        opt.inPreferredConfig = Bitmap.Config.ARGB_8888;
-        try {
-            return BitmapFactory.decodeFile(f.getAbsolutePath(), opt);
-        } catch (Throwable t) {
-            return null;
         }
     }
 

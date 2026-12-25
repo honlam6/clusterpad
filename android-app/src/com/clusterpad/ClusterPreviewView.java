@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -12,29 +13,40 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.View;
 
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * 1280x480 live cluster preview drawn with Canvas and scaled to fit the left pane.
- * Uses the same coordinates and theme colors as the patched AWTK layout.
+ * Uses the exact same widget geometry / fonts / colors as the frames pushed to the cluster,
+ * shows live nav + lyric content when available, and supports tap-to-select + swipe-to-move
+ * (up/down/left/right) for every text/card widget.
  */
 public class ClusterPreviewView extends View {
     private static final int W = 1280, H = 480;
     private static final String[] GEARS = {"P", "R", "N", "D"};
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint uiPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     // cached typefaces / scratch rects / shaders: no per-draw allocations
     private static final Typeface TF_BOLD = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
     private static final Typeface TF_NORMAL = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL);
     private final RectF rect = new RectF();
     private final Rect rectI = new Rect();
-    private Shader bgGradDay, bgGradNight, bottomGrad;
+    private final DashPathEffect dashBig = new DashPathEffect(new float[]{8, 4}, 0);
+    private final DashPathEffect dashSmall = new DashPathEffect(new float[]{6, 4}, 0);
+    private Shader bgGradDay, bgGradNight, bottomGrad, nightBandGrad;
 
     private final Bitmap bgDayDef, bgNightDef, bgPurpleDef, carDef, iconEcoDef, iconStdDef, iconSptDef;
+    private final Bitmap navCardNight, navCardDay, navCardPurple, speedRingNight, speedRingDay, laneNight, laneDay;
+    private final Bitmap albumDefault, albumFrameNight, albumFrameDay;
     private final Map<String, Bitmap> navIcons = new HashMap<>();
     private final Map<String, Bitmap> modeBadges = new HashMap<>();
 
@@ -42,23 +54,38 @@ public class ClusterPreviewView extends View {
 
     private String theme = "night";
     private String mode = "ECO";
-    private int lyricFont = 28, navFont = 26, lyricLines = 5;
+    private int lyricFont = 26, navFont = 26, lyricLines = 5;
+    private int nightDim = 35;
     private boolean showNav = true, showLyric = true, showDate = true;
 
     private String navIcon = "NavTurn_Left";
-    private String navTurn = "200米";
-    private String navRoad = "示例道路";
-    private String navRemain = "剩1.2km·3分";
-    private String navEta = "10:30到达";
-    private String dateText = "";
-    private String timeText = "";
-    private String lyricCur = "示例歌词 · 当前句";
-    private String lyricNext = "示例歌词 · 下一句";
+    private String navTurn = "250 米";
+    private String navRoad = "前方示例道路";
+    private String navRemain = "剩 6.8km · 12分";
+    private String navEta = "10:15 到达";
+    private String dateText = "·  12月25日 周五";
+    private String timeText = "09:42";
+    private String lyricCur = "当前播放歌词 · 清晰高亮";
+    private String lyricNext = "下一句歌词 · 即将进入";
     private String tripText = "小计里程 0.0 km";
     private String odoText = "总计里程 0 km";
     private int speed = 0;
     private int battery = 78;
     private int range = 412;
+
+    // selection / drag state (cluster coordinate space)
+    public interface Listener {
+        void onWidgetSelected(int id);
+        /** x/y are absolute screen coordinates in the 1280x480 cluster space. */
+        void onWidgetDrag(int id, int x, int y, boolean finished);
+    }
+    private Listener listener;
+    private int selectedId = -1;
+    private int dragId = -1;
+    private float dragStartCx, dragStartCy;
+    private int dragOrigX, dragOrigY, dragW, dragH, dragX, dragY;
+    private boolean dragging, dragMoved;
+    private float scale = 1f, offX = 0f, offY = 0f;
 
     public ClusterPreviewView(Context ctx) {
         super(ctx);
@@ -66,6 +93,16 @@ public class ClusterPreviewView extends View {
         bgNightDef = load(ctx, "preview/bg_night.png");
         bgPurpleDef = load(ctx, "preview/bg_purple.png");
         carDef = load(ctx, "preview/car_base.png");
+        navCardNight = load(ctx, "preview/nav_card_night.png");
+        navCardDay = load(ctx, "preview/nav_card_day.png");
+        navCardPurple = load(ctx, "preview/nav_card_purple.png");
+        speedRingNight = load(ctx, "preview/speed_ring_night.png");
+        speedRingDay = load(ctx, "preview/speed_ring_day.png");
+        laneNight = load(ctx, "preview/lane_night.png");
+        laneDay = load(ctx, "preview/lane_day.png");
+        albumDefault = load(ctx, "preview/album_default.png");
+        albumFrameNight = load(ctx, "preview/album_frame_night.png");
+        albumFrameDay = load(ctx, "preview/album_frame_day.png");
         iconEcoDef = load(ctx, "preview/icon_eco.png");
         iconStdDef = load(ctx, "preview/icon_std.png");
         iconSptDef = load(ctx, "preview/icon_spt.png");
@@ -87,9 +124,21 @@ public class ClusterPreviewView extends View {
         }
     }
 
+    public void setListener(Listener l) { listener = l; }
+    public int getSelectedWidget() { return selectedId; }
+    public void setSelectedWidget(int id) {
+        if (selectedId != id) { selectedId = id; invalidate(); }
+    }
+    /** Re-read geometry from UiStyle and repaint (called after numeric edits / resets). */
+    public void refreshGeometry() { invalidate(); }
+
     // ---------------- state setters (invalidate only when state actually changed) ----------------
     public void setTheme(String t) { if (t != null && !t.equals(theme)) { theme = t; invalidate(); } }
     public void setMode(String m) { if (m != null && !m.equals(mode)) { mode = m; invalidate(); } }
+    public void setNightDim(int pct) {
+        int v = Math.max(0, Math.min(70, pct));
+        if (v != nightDim) { nightDim = v; invalidate(); }
+    }
     public void setShowNav(boolean b) { if (showNav != b) { showNav = b; invalidate(); } }
     public void setShowLyric(boolean b) { if (showLyric != b) { showLyric = b; invalidate(); } }
     public void setShowDate(boolean b) { if (showDate != b) { showDate = b; invalidate(); } }
@@ -137,6 +186,31 @@ public class ClusterPreviewView extends View {
         }
     }
 
+    // ---------------- geometry helpers ----------------
+    private int[] absGeom(int id) {
+        if (id == dragId) return new int[]{dragX, dragY, dragW, dragH};
+        return UiStyle.absoluteGeometry(getContext(), id);
+    }
+
+    private String[] liveNav() {
+        if (NavController.isCardVisible()) {
+            long at = NavController.lastNavShownAt();
+            if (at > 0 && SystemClock.elapsedRealtime() - at < NavController.NAV_TIMEOUT_MS) {
+                return NavController.lastNavState();
+            }
+        }
+        return new String[]{navIcon, navTurn, navRoad, navRemain, navEta};
+    }
+
+    private String[] liveLyric() {
+        long at = NavNotificationService.lastLyricAt();
+        if (at > 0 && SystemClock.elapsedRealtime() - at < 10_000L) {
+            String[] l = NavNotificationService.lastLyricLines();
+            if ((l[2] != null && !l[2].isEmpty()) || (l[1] != null && !l[1].isEmpty())) return l;
+        }
+        return new String[]{"", "", lyricCur, lyricNext, ""};
+    }
+
     // ---------------- drawing helpers ----------------
     private void drawText(Canvas c, String s, float x, float y, float size, int color, boolean bold, Paint.Align align) {
         if (s == null || s.isEmpty()) return;
@@ -162,12 +236,35 @@ public class ClusterPreviewView extends View {
         c.drawText(s, tx, baseline, textPaint);
     }
 
+    /** Draw text inside a widget rect, clipping exactly like the cluster label does. */
+    private void drawWidgetText(Canvas c, String s, int[] g, float size, int color, boolean bold, Paint.Align align) {
+        if (s == null || s.isEmpty() || g == null || g[2] <= 0 || g[3] <= 0) return;
+        textPaint.setColor(color);
+        textPaint.setTextSize(size);
+        textPaint.setTextAlign(align);
+        textPaint.setTypeface(bold ? TF_BOLD : TF_NORMAL);
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        float baseline = g[1] + g[3] / 2f - (fm.ascent + fm.descent) / 2f;
+        float tx = g[0];
+        if (align == Paint.Align.CENTER) tx = g[0] + g[2] / 2f;
+        else if (align == Paint.Align.RIGHT) tx = g[0] + g[2];
+        c.save();
+        c.clipRect(g[0], g[1], g[0] + g[2], g[1] + g[3]);
+        c.drawText(s, tx, baseline, textPaint);
+        c.restore();
+    }
+
     private void drawBitmapFit(Canvas c, Bitmap bmp, float x, float y, float w, float h) {
         if (bmp == null) return;
         rect.set(x, y, x + w, y + h);
         p.setFilterBitmap(true);
         p.setAntiAlias(true);
         c.drawBitmap(bmp, null, rect, p);
+    }
+
+    private void drawBitmapFit(Canvas c, Bitmap bmp, int[] g) {
+        if (bmp == null || g == null) return;
+        drawBitmapFit(c, bmp, g[0], g[1], g[2], g[3]);
     }
 
     private void drawCover(Canvas c, Bitmap bmp) {
@@ -199,9 +296,11 @@ public class ClusterPreviewView extends View {
         canvas.drawColor(0xFF05080F);
         float s = Math.min(getWidth() / (float) W, getHeight() / (float) H);
         if (s <= 0) return;
-        float ox = (getWidth() - W * s) / 2f, oy = (getHeight() - H * s) / 2f;
+        scale = s;
+        offX = (getWidth() - W * s) / 2f;
+        offY = (getHeight() - H * s) / 2f;
         canvas.save();
-        canvas.translate(ox, oy);
+        canvas.translate(offX, offY);
         canvas.scale(s, s);
         canvas.clipRect(0, 0, W, H);
 
@@ -217,11 +316,26 @@ public class ClusterPreviewView extends View {
             p.setShader(bgGradient(day));
             canvas.drawRect(0, 0, W, H, p);
         }
+        // Match firmware night wallpaper treatment (dim + bottom band) for custom night art.
+        if ("night".equals(theme) && customNight != null && nightDim > 0) {
+            p.reset();
+            p.setColor(Color.argb(Math.round(nightDim * 255f / 100f), 0, 0, 0));
+            canvas.drawRect(0, 0, W, H, p);
+            if (nightBandGrad == null) {
+                nightBandGrad = new LinearGradient(0, 360, 0, 480,
+                        Color.argb(0, 0, 0, 0), Color.argb(165, 0, 0, 0), Shader.TileMode.CLAMP);
+            }
+            p.reset();
+            p.setShader(nightBandGrad);
+            canvas.drawRect(0, 360, W, 480, p);
+        }
 
         int mainText = day ? 0xFF0B1522 : 0xFFEAF2FF;
         int subText = day ? 0xFF3A4A5E : 0xFF9FB3D1;
 
-        // ---- car (original NomCar position); no synthetic lane overlay
+        // ---- delicate luminous lane + speedometer ring + car (zero diamond clutter!)
+        drawBitmapFit(canvas, day ? laneDay : laneNight, 460, 200, 360, 277);
+        drawBitmapFit(canvas, day ? speedRingDay : speedRingNight, 836, 26, 388, 454);
         Bitmap car = customCar != null ? customCar : carDef;
         if (car != null) {
             drawBitmapFit(canvas, car, 586, 330, 109, 108);
@@ -231,53 +345,126 @@ public class ClusterPreviewView extends View {
             canvas.drawRoundRect(rect, 12, 12, p);
         }
 
-        // ---- clock + bottom-center date (matches patched AWTK layout)
-        drawText(canvas, timeText, 54, 14 + 28 * 0.82f, 28, mainText, false, Paint.Align.LEFT);
-        if (showDate) drawTextBox(canvas, dateText, 480, 440, 320, 34, 28, prof.dateInt, false, Paint.Align.CENTER);
+        // ---- clock + merged top-left date (follows tuned geometry)
+        drawText(canvas, timeText, 54, 14 + 26 * 0.82f, 26, mainText, true, Paint.Align.LEFT);
+        if (showDate) {
+            int[] dg = absGeom(Protocol.ID_DATE);
+            drawWidgetText(canvas, dateText, dg, 19, prof.dateInt, false, Paint.Align.LEFT);
+        }
 
         // ---- gear strip
         for (int i = 0; i < 4; i++) {
-            int col = i == 0 ? (day ? 0xFF1F6FFF : 0xFF6FC3FF) : subText;
-            drawText(canvas, GEARS[i], 600 + i * 36, 82, 22, col, i == 0, Paint.Align.CENTER);
+            int col = i == 3 ? (day ? 0xFF1F6FFF : 0xFF6FC3FF) : subText;
+            drawText(canvas, GEARS[i], 572 + i * 44, 82, 22, col, i == 3, Paint.Align.CENTER);
         }
 
-        // ---- big speed
-        drawText(canvas, String.valueOf(speed), 982, 315, 150, mainText, false, Paint.Align.CENTER);
-        drawText(canvas, "km/h", 1020, 366, 26, subText, false, Paint.Align.CENTER);
+        // ---- big speed (aligned to speed_ring center 1030, 276)
+        drawText(canvas, String.valueOf(speed), 1030, 315, 134, mainText, true, Paint.Align.CENTER);
+        drawText(canvas, "km/h", 1030, 358, 24, subText, false, Paint.Align.CENTER);
 
-        // ---- power gauge area placeholder + trip lines (kept clear below the card)
-        drawText(canvas, tripText, 38, 331 + 20, 20, mainText, false, Paint.Align.LEFT);
-        drawText(canvas, odoText, 38, 366 + 20, 20, mainText, false, Paint.Align.LEFT);
+        // ---- OEM left-wing tire pressure + trip lines (100% clear in default layouts!)
+        drawText(canvas, "胎压 240 kPa · 正常", 48, 204, 17, subText, false, Paint.Align.LEFT);
+        drawText(canvas, tripText, 48, 336 + 18, 18, mainText, false, Paint.Align.LEFT);
+        drawText(canvas, odoText, 48, 368 + 18, 18, mainText, false, Paint.Align.LEFT);
 
-        // ---- nav card
+        // ---- glassmorphic nav card (geometry-driven, switches instantly across 4 presets!)
         if (showNav) {
-            rect.set(450, 94, 450 + 380, 94 + 76);
-            p.reset();
-            p.setColor(prof.cardBgInt);
-            canvas.drawRoundRect(rect, 18, 18, p);
-            p.reset();
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(1.5f);
-            p.setColor(prof.cardBorderInt);
-            canvas.drawRoundRect(rect, 18, 18, p);
+            int[] cg = absGeom(Protocol.ID_NAV_CARD);
+            Bitmap ncBg = day ? navCardDay : ("purple".equals(theme) ? navCardPurple : navCardNight);
+            if (ncBg != null) {
+                drawBitmapFit(canvas, ncBg, cg);
+            } else {
+                rect.set(cg[0], cg[1], cg[0] + cg[2], cg[1] + cg[3]);
+                p.reset(); p.setColor(prof.cardBgInt);
+                canvas.drawRoundRect(rect, 18, 18, p);
+                p.reset(); p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.5f); p.setColor(prof.cardBorderInt);
+                canvas.drawRoundRect(rect, 18, 18, p);
+            }
 
-            Bitmap ic = navIcons.get(navIcon);
-            if (ic != null) drawBitmapFit(canvas, ic, 450 + 14, 94 + 15, 46, 46);
-            int nf = navFont, nr = Math.max(12, Math.round(navFont * 0.77f)), ns = Math.max(10, Math.round(navFont * 0.58f));
-            drawTextBox(canvas, navTurn, 450 + 70, 94 + 10, 110, 36, nf, prof.turnInt, true, Paint.Align.LEFT);
-            drawTextBox(canvas, navRoad, 450 + 182, 94 + 12, 186, 30, nr, prof.roadInt, false, Paint.Align.LEFT);
-            drawTextBox(canvas, navRemain, 450 + 70, 94 + 46, 175, 24, ns, prof.remainInt, false, Paint.Align.LEFT);
-            drawTextBox(canvas, navEta, 450 + 248, 94 + 46, 120, 24, ns, prof.etaInt, false, Paint.Align.RIGHT);
+            String[] ns = liveNav();
+            Bitmap ic = navIcons.get(ns[0]);
+            drawBitmapFit(canvas, ic, absGeom(Protocol.ID_NAV_ICON));
+            float nf = UiStyle.navFont(getContext());
+            float nr = UiStyle.navRoadFont(getContext());
+            float nsF = UiStyle.navSmallFont(getContext());
+            drawWidgetText(canvas, ns[1], absGeom(Protocol.ID_NAV_TURN), nf, prof.turnInt, true, Paint.Align.LEFT);
+            drawWidgetText(canvas, ns[2], absGeom(Protocol.ID_NAV_ROAD), nr, prof.roadInt, false, Paint.Align.LEFT);
+            drawWidgetText(canvas, ns[3], absGeom(Protocol.ID_NAV_REMAIN), nsF, prof.remainInt, false, Paint.Align.LEFT);
+            int[] etaG = absGeom(Protocol.ID_NAV_ETA);
+            if (etaG[2] > 10 && etaG[3] > 10) {
+                drawWidgetText(canvas, ns[4], etaG, nsF, prof.etaInt, false, Paint.Align.RIGHT);
+            }
         }
 
-        // ---- borderless 5-line centered lyric area (matches patched AWTK layout)
+        // ---- live album cover + song/artist + cinema lyric area (geometry-driven)
         if (showLyric) {
-            int curF = lyricFont, sideF = Math.max(12, Math.round(lyricFont * 0.66f)), farF = Math.max(10, Math.round(lyricFont * 0.5f));
-            if (lyricLines >= 5) drawTextBox(canvas, "", 400, 178, 440, 20, farF, prof.lyricOthInt, false, Paint.Align.CENTER);
-            drawTextBox(canvas, "", 400, 196, 464, 26, sideF, prof.lyricOthInt, false, Paint.Align.CENTER);
-            drawTextBox(canvas, lyricCur, 400, 220, 472, 40, curF, prof.lyricCurInt, true, Paint.Align.CENTER);
-            drawTextBox(canvas, lyricNext, 400, 260, 464, 28, sideF, prof.lyricOthInt, false, Paint.Align.CENTER);
-            if (lyricLines >= 5) drawTextBox(canvas, "", 400, 286, 440, 20, farF, prof.lyricOthInt, false, Paint.Align.CENTER);
+            String preset = UiStyle.currentPreset(getContext());
+            boolean leftAlign = UiStyle.PRESET_FUSION_PRO.equals(preset);
+            Paint.Align lyrAlign = leftAlign ? Paint.Align.LEFT : Paint.Align.CENTER;
+            if (UiStyle.PRESET_SKY_BALANCED.equals(preset)
+                    || UiStyle.PRESET_LEFT_COCKPIT.equals(preset)
+                    || UiStyle.PRESET_FUSION_PRO.equals(preset)) {
+                int[] ag = absGeom(Protocol.ID_ALBUM_ART);
+                Bitmap art = NavNotificationService.lastAlbumArtBitmap();
+                drawBitmapFit(canvas, art != null ? art : albumDefault, ag);
+                drawBitmapFit(canvas, day ? albumFrameDay : albumFrameNight, absGeom(Protocol.ID_ALBUM_FRAME));
+                String st = NavNotificationService.lastSongTitle();
+                String sa = NavNotificationService.lastSongArtist();
+                if (st == null || st.isEmpty()) st = "星晴 / Sunny Day";
+                if (sa == null || sa.isEmpty()) sa = "专辑封面 · 实时同步";
+                drawWidgetText(canvas, st, absGeom(Protocol.ID_SONG_TITLE), leftAlign ? 20 : 17, prof.lyricCurInt, true, Paint.Align.LEFT);
+                drawWidgetText(canvas, sa, absGeom(Protocol.ID_SONG_ARTIST), leftAlign ? 14 : 13, prof.lyricOthInt, false, Paint.Align.LEFT);
+            }
+            String[] ls = liveLyric();
+            float curF = UiStyle.lyricFont(getContext());
+            float sideF = UiStyle.lyricSideFont(getContext());
+            float farF = UiStyle.lyricFarFont(getContext());
+            if (lyricLines >= 5) {
+                drawWidgetText(canvas, ls[0], absGeom(Protocol.ID_LYRIC4), farF, prof.lyricOthInt, false, lyrAlign);
+            }
+            drawWidgetText(canvas, ls[1], absGeom(Protocol.ID_LYRIC1), sideF, prof.lyricOthInt, false, lyrAlign);
+            drawWidgetText(canvas, ls[2], absGeom(Protocol.ID_LYRIC2), curF, prof.lyricCurInt, true, lyrAlign);
+            drawWidgetText(canvas, ls[3], absGeom(Protocol.ID_LYRIC3), sideF, prof.lyricOthInt, false, lyrAlign);
+            if (lyricLines >= 5) {
+                drawWidgetText(canvas, ls[4], absGeom(Protocol.ID_LYRIC5), farF, prof.lyricOthInt, false, lyrAlign);
+            }
+        }
+
+        // ---- dynamic spare slots: show a placeholder when customized or selected so they can be dragged
+        for (int id = Protocol.ID_DYN1; id <= Protocol.ID_DYN8; id++) {
+            if (id != selectedId && UiStyle.geometryIsDefault(getContext(), id)) continue;
+            int[] g = absGeom(id);
+            uiPaint.reset();
+            uiPaint.setStyle(Paint.Style.STROKE);
+            uiPaint.setStrokeWidth(1.5f);
+            uiPaint.setColor(0xAA7FC1FF);
+            uiPaint.setPathEffect(dashSmall);
+            rect.set(g[0], g[1], g[0] + g[2], g[1] + g[3]);
+            canvas.drawRoundRect(rect, 6, 6, uiPaint);
+            drawWidgetText(canvas, UiStyle.widgetName(id), g, 14, 0xFFB9DAFF, false, Paint.Align.CENTER);
+        }
+
+        // ---- selection highlight (drawn above everything else in the preview)
+        if (selectedId >= 0) {
+            int[] g = absGeom(selectedId);
+            if (g[2] > 0 && g[3] > 0) {
+                uiPaint.reset();
+                uiPaint.setStyle(Paint.Style.STROKE);
+                uiPaint.setStrokeWidth(2f);
+                uiPaint.setColor(0xFF4DA3FF);
+                uiPaint.setPathEffect(dashBig);
+                rect.set(g[0] - 2, g[1] - 2, g[0] + g[2] + 2, g[1] + g[3] + 2);
+                canvas.drawRoundRect(rect, 6, 6, uiPaint);
+                uiPaint.setPathEffect(null);
+                String name = UiStyle.widgetName(selectedId) + "  " + g[0] + "," + g[1];
+                uiPaint.setStyle(Paint.Style.FILL);
+                uiPaint.setColor(0xE60B1A2E);
+                float tw = uiPaint.measureText(name) + 14;
+                float ty = Math.max(2, g[1] - 22);
+                rect.set(g[0] - 2, ty, g[0] - 2 + tw, ty + 18);
+                canvas.drawRoundRect(rect, 5, 5, uiPaint);
+                drawText(canvas, name, g[0] + 5, ty + 13, 12, 0xFFB9DAFF, true, Paint.Align.LEFT);
+            }
         }
 
         // ---- drive mode badge bottom-right
@@ -309,7 +496,6 @@ public class ClusterPreviewView extends View {
         canvas.drawRect(0, 420, W, 480, p);
         int barText = 0xFFEAF2FF;
         drawText(canvas, battery + "%", 54, 462, 24, barText, true, Paint.Align.LEFT);
-        // battery outline
         p.reset(); p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(2f); p.setColor(barText);
         rect.set(124, 444, 156, 464);
         canvas.drawRoundRect(rect, 4, 4, p);
@@ -332,5 +518,99 @@ public class ClusterPreviewView extends View {
         drawTextBox(canvas, "预览示例", 1102, 12, 162, 28, 14, 0xFFB9DAFF, true, Paint.Align.CENTER);
 
         canvas.restore();
+    }
+
+    // ---------------- touch: tap to select, swipe to move ----------------
+    private float toClusterX(float vx) { return (vx - offX) / (scale <= 0 ? 1f : scale); }
+    private float toClusterY(float vy) { return (vy - offY) / (scale <= 0 ? 1f : scale); }
+
+    private boolean inRect(int[] g, float x, float y, int pad) {
+        return g != null && g[2] > 0 && g[3] > 0
+                && x >= g[0] - pad && x <= g[0] + g[2] + pad
+                && y >= g[1] - pad && y <= g[1] + g[3] + pad;
+    }
+
+    private int hitTest(float x, float y) {
+        // Topmost / smallest widgets first so touching a text label moves that label,
+        // while touching empty card/box background moves the container.
+        List<Integer> ids = new ArrayList<>();
+        for (int id = Protocol.ID_DYN1; id <= Protocol.ID_DYN8; id++) {
+            if (id == selectedId || !UiStyle.geometryIsDefault(getContext(), id)) ids.add(id);
+        }
+        if (showLyric) {
+            ids.add(Protocol.ID_LYRIC4);
+            ids.add(Protocol.ID_LYRIC1);
+            ids.add(Protocol.ID_LYRIC2);
+            ids.add(Protocol.ID_LYRIC3);
+            ids.add(Protocol.ID_LYRIC5);
+        }
+        if (showNav) {
+            ids.add(Protocol.ID_NAV_ICON);
+            ids.add(Protocol.ID_NAV_TURN);
+            ids.add(Protocol.ID_NAV_ROAD);
+            ids.add(Protocol.ID_NAV_REMAIN);
+            ids.add(Protocol.ID_NAV_ETA);
+            ids.add(Protocol.ID_NAV_CARD);
+        }
+        if (showLyric) ids.add(Protocol.ID_LYRIC_BOX);
+        if (showDate) ids.add(Protocol.ID_DATE);
+        for (int id : ids) {
+            if (inRect(absGeom(id), x, y, 4)) return id;
+        }
+        return -1;
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent ev) {
+        float cx = toClusterX(ev.getX());
+        float cy = toClusterY(ev.getY());
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                int id = hitTest(cx, cy);
+                if (id < 0) return false;
+                selectedId = id;
+                dragId = id;
+                dragStartCx = cx;
+                dragStartCy = cy;
+                int[] g = absGeom(id);
+                dragOrigX = g[0]; dragOrigY = g[1]; dragW = g[2]; dragH = g[3];
+                dragX = g[0]; dragY = g[1];
+                dragging = true;
+                dragMoved = false;
+                if (listener != null) listener.onWidgetSelected(id);
+                invalidate();
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (!dragging) return false;
+                float dx = cx - dragStartCx;
+                float dy = cy - dragStartCy;
+                if (Math.abs(dx) > 2f || Math.abs(dy) > 2f) dragMoved = true;
+                int nx = Math.round(dragOrigX + dx);
+                int ny = Math.round(dragOrigY + dy);
+                // keep at least 20px of the widget on screen
+                nx = Math.max(-dragW + 20, Math.min(W - 20, nx));
+                ny = Math.max(-dragH + 10, Math.min(H - 10, ny));
+                if (nx != dragX || ny != dragY) {
+                    dragX = nx;
+                    dragY = ny;
+                    invalidate();
+                    if (listener != null) listener.onWidgetDrag(dragId, dragX, dragY, false);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                if (!dragging) return false;
+                boolean moved = dragMoved;
+                int id = dragId, fx = dragX, fy = dragY;
+                dragging = false;
+                dragMoved = false;
+                dragId = -1;
+                if (moved && listener != null) listener.onWidgetDrag(id, fx, fy, true);
+                invalidate();
+                return true;
+            }
+        }
+        return super.onTouchEvent(ev);
     }
 }

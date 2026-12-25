@@ -1,15 +1,11 @@
 package com.clusterpad;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 
 import java.util.List;
 
 /**
- * Drives the firmware's dynamic spare widgets (ids 15/16) with live driving info:
- * traffic-light countdowns and speed-limit / current-speed. The spare widgets are
- * always addressable by id, so plain text/color/visibility ops suffice — no
- * create handshake needed for the built-in info slots.
+ * Drives the top-right glassmorphic capsule pill (custom_pill_bg + dyn_1 traffic light + dyn_2 speed limit).
  */
 public final class DynInfo {
     private DynInfo() {}
@@ -37,37 +33,35 @@ public final class DynInfo {
         String text = TrafficLights.format(lights);
         if (text.equals(trafficText)) return;
         trafficText = text;
-        trafficAt = SystemClock();
+        trafficAt = nowMs();
         push(ctx);
     }
 
-    /** limitKmh <= 0 means unknown; speedKmh <= 0 means unknown. */
     public static void updateSpeed(Context ctx, int limitKmh, int speedKmh) {
         if (limitKmh <= 0 && speedKmh <= 0) return;
         StringBuilder sb = new StringBuilder();
-        if (limitKmh > 0) sb.append("限").append(limitKmh);
-        if (speedKmh > 0) sb.append(sb.length() > 0 ? " · " : "").append(speedKmh).append("km/h");
+        if (limitKmh > 0) sb.append("限速 ").append(limitKmh);
+        else if (speedKmh > 0) sb.append(speedKmh).append(" km/h");
         String text = sb.toString();
         if (text.equals(limitText)) return;
         limitText = text;
-        limitAt = SystemClock();
+        limitAt = nowMs();
         push(ctx);
     }
 
-    /** Called from the 10 s watchdog to expire stale info. */
     public static void tick(Context ctx) {
-        long now = SystemClock();
-        if ((trafficAt > 0 && now - trafficAt > TRAFFIC_TTL_MS && !trafficText.isEmpty())
-                || (limitAt > 0 && now - limitAt > LIMIT_TTL_MS && !limitText.isEmpty())) {
-            trafficText = "";
-            limitText = "";
-            trafficAt = 0;
-            limitAt = 0;
-            hide(ctx);
+        long now = nowMs();
+        boolean expT = trafficAt > 0 && now - trafficAt > TRAFFIC_TTL_MS && !trafficText.isEmpty();
+        boolean expL = limitAt > 0 && now - limitAt > LIMIT_TTL_MS && !limitText.isEmpty();
+        if (expT) { trafficText = ""; trafficAt = 0; }
+        if (expL) { limitText = ""; limitAt = 0; }
+        if (expT || expL) {
+            if (trafficText.isEmpty() && limitText.isEmpty()) hide(ctx);
+            else push(ctx);
         }
     }
 
-    private static long SystemClock() {
+    private static long nowMs() {
         return android.os.SystemClock.elapsedRealtime();
     }
 
@@ -77,35 +71,36 @@ public final class DynInfo {
         if (s == null) return;
         ThemeState.Profile p = profile(ctx);
         java.util.List<byte[]> f = new java.util.ArrayList<>();
+        boolean any = !trafficText.isEmpty() || !limitText.isEmpty();
+        if (ReverseChannel.get().supportsV3()) {
+            f.add(Protocol.setImage(Protocol.ID_PILL_BG, p.pillBg));
+            f.add(Protocol.setVisible(Protocol.ID_PILL_BG, any));
+        }
         if (!trafficText.isEmpty()) {
-            f.add(Protocol.setGeometry(Protocol.ID_DYN1, UiStyle.geometry(ctx, Protocol.ID_DYN1)[0],
-                    UiStyle.geometry(ctx, Protocol.ID_DYN1)[1],
-                    UiStyle.geometry(ctx, Protocol.ID_DYN1)[2],
-                    UiStyle.geometry(ctx, Protocol.ID_DYN1)[3]));
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "22"));
-            f.add(Protocol.setColor(Protocol.ID_DYN1, p.eta));
+            boolean red = trafficText.contains("红");
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "18"));
+            f.add(Protocol.setColor(Protocol.ID_DYN1, red ? "#FF6B6B" : p.trafficOk));
             f.add(Protocol.setText(Protocol.ID_DYN1, trafficText));
             f.add(Protocol.setVisible(Protocol.ID_DYN1, true));
+        } else {
+            f.add(Protocol.setVisible(Protocol.ID_DYN1, false));
         }
         if (!limitText.isEmpty()) {
-            boolean over = limitText.contains("限") && isOverSpeed(limitText);
-            f.add(Protocol.setGeometry(Protocol.ID_DYN2, UiStyle.geometry(ctx, Protocol.ID_DYN2)[0],
-                    UiStyle.geometry(ctx, Protocol.ID_DYN2)[1],
-                    UiStyle.geometry(ctx, Protocol.ID_DYN2)[2],
-                    UiStyle.geometry(ctx, Protocol.ID_DYN2)[3]));
-            f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_size", "24"));
-            f.add(Protocol.setColor(Protocol.ID_DYN2, over ? "#FF6B6B" : p.eta));
+            boolean over = isOverSpeed(limitText);
+            f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_size", "18"));
+            f.add(Protocol.setColor(Protocol.ID_DYN2, over ? "#FF6B6B" : p.speedAccent));
             f.add(Protocol.setText(Protocol.ID_DYN2, limitText));
             f.add(Protocol.setVisible(Protocol.ID_DYN2, true));
+        } else {
+            f.add(Protocol.setVisible(Protocol.ID_DYN2, false));
         }
         s.sendAll(f);
     }
 
-    private static boolean isOverSpeed(String limitText) {
-        // "限80 · 96km/h" -> over when speed exceeds the limit by more than 5
+    private static boolean isOverSpeed(String text) {
         try {
             java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("限(\\d+)\\s*·\\s*(\\d+)").matcher(limitText);
+                    .compile("限(?:速\\s*)?(\\d+)\\s*·\\s*(\\d+)").matcher(text);
             if (m.find()) return Integer.parseInt(m.group(2)) > Integer.parseInt(m.group(1)) + 5;
         } catch (Exception ignored) {}
         return false;
@@ -114,7 +109,10 @@ public final class DynInfo {
     private static void hide(Context ctx) {
         Protocol.Sender s = sender(ctx);
         if (s == null) return;
-        s.send(Protocol.setVisible(Protocol.ID_DYN1, false));
-        s.send(Protocol.setVisible(Protocol.ID_DYN2, false));
+        java.util.List<byte[]> f = new java.util.ArrayList<>(3);
+        f.add(Protocol.setVisible(Protocol.ID_DYN1, false));
+        f.add(Protocol.setVisible(Protocol.ID_DYN2, false));
+        if (ReverseChannel.get().supportsV3()) f.add(Protocol.setVisible(Protocol.ID_PILL_BG, false));
+        s.sendAll(f);
     }
 }

@@ -8,6 +8,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -17,53 +18,73 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-/** Reads navigation text nodes from map apps when broadcasts/AIDL are unavailable. */
+/**
+ * Reads navigation text nodes from map apps when broadcasts/AIDL are unavailable.
+ *
+ * Works in full-screen, split-screen and LingOS desktop-embedded map windows:
+ *  - scans every visible window via getWindows() on a 2s timer regardless of which app is foreground;
+ *  - never clears the nav source merely because another app came to foreground;
+ *  - only clears after several consecutive scans find no navigation window at all.
+ */
 public class NavAccessibilityService extends AccessibilityService {
     private static final Set<String> NAV_PKGS = new HashSet<>(Arrays.asList(
             "com.autonavi.amapauto", "com.autonavi.amapautolite", "com.autonavi.amapauto.adapter",
             "com.autonavi.minimap", "com.baidu.BaiduMap", "com.baidu.naviauto",
             "com.tencent.map", "com.tencent.wecarnavi", "com.google.android.apps.maps",
-            "com.sgmw.psmap"));
+            "com.sgmw.psmap", "com.zjinnosoft.carplay", "com.huawei.hicar", "com.ecarx.carplay"));
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private String foregroundNavPkg;
     private long lastScanAt = 0;
     private int failStreak = 0;
+    private int noWindowStreak = 0;
     private boolean periodicRunning = false;
     private String lastTextLog = "";
     private long lastTextLogAt = 0;
 
+    private static volatile boolean serviceConnected = false;
+    private static volatile String lastPkg = "";
+    private static volatile String lastTexts = "";
+    private static volatile long lastScanWall = 0;
+
+    public static boolean isServiceConnected() { return serviceConnected; }
+
+    public static String statusLine() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(serviceConnected ? "已连接" : "未连接");
+        if (!lastPkg.isEmpty()) sb.append("·").append(lastPkg);
+        long t = lastScanWall;
+        if (t > 0) sb.append("·").append((SystemClock.elapsedRealtime() - t) / 1000L).append("秒前扫描");
+        if (!lastTexts.isEmpty()) {
+            String s = lastTexts.length() > 60 ? lastTexts.substring(0, 60) + "…" : lastTexts;
+            sb.append("·").append(s);
+        }
+        return sb.toString();
+    }
+
     private final Runnable periodic = new Runnable() {
         @Override public void run() {
-            if (foregroundNavPkg != null) scan(false);
+            scan(false);
             if (periodicRunning) ui.postDelayed(this, 2000);
         }
     };
 
     private void logSafe(String msg) {
         try {
-            FileLogger.log(this, "A11Y", msg);
+            AppLog.log(this, "A11Y", msg);
         } catch (Throwable ignored) {}
-    }
-
-    /** Minimal local logger bridge so we don't depend on a static Context. */
-    private static final class FileLogger {
-        static void log(Context ctx, String tag, String msg) { AppLog.log(ctx, tag, msg); }
     }
 
     private static boolean isNavPackage(String pkg) {
         if (pkg == null || pkg.isEmpty() || "com.clusterpad".equals(pkg)) return false;
         if (NAV_PKGS.contains(pkg)) return true;
         String low = pkg.toLowerCase(Locale.ROOT);
-        if (low.contains("autonavi") || low.contains("amap")) return true;
+        if (low.contains("autonavi") || low.contains("amap") || low.contains("carplay") || low.contains("hicar")) return true;
         for (String part : low.split("\\.")) {
             if ("navi".equals(part) || "navigation".equals(part) || "map".equals(part) || "maps".equals(part)) return true;
         }
         return false;
     }
-
-    private static volatile boolean serviceConnected = false;
-    public static boolean isServiceConnected() { return serviceConnected; }
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
@@ -84,42 +105,54 @@ public class NavAccessibilityService extends AccessibilityService {
             if (!pkg.equals(foregroundNavPkg)) {
                 foregroundNavPkg = pkg;
                 failStreak = 0;
-                logSafe("开始读取导航界面: " + pkg);
+                noWindowStreak = 0;
+                logSafe("发现导航界面: " + pkg);
             }
             scan(event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED);
         } else if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                && !"com.android.systemui".equals(pkg)
-                && !pkg.contains("inputmethod") && !pkg.startsWith("com.android.inputmethod")
                 && foregroundNavPkg != null) {
-            logSafe("导航应用离开前台(" + pkg + ")");
-            foregroundNavPkg = null;
-            failStreak = 0;
-            NavController.clearSource(this, NavController.SRC_A11Y, "导航应用离开前台");
+            // Another app came to foreground (split-screen, notification shade, music app...).
+            // Do NOT clear immediately; let the window scan decide whether the map is still visible.
+            scan(true);
         }
     }
 
     private void scan(boolean force) {
-        final String pkg = foregroundNavPkg;
-        if (pkg == null) return;
         long now = SystemClock.elapsedRealtime();
         if (!force && now - lastScanAt < 700) return;
         lastScanAt = now;
         SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
         if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
-        List<String> texts = collectTexts(pkg);
-        if (texts == null) return;
+
+        List<String> texts = collectTexts();
+        if (texts == null || texts.isEmpty()) {
+            noWindowStreak++;
+            if (foregroundNavPkg != null && noWindowStreak >= 3) {
+                logSafe("连续 3 次未发现导航窗口，停止读屏");
+                NavController.clearSource(this, NavController.SRC_A11Y, "导航窗口消失");
+                foregroundNavPkg = null;
+                failStreak = 0;
+                noWindowStreak = 0;
+            }
+            return;
+        }
+        noWindowStreak = 0;
+        if (foregroundNavPkg == null) foregroundNavPkg = lastPkg;
+
         StringBuilder tb = new StringBuilder();
         for (int i = 0; i < texts.size() && tb.length() < 400; i++) {
             if (tb.length() > 0) tb.append(" | ");
             tb.append(texts.get(i));
         }
         String tlog = tb.toString();
+        lastTexts = tlog;
+        lastScanWall = now;
         if (!tlog.equals(lastTextLog) || now - lastTextLogAt > 5000) {
             lastTextLog = tlog;
             lastTextLogAt = now;
             logSafe("texts(" + texts.size() + ")=" + tlog);
         }
-        boolean ok = NavController.handleAccessibility(this, pkg, texts);
+        boolean ok = NavController.handleAccessibility(this, lastPkg, texts);
         if (ok) {
             failStreak = 0;
         } else if (++failStreak >= 3) {
@@ -128,69 +161,105 @@ public class NavAccessibilityService extends AccessibilityService {
         }
     }
 
-    private List<String> collectTexts(String pkg) {
-        AccessibilityNodeInfo root = null;
+    /** Collect text from every visible navigation window (full-screen, split-screen or embedded). */
+    private List<String> collectTexts() {
+        ArrayList<String> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        boolean foundAny = false;
         try {
-            // Prefer getWindows() so split-screen / LingOS desktop-embedded map windows are found
             try {
-                List<android.view.accessibility.AccessibilityWindowInfo> wins = getWindows();
+                List<AccessibilityWindowInfo> wins = getWindows();
                 if (wins != null) {
-                    for (android.view.accessibility.AccessibilityWindowInfo w : wins) {
-                        if (w == null) continue;
-                        AccessibilityNodeInfo r = w.getRoot();
-                        if (r == null) continue;
-                        CharSequence rp = r.getPackageName();
-                        if (rp != null && (pkg.equals(rp.toString()) || isNavPackage(rp.toString()))) {
-                            root = r;
-                            break;
-                        }
-                        try { r.recycle(); } catch (Throwable ignored) {}
+                    // Prefer the package that last emitted a nav event so split-screen maps
+                    // never get their texts mixed together.
+                    if (foregroundNavPkg != null) {
+                        foundAny = collectWindows(wins, foregroundNavPkg, out, seen);
+                    }
+                    if (!foundAny) {
+                        foundAny = collectWindows(wins, null, out, seen);
                     }
                 }
             } catch (Throwable ignored) {}
-            if (root == null) {
-                root = getRootInActiveWindow();
-                if (root == null) return null;
-                CharSequence rp = root.getPackageName();
-                if (rp == null || (!pkg.equals(rp.toString()) && !isNavPackage(rp.toString()))) return null;
-            }
-            ArrayList<String> out = new ArrayList<>();
-            ArrayDeque<Object[]> stack = new ArrayDeque<>();
-            stack.addLast(new Object[]{root, 0});
-            int nodes = 0;
-            while (!stack.isEmpty() && nodes < 400) {
-                Object[] pair = stack.removeLast();
-                AccessibilityNodeInfo n = (AccessibilityNodeInfo) pair[0];
-                int depth = (Integer) pair[1];
-                nodes++;
-                CharSequence t = n.getText();
-                if (t != null && t.toString().trim().length() > 0) out.add(t.toString().trim());
-                CharSequence d = n.getContentDescription();
-                if (d != null && d.toString().trim().length() > 0) out.add(d.toString().trim());
-                if (depth < 14) {
-                    int cc = n.getChildCount();
-                    for (int i = cc - 1; i >= 0; i--) {
-                        try {
-                            AccessibilityNodeInfo c = n.getChild(i);
-                            if (c != null) stack.addLast(new Object[]{c, depth + 1});
-                        } catch (Throwable ignored) {}
+            if (!foundAny) {
+                AccessibilityNodeInfo root = getRootInActiveWindow();
+                if (root != null) {
+                    try {
+                        CharSequence rp = root.getPackageName();
+                        String p = rp == null ? "" : rp.toString();
+                        if (isNavPackage(p)) {
+                            foundAny = true;
+                            lastPkg = p;
+                            collectFromRoot(root, out, seen, 600);
+                        }
+                    } finally {
+                        try { root.recycle(); } catch (Throwable ignored) {}
                     }
                 }
-                if (n != root) {
-                    try { n.recycle(); } catch (Throwable ignored) {}
-                }
             }
-            try { root.recycle(); } catch (Throwable ignored) {}
-            root = null;
-            return out;
         } catch (Throwable e) {
             logSafe("读取导航界面异常: " + e.getMessage());
             return null;
-        } finally {
-            if (root != null) {
-                try { root.recycle(); } catch (Throwable ignored) {}
+        }
+        return foundAny ? out : null;
+    }
+
+    private boolean collectWindows(List<AccessibilityWindowInfo> wins, String exactPkg,
+                                   List<String> out, Set<String> seen) {
+        boolean found = false;
+        for (AccessibilityWindowInfo w : wins) {
+            if (w == null) continue;
+            AccessibilityNodeInfo r = null;
+            try {
+                r = w.getRoot();
+                if (r == null) continue;
+                CharSequence rp = r.getPackageName();
+                String p = rp == null ? "" : rp.toString();
+                if (exactPkg != null ? !exactPkg.equals(p) : !isNavPackage(p)) continue;
+                found = true;
+                lastPkg = p;
+                collectFromRoot(r, out, seen, 600);
+            } catch (Throwable ignored) {
+            } finally {
+                if (r != null) {
+                    try { r.recycle(); } catch (Throwable ignored) {}
+                }
             }
         }
+        return found;
+    }
+
+    private static void collectFromRoot(AccessibilityNodeInfo root, List<String> out,
+                                        Set<String> seen, int maxNodes) {
+        ArrayDeque<Object[]> stack = new ArrayDeque<>();
+        stack.addLast(new Object[]{root, 0});
+        int nodes = 0;
+        while (!stack.isEmpty() && nodes < maxNodes) {
+            Object[] pair = stack.removeLast();
+            AccessibilityNodeInfo n = (AccessibilityNodeInfo) pair[0];
+            int depth = (Integer) pair[1];
+            nodes++;
+            addText(out, seen, n.getText());
+            addText(out, seen, n.getContentDescription());
+            if (depth < 16) {
+                int cc = n.getChildCount();
+                for (int i = cc - 1; i >= 0; i--) {
+                    try {
+                        AccessibilityNodeInfo c = n.getChild(i);
+                        if (c != null) stack.addLast(new Object[]{c, depth + 1});
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (n != root) {
+                try { n.recycle(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void addText(List<String> out, Set<String> seen, CharSequence cs) {
+        if (cs == null) return;
+        String t = cs.toString().trim();
+        if (t.isEmpty() || t.length() > 120) return;
+        if (seen.add(t)) out.add(t);
     }
 
     @Override public void onInterrupt() {

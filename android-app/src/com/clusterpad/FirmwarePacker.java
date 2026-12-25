@@ -38,6 +38,7 @@ public class FirmwarePacker {
     public static final int BANI_OFF = 0x3C0000;
     public static final int HOOK_FILE_OFF = 0x0CEC80;
     public static final int STUB_FILE_OFF = 0x2C9700;
+    public static final int MAX_FIRMWARE_BYTES = 0x14C0000; // UPDF/ROMA partition end
     public static final String IMG_PREFIX = "assets/default/raw/images/xx/";
     public static final String HWID = "HV10260P";
 
@@ -190,10 +191,9 @@ public class FirmwarePacker {
     }
 
     // ------------------------------------------------------------ image ops
-    private static byte[] compressPng(Bitmap bmp) {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        bmp.compress(Bitmap.CompressFormat.PNG, 100, bos);
-        return bos.toByteArray();
+    /** Always encode 8-bit RGBA PNG via the shared pipeline (no palette/RGB variants). */
+    private static byte[] compressPng(Bitmap bmp) throws IOException {
+        return ImagePipeline.encodeRgbaPng(bmp);
     }
 
     private static void drawCenterCrop(Canvas c, Bitmap src, RectF dst, Paint p) {
@@ -206,9 +206,10 @@ public class FirmwarePacker {
         c.drawBitmap(src, s, dst, p);
     }
 
-    public static byte[] encodeWallpaper(Bitmap src, float nightDim, boolean bottomBand) {
+    public static byte[] encodeWallpaper(Bitmap src, float nightDim, boolean bottomBand) throws IOException {
         Bitmap out = Bitmap.createBitmap(1280, 480, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(out);
+        c.drawColor(Color.BLACK); // flatten any alpha to opaque
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         drawCenterCrop(c, src, new RectF(0, 0, 1280, 480), p);
         float dim = Math.max(0f, Math.min(0.85f, nightDim));
@@ -246,7 +247,7 @@ public class FirmwarePacker {
         replaceNightWallpaper(night, nightDimAlpha);
     }
 
-    private static byte[] encodeDriveBadge(int w, int h, Bitmap icon, String text, boolean light) {
+    private static byte[] encodeDriveBadge(int w, int h, Bitmap icon, String text, boolean light) throws IOException {
         Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(out);
         Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -305,32 +306,56 @@ public class FirmwarePacker {
         replaceDriveModeIcon("Spt", spt);
     }
 
+    /**
+     * Every car layer is normalized to the exact stock canvas size and 8-bit RGBA PNG.
+     * Files already in canonical format take a zero-reencode fast path; JPEG/WebP/palette/
+     * wrong-size layers are converted automatically instead of breaking the firmware.
+     */
     public void replaceNomCarAssets(File folder) throws IOException {
         if (folder == null || !folder.isDirectory()) throw new IOException("车模目录无效");
         List<String> missing = new ArrayList<>();
         for (String fn : NOMCAR_NAMES) {
-            File f = new File(folder, fn);
-            if (!f.isFile()) { missing.add(fn); continue; }
+            if (!new File(folder, fn).isFile()) missing.add(fn);
         }
         if (!missing.isEmpty()) {
-            throw new IOException("缺少 " + missing.size() + " 张车模图层，例如: " + missing.get(0));
+            StringBuilder sb = new StringBuilder("缺少 " + missing.size() + " 张车模图层: ");
+            for (int i = 0; i < missing.size() && i < 6; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(missing.get(i));
+            }
+            if (missing.size() > 6) sb.append(" …");
+            throw new IOException(sb.toString());
         }
+        int converted = 0, resized = 0;
         for (String fn : NOMCAR_NAMES) {
             String asset = IMG_PREFIX + fn;
             File f = new File(folder, fn);
-            byte[] data = readAll(f);
             int[] want = pngSize(getAssetBytes(asset));
-            int[] got = pngSize(data);
-            if (want[0] != got[0] || want[1] != got[1]) {
-                throw new IOException(String.format(Locale.US, "%s 尺寸 %dx%d 应为 %dx%d",
-                        fn, got[0], got[1], want[0], want[1]));
+            String fastErr = ImagePipeline.validateRgbaPng(f, want[0], want[1]);
+            if (fastErr == null) {
+                setAsset(asset, readAll(f));
+                continue;
             }
-            setAsset(asset, data);
+            int[] got = null;
+            try { got = ImagePipeline.imageSize(f); } catch (Exception ignored) {}
+            if (got != null && (got[0] != want[0] || got[1] != want[1])) resized++;
+            Bitmap layer = ImagePipeline.normalizeCarLayer(f, want[0], want[1]);
+            try {
+                byte[] png = ImagePipeline.encodeRgbaPng(layer);
+                PngCodec.Info info = PngCodec.inspect(png);
+                if (!info.ok() || !info.isRgba8() || info.width != want[0] || info.height != want[1]) {
+                    throw new IOException(fn + " 规范化失败: " + info);
+                }
+                setAsset(asset, png);
+            } finally {
+                layer.recycle();
+            }
+            converted++;
         }
     }
 
     // ------------------------------------------------------------ rebuild
-    public byte[] buildUpdateBin() {
+    public byte[] buildUpdateBin() throws IOException {
         int tableBytes = 16 + 72 * count;
         int pos = (tableBytes + 63) & ~63;
         int firstOff = pos;
@@ -342,6 +367,10 @@ public class FirmwarePacker {
             newSize[i] = len;
             pos += len;
             pos = (pos + 63) & ~63;
+            if ((long) ROMA_OFF + pos > MAX_FIRMWARE_BYTES) {
+                throw new IOException("固件超出分区上限: " + (ROMA_OFF + pos) + " > " + MAX_FIRMWARE_BYTES
+                        + "，请压缩壁纸或减少资源体积");
+            }
         }
         int newRomaSize = pos;
         byte[] roma = new byte[newRomaSize];

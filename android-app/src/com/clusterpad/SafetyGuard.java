@@ -14,7 +14,7 @@ import java.util.zip.ZipFile;
 
 /** Six hard safety gates executed before any firmware transfer. */
 public class SafetyGuard {
-    public static final int MAX_SIZE = 26 * 1024 * 1024;
+    public static final int MAX_SIZE = FirmwarePacker.MAX_FIRMWARE_BYTES;
     public static final long HOOK_VA = 0x2008EC80L;
     public static final long STUB_VA = 0x20289700L;
     public static final long STUB_FILE_OFF = 0x2C9700L;
@@ -111,6 +111,7 @@ public class SafetyGuard {
                     && len <= MAX_SIZE && len >= 0x40000
                     && baniOff > 0 && baniSize > 0 && (long) baniOff + baniSize <= len
                     && romaOff > 0 && romaSize > 0 && (long) romaOff + romaSize <= len
+                    && (long) romaOff + romaSize <= MAX_SIZE
                     && (long) appOff + appSize <= len;
             if (struct) {
                 byte[] t = new byte[4];
@@ -140,11 +141,13 @@ public class SafetyGuard {
             boolean boundary = appOff == FirmwarePacker.APP_OFF && appSize > 0 && appEnd <= baniOff;
             int hook = readIntAt(raf, HOOK_FILE_OFF);
             int hook2 = readIntAt(raf, 0x200524CCL - 0x1FFC0000L);
+            int hook3 = readIntAt(raf, 0x201B34A8L - 0x1FFC0000L);
             boolean patched = hook == expectedHookWord();
             boolean hasRevHook = (hook2 >>> 24) == 0xEA;
+            boolean hasAwtkHook = hook3 != 0xEBFC04CD && (hook3 >>> 24) == 0xEB;
             if (patched) {
                 r.detectedMode = hasRevHook ? "full" : "recovery";
-                byte[] stub = new byte[0x1200];
+                byte[] stub = new byte[0x10000];
                 raf.seek(STUB_FILE_OFF);
                 int got = raf.read(stub);
                 int last = -1;
@@ -155,7 +158,9 @@ public class SafetyGuard {
                     r.lines.add("3. 代码边界: FAIL (stub 末端 0x" + Long.toHexString(stubEnd)
                             + " 超出分区末端 0x" + Long.toHexString(appEnd) + ")");
                 } else {
-                    String tag = hasRevHook ? "完整动态包(含反向通道)" : "恢复模式包(无反向通道)";
+                    String tag = (hasRevHook && hasAwtkHook)
+                            ? "v3.1 C引擎完整包(主线程安全+UDP视频)"
+                            : (hasRevHook ? "完整动态包(含反向通道)" : "恢复模式包(无反向通道)");
                     r.lines.add("3. 代码边界: OK (" + tag + ", 分区末端 0x" + Long.toHexString(appEnd)
                             + " 覆盖 stub 0x" + Long.toHexString(stubEnd) + ")");
                 }

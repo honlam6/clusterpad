@@ -66,12 +66,41 @@ public final class LocalAdb {
     }
 
     public static String shell(Context ctx, String command) {
+        byte[] out = execShell(ctx, command, 4 * 1024 * 1024, true);
+        return out == null ? null : new String(out, StandardCharsets.UTF_8);
+    }
+
+    /** Binary-safe shell execution (raw `screencap` frames); returns null on failure. */
+    public static byte[] shellBinary(Context ctx, String command, int maxBytes) {
+        return execShell(ctx, command, maxBytes, false);
+    }
+
+    /**
+     * Zero-allocation binary shell into a caller buffer (returns bytes written, or -1).
+     * Used by the high-frequency screencap loop to avoid multiple 12MB copies per frame.
+     */
+    public static int shellBinaryInto(Context ctx, String command, byte[] dst) {
+        if (ctx == null || command == null || dst == null) return -1;
+        for (int port : candidatePorts()) {
+            try {
+                int n = shellOnPortInto(ctx.getApplicationContext(), port, command, dst);
+                if (n > 0) {
+                    lastDetail = "127.0.0.1:" + port + " OK";
+                    return n;
+                }
+            } catch (Throwable ignored) {}
+        }
+        lastDetail = "127.0.0.1:adbd 不可用/超时";
+        return -1;
+    }
+
+    private static byte[] execShell(Context ctx, String command, int maxBytes, boolean text) {
         if (ctx == null || command == null || command.isEmpty()) return null;
         StringBuilder errs = new StringBuilder();
         for (int port : candidatePorts()) {
             try {
-                String out = shellOnPort(ctx.getApplicationContext(), port, command);
-                if (out != null) {
+                byte[] out = shellOnPort(ctx.getApplicationContext(), port, command, maxBytes);
+                if (out != null && out.length > 0) {
                     lastDetail = "127.0.0.1:" + port + " OK";
                     return out;
                 }
@@ -101,7 +130,62 @@ public final class LocalAdb {
         return cipher.doFinal(payload);
     }
 
-    private static String shellOnPort(Context ctx, int port, String command) throws Exception {
+    private static int shellOnPortInto(Context ctx, int port, String command, byte[] dst) throws Exception {
+        Socket socket = new Socket();
+        try {
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 1500);
+            socket.setSoTimeout(6000);
+            OutputStream out = socket.getOutputStream();
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            send(out, CMD_CNXN, 0x01000000, 262144, "host::\0".getBytes(StandardCharsets.UTF_8));
+            boolean connected = false;
+            boolean signed = false;
+            Pair<RSAPrivateKey, RSAPublicKey> keys = null;
+            while (!connected) {
+                Packet p = read(in);
+                if (p == null) return -1;
+                if (p.cmd == CMD_AUTH) {
+                    if (p.arg0 != 1) return -1;
+                    if (keys == null) keys = loadOrCreateKeys(ctx);
+                    if (!signed) {
+                        send(out, CMD_AUTH, AUTH_SIGNATURE, 0, signAdbToken(keys.first, p.data));
+                        signed = true;
+                    } else {
+                        String pub = adbPublicKey(keys.second) + " clusterpad@headunit\0";
+                        send(out, CMD_AUTH, AUTH_RSAPUBLICKEY, 0, pub.getBytes(StandardCharsets.UTF_8));
+                        socket.setSoTimeout(15000);
+                    }
+                } else if (p.cmd == CMD_CNXN) {
+                    connected = true;
+                } else {
+                    return -1;
+                }
+            }
+            socket.setSoTimeout(15000);
+            send(out, CMD_OPEN, 1, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
+            int pos = 0;
+            int remoteId = 0;
+            while (true) {
+                Packet p = read(in);
+                if (p == null) return pos > 0 ? pos : -1;
+                if (p.cmd == CMD_CLSE) {
+                    try { send(out, CMD_CLSE, 1, remoteId, new byte[0]); } catch (Throwable ignored) {}
+                    return pos > 0 ? pos : -1;
+                } else if (p.cmd == CMD_WRTE) {
+                    if (pos + p.data.length > dst.length) throw new IOException("ADB 输出超过缓冲区: " + dst.length);
+                    System.arraycopy(p.data, 0, dst, pos, p.data.length);
+                    pos += p.data.length;
+                    try { send(out, CMD_OKAY, 1, p.arg0, new byte[0]); } catch (Throwable ignored) {}
+                } else if (p.cmd == CMD_OKAY) {
+                    remoteId = p.arg0;
+                }
+            }
+        } finally {
+            try { socket.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static byte[] shellOnPort(Context ctx, int port, String command, int maxBytes) throws Exception {
         Socket socket = new Socket();
         try {
             socket.connect(new InetSocketAddress("127.0.0.1", port), 1500);
@@ -132,19 +216,20 @@ public final class LocalAdb {
                     return null;
                 }
             }
+            socket.setSoTimeout(15000);
             send(out, CMD_OPEN, 1, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(maxBytes, 65536));
             int remoteId = 0;
             while (true) {
                 Packet p = read(in);
-                if (p == null) {
-                    String s = bos.toString("UTF-8");
-                    return s.isEmpty() ? null : s;
-                }
+                if (p == null) return bos.size() > 0 ? bos.toByteArray() : null;
                 if (p.cmd == CMD_CLSE) {
                     try { send(out, CMD_CLSE, 1, remoteId, new byte[0]); } catch (Throwable ignored) {}
-                    return bos.toString("UTF-8");
+                    return bos.size() > 0 ? bos.toByteArray() : null;
                 } else if (p.cmd == CMD_WRTE) {
+                    if (bos.size() + p.data.length > maxBytes) {
+                        throw new IOException("ADB 输出超过上限: " + maxBytes);
+                    }
                     bos.write(p.data);
                     try { send(out, CMD_OKAY, 1, p.arg0, new byte[0]); } catch (Throwable ignored) {}
                 } else if (p.cmd == CMD_OKAY) {

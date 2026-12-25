@@ -10,7 +10,10 @@
 
 - SoC: AMT630HV100（ARM926，ARMv5TE，无 Thumb-2/MOVW/MOVT）
 - RTOS: FreeRTOS + FreeRTOS-Plus-TCP（**不是 lwIP**）
-- UI: AWTK（定制老版本，控件结构 w@0x8 / h@0xc / x@0x10 / y@0x14）
+- UI: AWTK（定制老版本，控件结构 **x@+0x0 / y@+0x4 / w@+0x8 / h@+0xc**，均为 int32；
+  由 widget_init @0x201573a8 的 `str r3,[r4]` / `str r0,[r4,#4]` / `str r1,[r4,#8]` /
+  `str r12,[r4,#0xc]` 与 widget_invalidate @0x20157260 读取 `[w+8]/[w+0xc]` 双重确认。
+  旧笔记里的 x@0x10 / y@0x14 是错的——v2.15 之前正是按这个错偏移写坏了 widget->name）
 - 显示: 1280×480；GPU 字符串提示支持 RGBA/BGRA/RGB565
 - UPDF 固件容器: HV10260P @0x10；分区表 0x18 起（app off 0x40000 size @0x20）；
   BANI 0x3C0000；ROMA 0x4C0000（资源表 16B 头 + 72B/项：64B 名 + off + size）
@@ -33,6 +36,16 @@
   9=createWidget(激活控件槽位,幂等) 10=setReverseTarget("ip:port") 11=反向开关
   14=releaseWidget 20=视频帧([u8 fmt][u16 w][u16 h][RGB565]) 21=镜像开关
   12(createAck)/13(heartbeat) 为仪表→App 方向
+- **v2.16+ subtype 13 心跳 payload 为 u32 固件版本号**（v2.17 为 `0x43500211` = magic 'CP' 0x4350 +
+  major 0x02 + minor 0x11；仍为 24 字节帧，不破坏旧 App）。v2.15 及以前 payload 是递增序号，
+  App 只接受带 0x4350 magic 的值，避免旧序号误判；只有收到 >= v2.16 才启用 subtype 8 自动排版/拖动布局，
+  旧固件只做字号限幅。
+- v2.16 `apply_geom` 在改写 x/y/w/h 前先调用 widget_invalidate 失效旧矩形，避免移动文字/卡片
+  后残留旧位置残影；subtype 8 偏移已修正为 x@0 / y@4 / w@8 / h@0xc（int32 str）。
+- 默认布局修正（build_dynamic.py + UiStyle.WIDGET_DEFAULTS 一致）：
+  导航卡 450,94,380×66（底边 160，不再压住 y=162 的歌词第 4 行）；导航子控件
+  icon(14,10) turn(70,8) road(182,10) remain(70,42) eta(248,42)；
+  歌词行 y = 2 / 30 / 64 / 118 / 152（5 行），3 行模式居中为 30 / 64 / 118。
 
 ## 3. 已确认符号表（app_cluster.bin）
 
@@ -117,7 +130,8 @@
   （注意 skipdata 忘开会导致只解码到第一个池就停）
 - 栈对齐：pf_sub9 等 `push {r7}` 会造成 4-mod-8，ARMv5TE 无害
 - recv 超时返回 0 → 心跳探测；RCVTIMEO 单位=ms（tick 疑似 1kHz）
-- app 分区头 0x20 必须覆盖 stub；SAFETY 校验含三重 CRC
+- app 分区头 0x20 的 size 必须覆盖 stub；SAFETY 校验含三重 CRC；
+  SafetyGuard 的 stub 扫描窗口已从 0x1200 提升到 0x2000（v2.16 stub ≈ 4628 B）
 
 ## 6. 遗留问题（高优先级）
 
@@ -139,3 +153,29 @@
 - 典型套路：字符串地址 → 4 字节池引用 → 反查加载指令 → 最近 push{} 函数起点 →
   dump 人工判读
 - 重跑环境：任意 python3 + `pip install capstone`
+
+## 8. 原厂车机导航上仪表机制（反编译车机 APK 结论）
+
+车机端 `apks/` 里保留了 `SGMWPersonalizedMap`（com.sgmw.psmap，内置高德定制）、
+`SGMWAuto`（com.dji.autoivi）、`CarService`（含 SvCarClusterService）的反编译产物，
+结论如下（避免后续误判“必须改固件才能显示导航”）：
+
+- **原厂仪表固件没有路名/转向/歌词文本控件**。stock `driving_page.bin` 只有
+  `ADAS_TrafficLight`、`ADAS_RoadLimitSpeed`、`ADAS_SpdLimit`、`Time_info` 等车辆/ADAS 控件，
+  它们由 MCU/CAN 车辆信号驱动，不接收车机文本。
+- 车机侧通过 Android Car 的 `CarInstrumentClusterManager`（
+  `android.car.cluster.IInstrumentClusterManagerService`）与厂商
+  `SvCarClusterManager`（`android.car.hardware.cluster.ISvCarClusterService.requestClusterOperation`）
+  下发**操作码**而不是文本：
+  - op=11 → `DISPLAYSTATEOP_NAVIGATION`（导航弹窗/切换）
+  - op=21/31/41/50 → 多媒体/电话/蓝牙电话/语音显示请求
+  - op=1004 → `CLUSTER_FULL_SCREEN_NAVIGATION_REQUEST`（全屏导航，设置
+    `Settings.Global cluster_display_mode=1`，走 LVDS/投屏通道）
+  - `SvCarClusterConfig` 还定义了 `IVI_NAVIGATION_STATE=10`、`IVI_MULTIMEDIA_STATE=20`、
+    `IVI_NAVIGATION_FULL_SCREEN_STATE=12` 等 CAN/MCU 消息 ID。
+- 高德/内置地图导航数据本身仍由 `AUTONAVI_STANDARD_BROADCAST_SEND`（含 `DATA_JSON`、
+  `EXTRA_STATE` 8/9）或 psmap 的 `NavigationAidlService` 提供；`SGMWAuto` 的
+  `ServiceStatusReceiver` 也监听同一广播。
+- 因此本项目的路线（App 捕获导航/歌词 + 固件 stub 在仪表原生 UI 上叠加文本控件）
+  是唯一能在原厂仪表上显示自定义路名/歌词文字的方式；原厂“全屏导航”对应我们已有的
+  投屏实验（StreamingController，subtype 20/21）。

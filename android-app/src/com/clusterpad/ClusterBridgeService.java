@@ -41,12 +41,13 @@ public class ClusterBridgeService extends Service {
     private long lastDateAssertAt = 0;
     private long lastNlCheckAt = 0;
     private String lastAutoTheme = "";
+    private boolean lastAutoLayout = false;
     private boolean listenersAttached = false;
 
     private final ReverseChannel.Listener revListener = (connected, endpoint) -> {
         if (connected) {
             ui.post(() -> {
-                if (ReverseChannel.get().isPreferReverse()) {
+                if (ReverseChannel.get().isPrimaryReady()) {
                     AppLog.log(this, "BRIDGE", "反向通道重连，执行全量状态重放: " + endpoint);
                     forceReplayAll("rev-connect");
                 }
@@ -83,6 +84,8 @@ public class ClusterBridgeService extends Service {
             if (!customGeo.isEmpty()) sender.sendAllForce(customGeo);
             sender.sendAllForce(UiStyle.lyricStyleFrames(this));
             sender.sendAllForce(UiStyle.navStyleFrames(this));
+            // Replay last nav card / lyric text + visibility as well (not just styles).
+            sender.invalidateCache();
             AppLog.log(this, "BRIDGE", "全量重放完成 (" + reason + ", theme=" + theme + ", geo=" + customGeo.size() + ")");
         } catch (Throwable t) {
             AppLog.log(this, "BRIDGE", "全量重放异常: " + t.getMessage());
@@ -133,6 +136,15 @@ public class ClusterBridgeService extends Service {
         }
     }
 
+    private final Runnable mirrorTicker = new Runnable() {
+        @Override public void run() {
+            try {
+                StreamingController.autoTick(ClusterBridgeService.this);
+            } catch (Throwable ignored) {}
+            ui.postDelayed(this, 1000L);
+        }
+    };
+
     private final Runnable watchdog = new Runnable() {
         @Override public void run() {
             try {
@@ -146,6 +158,15 @@ public class ClusterBridgeService extends Service {
                     }
                 } else {
                     lastAutoTheme = "";
+                }
+
+                // Firmware version arrives in the heartbeat; re-push fonts/auto-layout when it changes.
+                boolean autoLayout = ReverseChannel.get().supportsGeometryFix();
+                if (autoLayout != lastAutoLayout) {
+                    lastAutoLayout = autoLayout;
+                    UiStyle.sendAll(ClusterBridgeService.this);
+                    AppLog.log(ClusterBridgeService.this, "BRIDGE", "固件能力变化: " + ReverseChannel.get().firmwareVersionLabel()
+                            + (autoLayout ? " 自动排版/拖动已启用" : " 旧固件模式(字号限幅)"));
                 }
 
                 syncDate(sender, false);
@@ -190,6 +211,7 @@ public class ClusterBridgeService extends Service {
             Protocol.fromPrefs(this).addListener(senderListener);
         }
         ui.post(watchdog);
+        ui.post(mirrorTicker);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -208,6 +230,7 @@ public class ClusterBridgeService extends Service {
 
     @Override public void onDestroy() {
         ui.removeCallbacks(watchdog);
+        ui.removeCallbacks(mirrorTicker);
         if (listenersAttached) {
             listenersAttached = false;
             ReverseChannel.get().removeListener(revListener);
