@@ -84,6 +84,7 @@ public class ClusterBridgeService extends Service {
             if (!customGeo.isEmpty()) sender.sendAllForce(customGeo);
             sender.sendAllForce(UiStyle.lyricStyleFrames(this));
             sender.sendAllForce(UiStyle.navStyleFrames(this));
+            NavNotificationService.replayMediaMeta(this);
             // Replay last nav card / lyric text + visibility as well (not just styles).
             sender.invalidateCache();
             AppLog.log(this, "BRIDGE", "全量重放完成 (" + reason + ", theme=" + theme + ", geo=" + customGeo.size() + ")");
@@ -203,6 +204,7 @@ public class ClusterBridgeService extends Service {
         }
         psmapBridge = new PsmapAidlBridge(this);
         psmapBridge.start();
+        AmapJsonAidlBridge.get().start(this);
         PermissionAutoGrant.ensure(this);
         ReverseChannel.get().ensureStarted(this);
         if (!listenersAttached) {
@@ -240,6 +242,7 @@ public class ClusterBridgeService extends Service {
             psmapBridge.stop();
             psmapBridge = null;
         }
+        AmapJsonAidlBridge.get().stop();
         if (registered) {
             try { unregisterReceiver(amapReceiver); } catch (Exception ignored) {}
             registered = false;

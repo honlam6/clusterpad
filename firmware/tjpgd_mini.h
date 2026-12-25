@@ -381,7 +381,7 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
             j->height = jdec_be16(seg + 1);
             j->width  = jdec_be16(seg + 3);
             j->ncomp  = seg[5];
-            if (j->width == 0 || j->height == 0 || (j->ncomp != 1 && j->ncomp != 3)) return -7;
+            if (j->width == 0 || j->height == 0 || j->width > 1280 || j->height > 480 || (j->ncomp != 1 && j->ncomp != 3)) return -7;
             if (seglen < 8 + j->ncomp * 3) return -7;
             j->max_h = 1; j->max_v = 1;
             for (int c = 0; c < j->ncomp; c++) {
@@ -446,6 +446,7 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
     uint32_t mcu_cols = (j->width + mcu_w - 1U) >> mcu_w_shift;
     uint32_t mcu_rows = (j->height + mcu_h - 1U) >> mcu_h_shift;
     uint32_t rst_left = j->rst_interval;
+    if (mcu_cols == 0 || mcu_rows == 0 || mcu_cols > 160U || mcu_rows > 60U) return -12;
 
     for (uint32_t my = 0; my < mcu_rows; my++) {
         uint32_t py0 = my * mcu_h;

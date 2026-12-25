@@ -16,41 +16,41 @@ if not os.path.exists(FONT_CJK):
 FONT_NUM = os.path.join(HERE, "font_Montserrat_Semi_Bold.ttf")
 
 PRESETS = {
-    "sky_balanced": {  # ① Default: zero blocking of left tire pressure/power + live album cover!
-        "custom_date":        (136, 16, 260, 28, 19, "left"),
+    "sky_balanced": {  # ① Default ("极简全景"): zero blocking of left tire pressure, zero speed circle, clean castle sky!
+        "custom_date":        (480, 440, 320, 34, 28, "center"),
         "custom_nav_card":    (426, 94, 428, 74, 0, "left"),
         "custom_nav_bg":      (0, 0, 428, 74, 0, "left"),
         "custom_nav_icon":    (20, 13, 48, 48, 0, "left"),
         "custom_nav_turn":    (80, 10, 114, 34, 27, "left"),
         "custom_nav_road":    (198, 12, 214, 30, 20, "left"),
-        "custom_nav_remain":  (80, 46, 208, 22, 15, "left"),
-        "custom_nav_eta":     (292, 46, 120, 22, 15, "right"),
-        "custom_lyric_box":   (380, 174, 520, 144, 0, "center"),
-        "custom_album_art":   (136, 2, 46, 46, 0, "left"),
-        "custom_album_frame": (136, 2, 46, 46, 0, "left"),
-        "custom_song_title":  (192, 4, 240, 24, 17, "left"),
-        "custom_song_artist": (192, 28, 240, 18, 13, "left"),
-        "custom_lyric_1":     (10, 54, 500, 22, 15, "center"),
-        "custom_lyric_2":     (4, 78, 512, 36, 25, "center"),
-        "custom_lyric_3":     (10, 116, 500, 22, 15, "center"),
+        "custom_nav_remain":  (80, 46, 208, 22, 16, "left"),
+        "custom_nav_eta":     (292, 46, 120, 22, 16, "right"),
+        "custom_lyric_box":   (360, 168, 560, 168, 0, "center"),
+        "custom_album_art":   (138, 2, 54, 54, 0, "left"),
+        "custom_album_frame": (138, 2, 54, 54, 0, "left"),
+        "custom_song_title":  (204, 4, 286, 28, 22, "left"),
+        "custom_song_artist": (204, 34, 286, 22, 16, "left"),
+        "custom_lyric_1":     (10, 62, 540, 26, 20, "center"),
+        "custom_lyric_2":     (4, 92, 552, 44, 32, "center"),
+        "custom_lyric_3":     (10, 140, 540, 26, 20, "center"),
     },
-    "fusion_pro": {    # ⑤ Reference-inspired All-in-One: Left Album+Lyrics + Center Feathered Map + Floating Nav HUD + Right Speed!
-        "custom_date":        (136, 16, 260, 28, 19, "left"),
-        "custom_nav_card":    (398, 102, 266, 66, 0, "left"),
-        "custom_nav_bg":      (0, 0, 266, 66, 0, "left"),
-        "custom_nav_icon":    (12, 11, 44, 44, 0, "left"),
-        "custom_nav_turn":    (64, 8, 94, 28, 23, "left"),
-        "custom_nav_road":    (158, 10, 98, 24, 15, "left"),
-        "custom_nav_remain":  (64, 40, 124, 18, 12, "left"),
-        "custom_nav_eta":     (188, 40, 68, 18, 12, "right"),
-        "custom_lyric_box":   (28, 126, 344, 198, 0, "left"),
-        "custom_album_art":   (8, 6, 76, 76, 0, "left"),
-        "custom_album_frame": (8, 6, 76, 76, 0, "left"),
-        "custom_song_title":  (98, 14, 238, 30, 21, "left"),
-        "custom_song_artist": (98, 48, 238, 22, 15, "left"),
-        "custom_lyric_1":     (8, 96, 328, 24, 15, "left"),
-        "custom_lyric_2":     (8, 126, 328, 34, 22, "left"),
-        "custom_lyric_3":     (8, 166, 328, 24, 15, "left"),
+    "fusion_pro": {    # ② All-in-One ("全能融合"): Left Album+Lyrics + Center Seamless Feathered Map + Floating Nav + Bare Speed!
+        "custom_date":        (480, 440, 320, 34, 28, "center"),
+        "custom_nav_card":    (398, 102, 284, 68, 0, "left"),
+        "custom_nav_bg":      (0, 0, 284, 68, 0, "left"),
+        "custom_nav_icon":    (12, 12, 44, 44, 0, "left"),
+        "custom_nav_turn":    (64, 8, 96, 28, 24, "left"),
+        "custom_nav_road":    (160, 10, 114, 24, 16, "left"),
+        "custom_nav_remain":  (64, 40, 136, 18, 13, "left"),
+        "custom_nav_eta":     (200, 40, 72, 18, 13, "right"),
+        "custom_lyric_box":   (24, 118, 354, 214, 0, "left"),
+        "custom_album_art":   (6, 4, 78, 78, 0, "left"),
+        "custom_album_frame": (6, 4, 78, 78, 0, "left"),
+        "custom_song_title":  (96, 12, 250, 32, 23, "left"),
+        "custom_song_artist": (96, 48, 250, 24, 17, "left"),
+        "custom_lyric_1":     (6, 98, 342, 28, 19, "left"),
+        "custom_lyric_2":     (6, 132, 342, 42, 28, "left"),
+        "custom_lyric_3":     (6, 180, 342, 28, 19, "left"),
     },
 }
 
@@ -82,14 +82,14 @@ def render_scenario(fw, name_out, theme="night", preset="sky_balanced", show_nav
 
     if theme == "day":
         bg_name, adorn_suf, nav_bg, pill_bg, mask_img, alb_frame = "Bg_2", "2", "NavCardBg_Day", "PillBg_Day", "MapMask_Day", "AlbumFrame_Day"
-        c_date, c_turn, c_road, c_rem, c_eta = "#253A52", "#0B1522", "#1F2F45", "#4D627D", "#5E7490"
-        c_lyr_cur, c_lyr_oth = "#0B1626", "#4E637A"
+        c_date, c_turn, c_road, c_rem, c_eta = "#000000", "#0B1522", "#1F2F45", "#4D627D", "#5E7490"
+        c_lyr_cur, c_lyr_oth = "#000000", "#3E526A"
         c_main, c_sub = "#0B1522", "#3A4F68"
     else:
         bg_name, adorn_suf, nav_bg, pill_bg, mask_img, alb_frame = "Bg_1", "1", "NavCardBg_Night", "PillBg_Night", "MapMask_Night", "AlbumFrame_Night"
-        c_date, c_turn, c_road, c_rem, c_eta = "#C5D8EE", "#F4F8FF", "#D8E7FA", "#A7BEDA", "#87A4C4"
-        c_lyr_cur, c_lyr_oth = "#FFFFFF", "#8CA5C4"
-        c_main, c_sub = "#EFF6FF", "#9BB1CC"
+        c_date, c_turn, c_road, c_rem, c_eta = "#FFFFFF", "#FFFFFF", "#DCE9F9", "#A6BDD8", "#88A4C4"
+        c_lyr_cur, c_lyr_oth = "#FFFFFF", "#9AB2CE"
+        c_main, c_sub = "#FFFFFF", "#A8BED8"
 
     def hexcol(s):
         s = s.lstrip("#")
@@ -157,7 +157,7 @@ def render_scenario(fw, name_out, theme="night", preset="sky_balanced", show_nav
         else:
             dr.text((ax, cy), txt, font=f, fill=hexcol(col), anchor="lm")
 
-    draw_lbl("custom_date", 0, 0, "·  12月25日 周五", c_date)
+    draw_lbl("custom_date", 0, 0, "12月26日 周六", c_date)
 
     # Render seamless feathered 3D map FIRST so nav HUD can float cleanly over its corner!
     if show_pip:
@@ -189,9 +189,6 @@ def render_scenario(fw, name_out, theme="night", preset="sky_balanced", show_nav
 
     if show_lyric:
         lx, ly, lw, lh, _, _ = P["custom_lyric_box"]
-        # Optional translucent glass backdrop for left-wing music card in fusion_pro
-        if preset == "fusion_pro":
-            blit(nav_bg, lx - 6, ly - 6, lw + 12, lh + 12)
         ax, ay, aw, ah, _, _ = P["custom_album_art"]
         art = make_sample_album_art().resize((aw, ah), Image.LANCZOS)
         canvas.alpha_composite(art, (lx + ax, ly + ay))

@@ -42,6 +42,7 @@ static mock_widget_t g_widgets[32];
 static int g_nwidgets = 0;
 static mock_bm_exact_t *g_last_bm = NULL;
 static char g_last_bm_name[32] = "";
+static int g_dirty_marks = 0;
 
 void *host_find_widget(const char *name) {
     for (int i = 0; i < g_nwidgets; i++) {
@@ -90,6 +91,10 @@ void host_image_mgr_add(void *m, const char *name, void *bm) {
     (void)m; (void)bm;
     strncpy(g_last_bm_name, name, sizeof(g_last_bm_name) - 1);
 }
+void host_bitmap_mark_dirty(void *bm) {
+    (void)bm;
+    g_dirty_marks++;
+}
 void *host_malloc(uint32_t sz) { return malloc(sz); }
 void  host_free(void *p) { free(p); }
 
@@ -111,6 +116,7 @@ int main(int argc, char **argv) {
     cp_state_t *st = (cp_state_t *)calloc(1, sizeof(cp_state_t));
     st->tcp_rx = (uint8_t *)calloc(1, CP_TCP_RX_SIZE);
     st->tcp_rx_cap = CP_TCP_RX_SIZE;
+    st->vid_lock_idx = 0xFFU;
     spsc_init(&st->ctrl_q, st->ctrl_buf, CP_CTRL_Q_SIZE);
     spsc_init(&st->leg_q, st->leg_buf, CP_LEG_Q_SIZE);
     g_cp = st;
@@ -197,7 +203,8 @@ int main(int argc, char **argv) {
     assert(px[21 * CP_PIP_W + 11] == 0xF800);
     assert(px[21 * CP_PIP_W + 12] == 0x07E0);
     assert(px[21 * CP_PIP_W + 13] == 0x001F);
-    printf("[PASS] UDP out-of-order reassembly + Tile-Delta RLE-16 bit-exact decode\n");
+    assert(g_dirty_marks >= 1);
+    printf("[PASS] UDP out-of-order reassembly + Tile-Delta RLE-16 bit-exact decode (gpu_dirty=%d)\n", g_dirty_marks);
 
     /* 5. Test Baseline JPEG decoder if a JPEG file path is passed as argv[1] */
     if (argc > 1) {
@@ -248,8 +255,9 @@ int main(int argc, char **argv) {
         cp_ui_tick();
         mock_widget_t *wa = (mock_widget_t *)host_find_widget("custom_album_art");
         assert(strcmp(wa->img, "ALBM") == 0 && strcmp(g_last_bm_name, "ALBM") == 0);
+        assert(g_dirty_marks >= 3);
         free(abuf);
-        printf("[PASS] Subtype 23 Live 96x96 Album Cover Art decoded -> 'ALBM' (%ld B)\n", alen);
+        printf("[PASS] Subtype 23 Live 96x96 Album Cover Art decoded -> 'ALBM' (%ld B, gpu_dirty=%d)\n", alen, g_dirty_marks);
     }
 
     free(st->tcp_rx);

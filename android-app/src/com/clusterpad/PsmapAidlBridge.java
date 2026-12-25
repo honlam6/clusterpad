@@ -97,13 +97,18 @@ public class PsmapAidlBridge {
                     }
                     default: {
                         // Acknowledge other callbacks (lane/bitmap/exit/baojun) cleanly and
-                        // remember the last one for diagnostics in case a ROM uses a different TBT code.
+                        // also parse any JSON string containing TBT keys in case a ROM shifts the code!
                         if (code >= FIRST_CALL_TRANSACTION && code <= 20) {
                             String desc = null, payload = null;
                             try { desc = data.readString(); } catch (Throwable ignored) {}
                             try { payload = data.readString(); } catch (Throwable ignored) {}
                             if (reply != null) reply.writeNoException();
-                            String p = payload != null ? payload : desc;
+                            String p = (payload != null && payload.trim().startsWith("{")) ? payload
+                                    : ((desc != null && desc.trim().startsWith("{")) ? desc : (payload != null ? payload : desc));
+                            if (p != null && p.trim().startsWith("{")) {
+                                lastCallbackAt = SystemClock.elapsedRealtime();
+                                handleTbtJson(p.trim());
+                            }
                             if (p != null && !p.isEmpty()) {
                                 lastUnknown = "code=" + code + " " + (p.length() > 60 ? p.substring(0, 60) + "…" : p);
                             } else {

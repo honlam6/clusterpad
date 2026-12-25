@@ -24,6 +24,7 @@ public final class UiStyle {
     public static final String KEY_GEO_PREFIX = "geo_";
     public static final String KEY_LYRIC_OPACITY = "lyric_opacity";
     public static final String KEY_LAYOUT_PRESET = "layout_preset";
+    public static final String KEY_SHOW_ALBUM = "show_album_art";
 
     public static final String PRESET_SKY_BALANCED = "sky_balanced";
     public static final String PRESET_HUD_MINIMAL  = "hud_minimal";
@@ -32,15 +33,12 @@ public final class UiStyle {
     public static final String PRESET_FUSION_PRO   = "fusion_pro";
 
     public static final String[] PRESET_IDS = {
-            PRESET_SKY_BALANCED, PRESET_HUD_MINIMAL, PRESET_LYRIC_CINEMA,
-            PRESET_LEFT_COCKPIT, PRESET_FUSION_PRO
+            PRESET_SKY_BALANCED, PRESET_FUSION_PRO, PRESET_LYRIC_CINEMA
     };
     public static final String[] PRESET_LABELS = {
-            "① 天幕均衡（默认·封面+歌词·不挡胎压）",
-            "② 极简领航（灵动岛大留白·不挡胎压）",
-            "③ 歌词剧场（大字C位·不挡胎压）",
-            "④ 领航大卡（左翼大导航卡）",
-            "⑤ 全能融合（左翼封面歌词 + 中路地图同屏）"
+            "极简全景（默认·不挡胎压）",
+            "全能融合（左封面歌词 + 中路地图）",
+            "歌词剧场（超大歌词·不挡胎压）"
     };
 
     private UiStyle() {}
@@ -72,6 +70,17 @@ public final class UiStyle {
         return PRESET_LABELS[0];
     }
 
+    public static boolean showAlbum(Context ctx) {
+        return ctx == null || sp(ctx).getBoolean(KEY_SHOW_ALBUM, true);
+    }
+
+    public static void setShowAlbum(Context ctx, boolean on) {
+        if (ctx == null) return;
+        sp(ctx).edit().putBoolean(KEY_SHOW_ALBUM, on).apply();
+        sendLyricStyleForce(ctx);
+        NavNotificationService.replayMediaMeta(ctx);
+    }
+
     /**
      * Switch cockpit layout preset immediately: clears manual overrides, updates recommended
      * fonts for the preset, and atomically pushes all geometry + style frames to the cluster.
@@ -81,12 +90,10 @@ public final class UiStyle {
         String p = PRESET_SKY_BALANCED;
         for (String id : PRESET_IDS) if (id.equals(presetId)) { p = id; break; }
 
-        int navF = 27, lyrF = 25;
+        int navF = 27, lyrF = 32;
         boolean five = false;
-        if (PRESET_HUD_MINIMAL.equals(p)) { navF = 24; lyrF = 24; }
-        else if (PRESET_LYRIC_CINEMA.equals(p)) { navF = 24; lyrF = 32; }
-        else if (PRESET_LEFT_COCKPIT.equals(p)) { navF = 35; lyrF = 27; }
-        else if (PRESET_FUSION_PRO.equals(p)) { navF = 23; lyrF = 22; }
+        if (PRESET_LYRIC_CINEMA.equals(p)) { navF = 24; lyrF = 36; }
+        else if (PRESET_FUSION_PRO.equals(p)) { navF = 24; lyrF = 28; }
 
         SharedPreferences.Editor e = sp(ctx).edit();
         e.putString(KEY_LAYOUT_PRESET, p);
@@ -102,11 +109,12 @@ public final class UiStyle {
         all.addAll(lyricStyleFrames(ctx));
         all.addAll(navStyleFrames(ctx));
         s.sendAllForce(all);
+        NavNotificationService.replayMediaMeta(ctx);
     }
 
     // ------------------------------------------------------------ fonts
     public static int rawLyricFont(Context ctx) {
-        return clamp(sp(ctx).getInt(KEY_LYRIC_FONT, 27), 16, 44);
+        return clamp(sp(ctx).getInt(KEY_LYRIC_FONT, 32), 18, 44);
     }
 
     public static int rawNavFont(Context ctx) {
@@ -119,11 +127,11 @@ public final class UiStyle {
     }
 
     public static int lyricSideFont(Context ctx) {
-        return clamp(Math.round(lyricFont(ctx) * 0.58f), 12, 22);
+        return clamp(Math.round(lyricFont(ctx) * 0.63f), 14, 24);
     }
 
     public static int lyricFarFont(Context ctx) {
-        return clamp(Math.round(lyricFont(ctx) * 0.46f), 10, 17);
+        return clamp(Math.round(lyricFont(ctx) * 0.48f), 12, 18);
     }
 
     public static int lyricLines(Context ctx) {
@@ -156,6 +164,11 @@ public final class UiStyle {
         f.add(Protocol.setStyle(Protocol.ID_LYRIC3, "font_size", String.valueOf(side)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC4, "font_size", String.valueOf(far)));
         f.add(Protocol.setStyle(Protocol.ID_LYRIC5, "font_size", String.valueOf(far)));
+        if (ReverseChannel.get().supportsV3()) {
+            boolean fusion = PRESET_FUSION_PRO.equals(currentPreset(ctx));
+            f.add(Protocol.setStyle(Protocol.ID_SONG_TITLE, "font_size", fusion ? "23" : "22"));
+            f.add(Protocol.setStyle(Protocol.ID_SONG_ARTIST, "font_size", fusion ? "17" : "16"));
+        }
         f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
         f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC4, five));
@@ -240,22 +253,22 @@ public final class UiStyle {
             "导航卡底图", "右上胶囊底图", "专辑封面", "封面相框", "歌曲名", "歌手名"
     };
 
-    // Firmware v3.1 default geometry (Preset 1: sky_balanced — 0% left tire-pressure blocking!)
+    // Firmware v3.2 default geometry ("极简全景" — bottom-center date + big crisp lyrics + 0% left tire-pressure block!)
     private static final int[][] WIDGET_DEFAULTS = {
-            {136, 16, 260, 28},    // date (top-left beside OEM clock)
+            {480, 440, 320, 34},   // date (beloved original bottom-center below car model!)
             {80, 10, 114, 34},     // nav_turn
             {198, 12, 214, 30},    // nav_road
             {80, 46, 208, 22},     // nav_remain
             {292, 46, 120, 22},    // nav_eta
-            {10, 52, 500, 22},     // lyric_1
-            {4, 76, 512, 38},      // lyric_2
-            {10, 116, 500, 22},    // lyric_3
-            {426, 94, 428, 74},    // nav_card (sleek center sky banner)
+            {10, 62, 540, 26},     // lyric_1
+            {4, 92, 552, 44},      // lyric_2
+            {10, 140, 540, 26},    // lyric_3
+            {426, 94, 428, 74},    // nav_card (atmospheric frosted glass center pill)
             {0, 0, 1280, 480},     // driving background
             {20, 13, 48, 48},      // nav_icon
-            {380, 174, 520, 144},  // lyric_box (with live album cover + song/artist)
-            {10, 48, 500, 18},     // lyric_4
-            {10, 134, 500, 18},    // lyric_5
+            {360, 168, 560, 168},  // lyric_box (big 32px lyrics + optional 54x54 cover & 22px song title)
+            {10, 46, 540, 20},     // lyric_4
+            {10, 150, 540, 20},    // lyric_5
             {916, 88, 194, 30},    // dyn1 = traffic light
             {1114, 88, 112, 30},   // dyn2 = speed limit
             {40, 326, 320, 30},    // dyn3
@@ -266,10 +279,10 @@ public final class UiStyle {
             {40, 370, 64, 64},     // dyn8
             {0, 0, 428, 74},       // nav_bg
             {904, 84, 336, 38},    // pill_bg
-            {140, 2, 46, 46},      // album_art (relative to lyric_box)
-            {140, 2, 46, 46},      // album_frame
-            {196, 4, 240, 24},     // song_title
-            {196, 28, 240, 18}     // song_artist
+            {138, 2, 54, 54},      // album_art (relative to lyric_box)
+            {138, 2, 54, 54},      // album_frame
+            {204, 4, 286, 28},     // song_title
+            {204, 34, 286, 22}     // song_artist
     };
 
     public static int widgetIndex(int id) {
@@ -336,23 +349,23 @@ public final class UiStyle {
                 case Protocol.ID_LYRIC3:       return new int[]{10, 124, 500, 24};
             }
         } else if (PRESET_FUSION_PRO.equals(preset)) {
-            // Reference-inspired All-in-One: Left Album+Song+Lyrics + Center Feathered Map + Floating Nav HUD + Right Speed!
+            // Reference-inspired All-in-One: Left Album+Song+Big Lyrics + Center Feathered Map + Floating Nav HUD + Clean Bare Speed!
             switch (id) {
-                case Protocol.ID_NAV_CARD:     return new int[]{398, 102, 266, 66};
-                case Protocol.ID_NAV_BG:       return new int[]{0, 0, 266, 66};
-                case Protocol.ID_NAV_ICON:     return new int[]{12, 11, 44, 44};
-                case Protocol.ID_NAV_TURN:     return new int[]{64, 8, 94, 28};
-                case Protocol.ID_NAV_ROAD:     return new int[]{158, 10, 98, 24};
-                case Protocol.ID_NAV_REMAIN:   return new int[]{64, 40, 124, 18};
-                case Protocol.ID_NAV_ETA:      return new int[]{188, 40, 68, 18};
-                case Protocol.ID_LYRIC_BOX:    return new int[]{28, 126, 344, 198};
-                case Protocol.ID_ALBUM_ART:    return new int[]{8, 6, 76, 76};
-                case Protocol.ID_ALBUM_FRAME:  return new int[]{8, 6, 76, 76};
-                case Protocol.ID_SONG_TITLE:   return new int[]{98, 14, 238, 30};
-                case Protocol.ID_SONG_ARTIST:  return new int[]{98, 48, 238, 22};
-                case Protocol.ID_LYRIC1:       return new int[]{8, 96, 328, 24};
-                case Protocol.ID_LYRIC2:       return new int[]{8, 126, 328, 34};
-                case Protocol.ID_LYRIC3:       return new int[]{8, 166, 328, 24};
+                case Protocol.ID_NAV_CARD:     return new int[]{398, 102, 284, 68};
+                case Protocol.ID_NAV_BG:       return new int[]{0, 0, 284, 68};
+                case Protocol.ID_NAV_ICON:     return new int[]{12, 12, 44, 44};
+                case Protocol.ID_NAV_TURN:     return new int[]{64, 8, 96, 28};
+                case Protocol.ID_NAV_ROAD:     return new int[]{160, 10, 114, 24};
+                case Protocol.ID_NAV_REMAIN:   return new int[]{64, 40, 136, 18};
+                case Protocol.ID_NAV_ETA:      return new int[]{200, 40, 72, 18};
+                case Protocol.ID_LYRIC_BOX:    return new int[]{24, 118, 354, 214};
+                case Protocol.ID_ALBUM_ART:    return new int[]{6, 4, 78, 78};
+                case Protocol.ID_ALBUM_FRAME:  return new int[]{6, 4, 78, 78};
+                case Protocol.ID_SONG_TITLE:   return new int[]{96, 12, 250, 32};
+                case Protocol.ID_SONG_ARTIST:  return new int[]{96, 48, 250, 24};
+                case Protocol.ID_LYRIC1:       return new int[]{6, 98, 342, 28};
+                case Protocol.ID_LYRIC2:       return new int[]{6, 132, 342, 42};
+                case Protocol.ID_LYRIC3:       return new int[]{6, 180, 342, 28};
             }
         }
         return defaultGeometry(id);
@@ -424,8 +437,8 @@ public final class UiStyle {
 
     private static int[] autoLyricGeometry(Context ctx, int id) {
         String preset = currentPreset(ctx);
-        // Preset 5 (fusion_pro) and Preset 1 (sky_balanced) include album cover header; use exact preset coords
-        if (PRESET_FUSION_PRO.equals(preset) || PRESET_SKY_BALANCED.equals(preset) || PRESET_LEFT_COCKPIT.equals(preset)) {
+        boolean albumOn = showAlbum(ctx) && !PRESET_LYRIC_CINEMA.equals(preset);
+        if (albumOn && (PRESET_FUSION_PRO.equals(preset) || PRESET_SKY_BALANCED.equals(preset))) {
             switch (id) {
                 case Protocol.ID_LYRIC_BOX:
                 case Protocol.ID_ALBUM_ART:

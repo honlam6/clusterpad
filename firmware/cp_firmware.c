@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500301U /* 'CP' + v3.1 (live album art + feathered PiP + UDP) */
+#define CP_FW_VER           0x43500302U /* 'CP' + v3.2 (GPU dirty upload + lock-free video + zero-clutter) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 
@@ -75,6 +75,7 @@ extern void  host_widget_invalidate(void *w);
 extern void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
 extern void *host_image_mgr_get(void);
 extern void  host_image_mgr_add(void *m, const char *name, void *bm);
+extern void  host_bitmap_mark_dirty(void *bm);
 extern void *host_malloc(uint32_t sz);
 extern void  host_free(void *p);
 #define BARRIER() __sync_synchronize()
@@ -91,6 +92,7 @@ typedef int   (*fn_w_inval_t)(void *w);
 typedef void *(*fn_bm_create_t)(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
 typedef void *(*fn_mgr_get_t)(void);
 typedef int   (*fn_mgr_add_t)(void *mgr, const char *name, void *bm);
+typedef void *(*fn_darray_find_t)(void *darray, void *ctx);
 
 typedef int   (*fn_xtask_create_t)(void (*fn)(void *), const char *name, uint32_t depth,
                                    void *param, uint32_t prio, void **handle);
@@ -120,6 +122,8 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_BM_CREATE   ((fn_bm_create_t)0x200a48ccU)
 #define OEM_MGR_GET     ((fn_mgr_get_t)0x200aa0e8U)
 #define OEM_MGR_ADD     ((fn_mgr_add_t)0x200aa2ccU)
+#define OEM_DARRAY_FIND ((fn_darray_find_t)0x20113f48U)
+#define CP_CMP_BY_BUF   0x200aa024U /* Verified @ 0x200aabb4 inside image_manager_update_specific */
 
 #define OEM_XTASKCREATE ((fn_xtask_create_t)0x20051d98U)
 #define OEM_VTASKDELAY  ((fn_vtask_delay_t)0x200521b8U)
@@ -360,6 +364,7 @@ typedef struct {
     volatile uint32_t vid_ready_seq;   /* Incremented when a new frame is ready */
     volatile uint32_t vid_ready_idx;   /* 0 or 1: front slot ready for consumer */
     volatile uint32_t vid_consumed_seq;/* Last seq consumed by AWTK thread */
+    volatile uint32_t vid_lock_idx;    /* 0 or 1 while AWTK is decoding that slot; 0xFF when idle */
     uint32_t vid_write_idx;            /* Owned by UDP task (or TCP fallback) */
 
     /* Live album cover art slot (subtype 23 -> AWTK main thread JPEG decode) */
@@ -381,10 +386,7 @@ typedef struct {
     void    *wcache[CP_MAX_WIDGETS];
     uint32_t dyn_alloc_mask;
     char     dyn_names[8][24];
-    void    *stream_bm_pip;
-    void    *stream_bm_full;
-    uint32_t stream_full_w;
-    uint32_t stream_full_h;
+    void    *stream_bm_pip;            /* Single shared 480x320 RGB565 GPU bitmap (307 KB) for PiP & Fullscreen */
     uint8_t  stream_mode;              /* 0=off, 1=PiP, 2=fullscreen */
     jdec_ctx_t jdec;
     uint8_t  ui_scratch[512];
@@ -568,56 +570,62 @@ static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
     return 0;
 }
 
-static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t w, uint32_t h,
-                                     const char **out_name, uint32_t *out_w, uint32_t *out_h) {
-    if (w < 1U || w > CP_MAX_RAW_W || h < 1U || h > CP_MAX_RAW_H) return (void *)0;
-    int is_pip = (w == CP_PIP_W && h == CP_PIP_H);
-    if (is_pip) {
-        if (!st->stream_bm_pip) {
+/*
+ * CRITICAL Vivante OpenGL GPU texture refresh fix (verified in app.asm @ 0x2008379c & 0x200aa530):
+ *  - image_manager_add() copies the 68-byte bitmap_t into its internal cache node.
+ *  - After the first render, Vivante OpenGL sets BITMAP_FLAG_TEXTURE (0x04) on that cached node,
+ *    and ONLY calls nvgUpdateImage() (glTexSubImage2D @ 0x2007d248) if BITMAP_FLAG_CHANGED (0x08)
+ *    is set at [cached_entry + 12]!
+ *  - We locate the live cached entry by bm->buffer (+0x14) using OEM darray_find (0x20113f48) and
+ *    OR bit 3 (0x08) directly, preserving specific/specific_destroy with zero GPU texture leaks!
+ */
+static void ui_mark_bitmap_dirty(void *bm) {
+    if (!bm) return;
 #ifdef HOST_TEST
-            void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
-            void *mgr = host_image_mgr_get();
-            if (bm && mgr) host_image_mgr_add(mgr, "STRM", bm);
+    host_bitmap_mark_dirty(bm);
 #else
-            void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
-            void *mgr = OEM_MGR_GET();
-            if (bm && mgr) OEM_MGR_ADD(mgr, "STRM", bm);
+    void *mgr = OEM_MGR_GET();
+    if (!mgr) return;
+    uint8_t key[96];
+    cp_memset(key, 0, sizeof(key));
+    *(void **)(key + 0x14) = *(void **)((uint8_t *)bm + 0x14);
+    *(uint32_t *)((uint8_t *)mgr + 0x10) = CP_CMP_BY_BUF;
+    void *entry = OEM_DARRAY_FIND(mgr, key);
+    if (entry) {
+        *(uint16_t *)((uint8_t *)entry + 12) |= 8U; /* BITMAP_FLAG_CHANGED */
+    }
+    *(uint16_t *)((uint8_t *)bm + 12) |= 8U;
 #endif
+}
+
+static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *out_h) {
+    /* Always share ONE single 480x320 RGB565 GPU texture (307 KB) for BOTH PiP and Fullscreen!
+     * AWTK GPU draw_type="scale" scales it smoothly to 480x320 or 1280x480 with zero extra heap. */
+    if (!st->stream_bm_pip) {
+#ifdef HOST_TEST
+        void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
+        void *mgr = host_image_mgr_get();
+        if (bm && mgr) host_image_mgr_add(mgr, "STRM", bm);
+#else
+        void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
+        void *mgr = OEM_MGR_GET();
+        if (bm && mgr) OEM_MGR_ADD(mgr, "STRM", bm);
+#endif
+        if (bm) {
+            uint8_t *px = *(uint8_t **)((uint8_t *)bm + 0x14);
+            if (px) cp_memset(px, 0, CP_PIP_W * CP_PIP_H * 2U);
             st->stream_bm_pip = bm;
         }
-        *out_name = "STRM";
-        *out_w = CP_PIP_W;
-        *out_h = CP_PIP_H;
-        return st->stream_bm_pip;
     }
-    if (!st->stream_bm_full) {
-#ifdef HOST_TEST
-        void *bm = host_bitmap_create_ex(w, h, w * 2U, CP_STREAM_FMT_RAW);
-        void *mgr = host_image_mgr_get();
-        if (bm && mgr) host_image_mgr_add(mgr, "STRF", bm);
-#else
-        void *bm = OEM_BM_CREATE(w, h, w * 2U, CP_STREAM_FMT_RAW);
-        void *mgr = OEM_MGR_GET();
-        if (bm && mgr) OEM_MGR_ADD(mgr, "STRF", bm);
-#endif
-        if (!bm) return (void *)0;
-        st->stream_bm_full = bm;
-        st->stream_full_w = w;
-        st->stream_full_h = h;
-    }
-    *out_name = "STRF";
-    *out_w = st->stream_full_w;
-    *out_h = st->stream_full_h;
-    return st->stream_bm_full;
+    if (out_w) *out_w = CP_PIP_W;
+    if (out_h) *out_h = CP_PIP_H;
+    return st->stream_bm_pip;
 }
 
 static void ui_process_video(cp_state_t *st, uint8_t fmt, const uint8_t *payload, uint32_t len) {
     if (len < 4U) return;
-    uint32_t fw = rd_le16(payload);
-    uint32_t fh = rd_le16(payload + 2);
-    const char *bname = "STRM";
     uint32_t bw = 0, bh = 0;
-    void *bm = ui_ensure_stream_bitmap(st, fw, fh, &bname, &bw, &bh);
+    void *bm = ui_ensure_stream_bitmap(st, &bw, &bh);
     if (!bm) return;
 
     /* Verified in ANALYSIS.md: AWTK bitmap pixel data pointer is @ bm + 0x14 */
@@ -638,9 +646,10 @@ static void ui_process_video(cp_state_t *st, uint8_t fmt, const uint8_t *payload
                                 (uint16_t *)pixels, bw, bh);
     }
     if (ok == 0) {
+        ui_mark_bitmap_dirty(bm);
         void *sw = ui_find_widget(st, 24U);
         if (sw) {
-            ui_set_img(sw, bname);
+            ui_set_img(sw, "STRM");
             ui_inval(sw);
         }
     }
@@ -808,6 +817,8 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
                 rect_buf[6] = (uint8_t)(rh & 0xFF); rect_buf[7] = (uint8_t)(rh >> 8);
             }
             ui_apply_geom(sw, rect_buf);
+            /* Always ensure "STRM" bitmap exists in image_manager BEFORE binding/showing! */
+            if (!ui_ensure_stream_bitmap(st, (uint32_t *)0, (uint32_t *)0)) return sw;
             ui_set_img(sw, "STRM");
             ui_set_vis(sw, 1);
             if (mode == 1U) {
@@ -871,6 +882,7 @@ static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_
     /* Payload: [u16 w][u16 h][Baseline JPEG bytes] */
     if (jdec_decode_rgb565(&st->jdec, payload + 4U, len - 4U,
                            (uint16_t *)pixels, CP_ALBUM_W, CP_ALBUM_H) == 0) {
+        ui_mark_bitmap_dirty(st->album_bm);
         void *aw = ui_find_widget(st, 28U);
         if (aw) {
             ui_set_img(aw, "ALBM");
@@ -910,14 +922,19 @@ void cp_ui_tick(void) {
         st->album_consumed_seq = aseq;
     }
 
-    /* 4. Consume latest ready video frame (double-buffered, zero tearing!) */
+    /* 4. Consume latest ready video frame (lock-free slot ownership prevents UDP overwrite race!) */
     uint32_t seq = st->vid_ready_seq;
     if (seq != st->vid_consumed_seq) {
-        BARRIER();
         uint32_t idx = st->vid_ready_idx & 1U;
-        cp_vid_slot_t *slot = st->vid_slot[idx];
-        if (slot) ui_process_video(st, slot->fmt, slot->data, slot->len);
-        st->vid_consumed_seq = seq;
+        st->vid_lock_idx = idx;
+        BARRIER();
+        if ((st->vid_ready_idx & 1U) == idx) {
+            cp_vid_slot_t *slot = st->vid_slot[idx];
+            if (slot) ui_process_video(st, slot->fmt, slot->data, slot->len);
+            st->vid_consumed_seq = seq;
+        }
+        BARRIER();
+        st->vid_lock_idx = 0xFFU;
     }
 }
 
@@ -983,6 +1000,7 @@ static void cp_publish_video(cp_state_t *st, uint8_t fmt, uint8_t flags,
                              uint16_t fid, const uint8_t *data, uint32_t len) {
     if (len < 4U || len > CP_VID_SLOT_SIZE) return;
     uint32_t widx = (st->vid_ready_idx ^ 1U) & 1U;
+    if (widx == st->vid_lock_idx) return; /* Consumer decoding this slot: never overwrite! */
     cp_vid_slot_t *slot = cp_ensure_vid_slot(st, widx);
     if (!slot) return;
     slot->fmt = fmt;
@@ -1022,6 +1040,7 @@ static void cp_handle_udp_packet(cp_state_t *st, const uint8_t *pkt, uint32_t le
     if ((uint32_t)off + plen > CP_VID_SLOT_SIZE) return;
 
     uint32_t widx = (st->vid_ready_idx ^ 1U) & 1U;
+    if (widx == st->vid_lock_idx) return; /* Consumer busy with this slot: drop stale packet safely */
     cp_vid_slot_t *slot = cp_ensure_vid_slot(st, widx);
     if (!slot) return;
 
@@ -1162,6 +1181,7 @@ static void cp_rev_task(void *param) {
     st->target_ip = CP_DEF_IP;
     st->target_port = CP_DEF_TCP_PORT;
     st->backoff_ms = CP_BACKOFF_MIN;
+    st->vid_lock_idx = 0xFFU;
 
     spsc_init(&st->ctrl_q, st->ctrl_buf, CP_CTRL_Q_SIZE);
     spsc_init(&st->leg_q, st->leg_buf, CP_LEG_Q_SIZE);

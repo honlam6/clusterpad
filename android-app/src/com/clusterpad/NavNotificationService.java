@@ -143,10 +143,14 @@ public class NavNotificationService extends NotificationListenerService {
                     ui.post(this::mediaTick);
                 } else if (UiStyle.KEY_LYRIC_FIVE.equals(key)
                         || UiStyle.KEY_LYRIC_FONT.equals(key)
-                        || UiStyle.KEY_LYRIC_OPACITY.equals(key)) {
+                        || UiStyle.KEY_LYRIC_OPACITY.equals(key)
+                        || UiStyle.KEY_SHOW_ALBUM.equals(key)) {
                     styleDirty = true;
                     lastShownKey = "";
-                    ui.post(this::mediaTick);
+                    ui.post(() -> {
+                        mediaTick();
+                        replayMediaMeta(this);
+                    });
                 } else if ("lyric_choice_ver".equals(key)) {
                     reloadChosenLyric();
                 } else if ("lyric_offset_ms".equals(key)) {
@@ -925,6 +929,7 @@ public class NavNotificationService extends NotificationListenerService {
         Object title = e.getCharSequence(Notification.EXTRA_TITLE);
         Object text = e.getCharSequence(Notification.EXTRA_TEXT);
         Object big = e.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        Object sub = e.getCharSequence(Notification.EXTRA_SUB_TEXT);
         if (title != null) sb.append(title);
         if (text != null && !text.toString().equals(String.valueOf(title))) {
             if (sb.length() > 0) sb.append(" ");
@@ -934,9 +939,50 @@ public class NavNotificationService extends NotificationListenerService {
             if (sb.length() > 0) sb.append(" ");
             sb.append(big);
         }
+        if (sub != null && !sub.toString().isEmpty() && !sb.toString().contains(sub.toString())) {
+            if (sb.length() > 0) sb.append(" ");
+            sb.append(sub);
+        }
+        // Extract text from custom RemoteViews when map apps (Amap Auto / Baidu) use custom nav notification layouts!
+        if (sb.length() < 4) {
+            String rv = extractRemoteViewsText(n.bigContentView != null ? n.bigContentView : n.contentView);
+            if (!rv.isEmpty()) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(rv);
+            }
+        }
         String msg = sb.toString().trim();
         if (msg.length() < 2) return;
         NavController.applyNotification(this, msg);
+    }
+
+    private String extractRemoteViewsText(android.widget.RemoteViews rv) {
+        if (rv == null) return "";
+        try {
+            android.view.View v = rv.apply(this, new android.widget.FrameLayout(this));
+            StringBuilder out = new StringBuilder();
+            collectViewTexts(v, out);
+            return out.toString().trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static void collectViewTexts(android.view.View v, StringBuilder out) {
+        if (v == null || out.length() > 240) return;
+        if (v instanceof android.widget.TextView) {
+            CharSequence cs = ((android.widget.TextView) v).getText();
+            if (cs != null) {
+                String t = cs.toString().trim();
+                if (!t.isEmpty() && t.length() <= 60 && !out.toString().contains(t)) {
+                    if (out.length() > 0) out.append(" ");
+                    out.append(t);
+                }
+            }
+        } else if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) collectViewTexts(vg.getChildAt(i), out);
+        }
     }
 
     @Override public void onNotificationRemoved(StatusBarNotification sbn) {
@@ -947,71 +993,171 @@ public class NavNotificationService extends NotificationListenerService {
 
     private static volatile int lastAlbumHash = 0;
     private static volatile android.graphics.Bitmap lastAlbumThumb = null;
+    private static volatile byte[] lastAlbumWrappedJpeg = null;
     private static volatile String lastSongTitle = "", lastSongArtist = "";
+    private final Map<String, byte[]> memArtCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, byte[]>(24, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+                    return size() > 24;
+                }
+            });
 
     public static android.graphics.Bitmap lastAlbumArtBitmap() { return lastAlbumThumb; }
     public static String lastSongTitle() { return lastSongTitle; }
     public static String lastSongArtist() { return lastSongArtist; }
 
+    /** Re-push current song title/artist/album artwork (called on reconnect or toggle change). */
+    public static void replayMediaMeta(Context ctx) {
+        if (ctx == null || !ReverseChannel.get().supportsV3()) return;
+        boolean show = UiStyle.showAlbum(ctx) && !lastSongTitle.isEmpty();
+        ThemeState.Profile prof = ThemeState.forName(ThemeState.effectiveTheme(ctx));
+        Protocol.Sender sender = Protocol.fromPrefs(ctx);
+        java.util.List<byte[]> f = new java.util.ArrayList<>(10);
+        f.add(Protocol.setVisible(Protocol.ID_ALBUM_ART, show));
+        f.add(Protocol.setVisible(Protocol.ID_ALBUM_FRAME, show));
+        f.add(Protocol.setVisible(Protocol.ID_SONG_TITLE, show));
+        f.add(Protocol.setVisible(Protocol.ID_SONG_ARTIST, show));
+        if (show) {
+            f.add(Protocol.setColor(Protocol.ID_SONG_TITLE, prof.lyricCur));
+            f.add(Protocol.setColor(Protocol.ID_SONG_ARTIST, prof.lyricOth));
+            f.add(Protocol.setText(Protocol.ID_SONG_TITLE, lastSongTitle));
+            f.add(Protocol.setText(Protocol.ID_SONG_ARTIST, lastSongArtist));
+            f.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, prof.albumFrame));
+            byte[] wrapped = lastAlbumWrappedJpeg;
+            if (wrapped != null) {
+                sender.sendAllForce(f);
+                sender.sendForce(Protocol.albumArt(wrapped));
+                return;
+            }
+            f.add(Protocol.setImage(Protocol.ID_ALBUM_ART, "AlbumDefault"));
+        }
+        sender.sendAllForce(f);
+    }
+
     /**
-     * Extract live album cover art from MediaMetadata (QQ Music / NetEase / Spotify / Apple Music / BT AVRCP),
-     * center-crop to 96x96 Baseline JPEG (~3 KB), and push to firmware v3.1 via subtype 23 ("ALBM")
-     * along with song title & artist labels.
+     * Extract live album cover art from:
+     *   1) Local MediaMetadata bitmap (ALBUM_ART / ART / DISPLAY_ICON)
+     *   2) MediaMetadata URI (ALBUM_ART_URI / ART_URI)
+     *   3) Automatic online NetEase / QQ Music / iTunes cover fetch (critical for BT AVRCP!)
+     * Center-crops to 96x96 Baseline JPEG (~3 KB) and pushes via subtype 23 ("ALBM") with
+     * GPU BITMAP_FLAG_CHANGED refresh. Respects user's independent show_album_art toggle!
      */
     private void pushSongMetaAndAlbumArt(MediaMetadata md, String song, String singer) {
-        if (!ReverseChannel.get().supportsV3()) return;
         lastSongTitle = song == null ? "" : song;
         lastSongArtist = singer == null ? "" : singer;
-        Protocol.Sender sender = Protocol.fromPrefs(this);
-        java.util.List<byte[]> metaFrames = new java.util.ArrayList<>(5);
-        ThemeState.Profile prof = ThemeState.forName(ThemeState.effectiveTheme(this));
-        metaFrames.add(Protocol.setColor(Protocol.ID_SONG_TITLE, prof.lyricCur));
-        metaFrames.add(Protocol.setColor(Protocol.ID_SONG_ARTIST, prof.lyricOth));
-        metaFrames.add(Protocol.setText(Protocol.ID_SONG_TITLE, lastSongTitle));
-        metaFrames.add(Protocol.setText(Protocol.ID_SONG_ARTIST, lastSongArtist));
-        metaFrames.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, prof.albumFrame));
+        final boolean show = UiStyle.showAlbum(this);
+        if (ReverseChannel.get().supportsV3()) {
+            Protocol.Sender sender = Protocol.fromPrefs(this);
+            ThemeState.Profile prof = ThemeState.forName(ThemeState.effectiveTheme(this));
+            java.util.List<byte[]> metaFrames = new java.util.ArrayList<>(10);
+            metaFrames.add(Protocol.setVisible(Protocol.ID_ALBUM_ART, show));
+            metaFrames.add(Protocol.setVisible(Protocol.ID_ALBUM_FRAME, show));
+            metaFrames.add(Protocol.setVisible(Protocol.ID_SONG_TITLE, show));
+            metaFrames.add(Protocol.setVisible(Protocol.ID_SONG_ARTIST, show));
+            if (show) {
+                metaFrames.add(Protocol.setColor(Protocol.ID_SONG_TITLE, prof.lyricCur));
+                metaFrames.add(Protocol.setColor(Protocol.ID_SONG_ARTIST, prof.lyricOth));
+                metaFrames.add(Protocol.setText(Protocol.ID_SONG_TITLE, lastSongTitle));
+                metaFrames.add(Protocol.setText(Protocol.ID_SONG_ARTIST, lastSongArtist));
+                metaFrames.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, prof.albumFrame));
+            }
+            sender.sendAllForce(metaFrames);
+        }
+        if (!show) return;
 
-        android.graphics.Bitmap art = null;
+        android.graphics.Bitmap localArt = null;
+        String artUri = null;
         try {
-            art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
-            if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
-            if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            localArt = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (localArt == null) localArt = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            if (localArt == null) localArt = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            artUri = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
+            if (artUri == null || artUri.isEmpty()) artUri = md.getString(MediaMetadata.METADATA_KEY_ART_URI);
         } catch (Throwable ignored) {}
 
-        if (art != null && !art.isRecycled() && art.getWidth() > 0 && art.getHeight() > 0) {
-            final android.graphics.Bitmap src = art;
-            lrcExec.submit(() -> {
-                try {
-                    int sw = src.getWidth(), sh = src.getHeight();
-                    int side = Math.min(sw, sh);
-                    int sx = (sw - side) / 2, sy = (sh - side) / 2;
-                    android.graphics.Bitmap sq = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.RGB_565);
-                    android.graphics.Canvas c = new android.graphics.Canvas(sq);
-                    android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
-                    c.drawBitmap(src, new android.graphics.Rect(sx, sy, sx + side, sy + side),
-                            new android.graphics.Rect(0, 0, 96, 96), pt);
-                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
-                    sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos);
-                    byte[] jb = bos.toByteArray();
-                    int h = java.util.Arrays.hashCode(jb);
-                    lastAlbumThumb = sq;
-                    if (h != lastAlbumHash && jb.length + 4 <= 16384) {
-                        lastAlbumHash = h;
-                        byte[] wrapped = VideoEncoderV3.wrapJpegFrame(96, 96, jb);
-                        if (wrapped != null) {
-                            Protocol.fromPrefs(getApplicationContext()).send(Protocol.albumArt(wrapped));
-                            slog("已推送实时专辑封面 (" + jb.length + " B): " + lastSongTitle);
-                        }
-                    }
-                } catch (Throwable t) {
-                    slog("专辑封面编码失败: " + t.getMessage());
+        final android.graphics.Bitmap fLocal = localArt;
+        final String fUri = artUri;
+        final String fKey = curKey;
+        final String fSong = lastSongTitle;
+        final String fSinger = lastSongArtist;
+
+        lrcExec.submit(() -> {
+            try {
+                // Fast path: in-memory cache hit
+                byte[] cached = memArtCache.get(fKey);
+                if (cached != null) {
+                    deliverAlbumJpeg(cached, fSong);
+                    return;
                 }
-            });
-        } else {
-            lastAlbumHash = 0;
-            lastAlbumThumb = null;
-            metaFrames.add(Protocol.setImage(Protocol.ID_ALBUM_ART, "AlbumDefault"));
-        }
-        sender.sendAll(metaFrames);
+                android.graphics.Bitmap src = fLocal;
+                boolean ownSrc = false;
+                if ((src == null || src.isRecycled()) && fUri != null && !fUri.isEmpty()) {
+                    try {
+                        if (fUri.startsWith("http")) {
+                            byte[] raw = LyricProviders.httpGetBytes(fUri, null, 512 * 1024);
+                            src = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                            ownSrc = (src != null);
+                        } else if (fUri.startsWith("content://") || fUri.startsWith("file://")) {
+                            try (InputStream is = getContentResolver().openInputStream(android.net.Uri.parse(fUri))) {
+                                if (is != null) {
+                                    src = android.graphics.BitmapFactory.decodeStream(is);
+                                    ownSrc = (src != null);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                // Online album cover lookup (NetEase / QQ / iTunes) for Bluetooth AVRCP tracks!
+                if ((src == null || src.isRecycled()) && !isVideoMode && !fSong.isEmpty()) {
+                    String url = LyricProviders.fetchAlbumCoverUrl(fSong, fSinger);
+                    if (url != null) {
+                        try {
+                            byte[] raw = LyricProviders.httpGetBytes(url, null, 512 * 1024);
+                            src = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                            ownSrc = (src != null);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                if (src == null || src.isRecycled() || src.getWidth() <= 0 || src.getHeight() <= 0) {
+                    lastAlbumHash = 0;
+                    lastAlbumThumb = null;
+                    lastAlbumWrappedJpeg = null;
+                    if (ReverseChannel.get().supportsV3()) {
+                        Protocol.fromPrefs(getApplicationContext())
+                                .sendForce(Protocol.setImage(Protocol.ID_ALBUM_ART, "AlbumDefault"));
+                    }
+                    return;
+                }
+                int sw = src.getWidth(), sh = src.getHeight();
+                int side = Math.min(sw, sh);
+                int sx = (sw - side) / 2, sy = (sh - side) / 2;
+                android.graphics.Bitmap sq = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.RGB_565);
+                android.graphics.Canvas c = new android.graphics.Canvas(sq);
+                android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+                c.drawBitmap(src, new android.graphics.Rect(sx, sy, sx + side, sy + side),
+                        new android.graphics.Rect(0, 0, 96, 96), pt);
+                if (ownSrc) src.recycle();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
+                sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos);
+                byte[] jb = bos.toByteArray();
+                lastAlbumThumb = sq;
+                byte[] wrapped = VideoEncoderV3.wrapJpegFrame(96, 96, jb);
+                if (wrapped != null && wrapped.length <= 16384) {
+                    memArtCache.put(fKey, wrapped);
+                    if (fKey.equals(curKey)) deliverAlbumJpeg(wrapped, fSong);
+                }
+            } catch (Throwable t) {
+                slog("专辑封面处理失败: " + t.getMessage());
+            }
+        });
+    }
+
+    private void deliverAlbumJpeg(byte[] wrapped, String title) {
+        lastAlbumWrappedJpeg = wrapped;
+        int h = java.util.Arrays.hashCode(wrapped);
+        if (!ReverseChannel.get().supportsV3()) return;
+        lastAlbumHash = h;
+        Protocol.fromPrefs(getApplicationContext()).sendForce(Protocol.albumArt(wrapped));
+        slog("已推送实时专辑封面 (" + wrapped.length + " B): " + title);
     }
 }

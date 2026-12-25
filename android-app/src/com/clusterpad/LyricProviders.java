@@ -351,6 +351,91 @@ public class LyricProviders {
         return r;
     }
 
+    /** Fetch official square album cover URL (NetEase -> QQ Music -> iTunes) for tracks without local BT AVRCP artwork. */
+    public static String fetchAlbumCoverUrl(String title, String artist) {
+        String clean = cleanSongTitle(title);
+        if (clean.isEmpty()) return null;
+        String bare = stripParen(clean);
+        // 1. NetEase Cloud Music
+        try {
+            String q = URLEncoder.encode((bare + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
+            JSONObject sr = new JSONObject(httpGet("https://music.163.com/api/search/get/web?s=" + q + "&type=1&limit=5", "https://music.163.com/"));
+            JSONObject res = sr.optJSONObject("result");
+            JSONArray songs = res != null ? res.optJSONArray("songs") : null;
+            if (songs != null) {
+                for (int i = 0; i < songs.length(); i++) {
+                    JSONObject so = songs.optJSONObject(i);
+                    if (so == null) continue;
+                    JSONObject alb = so.optJSONObject("album");
+                    if (alb == null) alb = so.optJSONObject("al");
+                    String pic = alb == null ? "" : alb.optString("picUrl", "");
+                    if (!pic.isEmpty() && pic.startsWith("http")) {
+                        return pic.replace("http://", "https://") + "?param=160y160";
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        // 2. QQ Music album mid -> gtimg 150x150 jpg
+        try {
+            String q = URLEncoder.encode((bare + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
+            String resp = httpGet("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=5&w=" + q + "&cr=1&g_tk=5381", "https://y.qq.com/");
+            JSONObject root = new JSONObject(jsonBody(resp));
+            JSONObject data = root.optJSONObject("data");
+            JSONObject songObj = data != null ? data.optJSONObject("song") : null;
+            JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject so = list.optJSONObject(i);
+                    if (so == null) continue;
+                    String amid = so.optString("albummid", "");
+                    if (amid.isEmpty()) {
+                        JSONObject alb = so.optJSONObject("album");
+                        if (alb != null) amid = alb.optString("mid", "");
+                    }
+                    if (!amid.isEmpty()) {
+                        return "https://y.gtimg.cn/music/photo_new/T002R150x150M000" + amid + ".jpg";
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        // 3. iTunes Search API fallback
+        try {
+            String q = URLEncoder.encode((bare + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
+            JSONObject root = new JSONObject(httpGet("https://itunes.apple.com/search?term=" + q + "&media=music&limit=3", null));
+            JSONArray results = root.optJSONArray("results");
+            if (results != null && results.length() > 0) {
+                String art = results.getJSONObject(0).optString("artworkUrl100", "");
+                if (!art.isEmpty()) return art;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    public static byte[] httpGetBytes(String url, String referer, int maxBytes) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(2500);
+        c.setReadTimeout(3500);
+        c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 9) ClusterPad");
+        if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
+        try {
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code);
+            try (InputStream is = c.getInputStream()) {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(8192);
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    if (bos.size() + n > maxBytes) break;
+                    bos.write(buf, 0, n);
+                }
+                return bos.toByteArray();
+            }
+        } finally {
+            c.disconnect();
+        }
+    }
+
     public static String httpGet(String url, String referer) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(2500);

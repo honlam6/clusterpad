@@ -169,7 +169,7 @@ def build_ui(fw):
         raise ValueError("base firmware already contains custom overlay widgets")
     before = len(list(repack.walk(root)))
 
-    # Align stock car-light sprites to the custom 30-layer car model
+    # Align stock car-light sprites pixel-exact to the custom 30-layer yellow SUV model
     light_shifts = {
         "NomCarBrakeL": (0, 10),
         "NomCarBrakeR": (2, 10),
@@ -178,12 +178,12 @@ def build_ui(fw):
         "NomCarPositionL_DoorOpen": (-3, 14),
         "NomCarPositionR_DoorOpen": (0, 14),
         "NomCarPositionM_DoorOpen": (0, 14),
-        "NomCarTurnLeft": (-2, 11),
+        "NomCarTurnLeft": (-4, 11),
         "NomCarTurnLeft_DoorOpen": (-2, 11),
-        "NomCarTurnRight_FCRC": (2, 11),
-        "NomCarTurnRight_FCRO": (1, 11),
-        "NomCarTurnRight_FORC": (1, 11),
-        "NomCarTurnRight_FORO": (1, 11),
+        "NomCarTurnRight_FCRC": (4, 11),
+        "NomCarTurnRight_FCRO": (2, 11),
+        "NomCarTurnRight_FORC": (2, 11),
+        "NomCarTurnRight_FORO": (2, 11),
         "NomCarHighBeam": (0, -6),
     }
     for n in repack.walk(root):
@@ -192,15 +192,13 @@ def build_ui(fw):
             n.x += sh[0]
             n.y += sh[1]
 
-    # 1. Top-left merged date alongside OEM time_info (54, 14, 71x28) -> zero bottom popup collision!
-    date = label("custom_date", 136, 16, 260, 28, "", 19, "#C7D7EA", "left")
+    # 1. Restore beloved original bottom-center date right below the car model (28px, centered, white in dark / black in day)
+    date = label("custom_date", 480, 440, 320, 34, "", 28, "#FFFFFF", "center")
     date.props = [(k, "false" if k == "visible" else v) for k, v in date.props]
 
-    # 2. Default Layout Preset 1 ("天幕均衡 · 零遮挡"):
-    #    Sleek frosted glass nav banner in the open center sky (426, 94, 428x74).
-    #    100% preserves OEM left-wing tire pressure / power / energy flow subpages
-    #    AND right-wing big speedometer! Users can also 1-tap switch among 4 layout
-    #    presets in ClusterPad App at runtime (zero reflash needed!).
+    # 2. Default Layout ("极简全景 · 零遮挡"):
+    #    Atmospheric frosted glass nav pill in the open center sky (426, 94, 428x74),
+    #    100% preserving OEM left-wing tire pressure / power / energy flow AND clean bare right speedometer!
     nav_children = [
         mk("image", 0, 0, 428, 74, {
             "name": "custom_nav_bg",
@@ -214,47 +212,52 @@ def build_ui(fw):
             "draw_type": "scale",
             "image": "NavTurn_Straight",
         }),
-        label("custom_nav_turn", 80, 10, 114, 34, "", 27, "#F4F8FF", "left"),
-        label("custom_nav_road", 198, 12, 214, 30, "", 20, "#D2E2F7", "left"),
-        label("custom_nav_remain", 80, 46, 208, 22, "", 15, "#9FB6D4", "left"),
-        label("custom_nav_eta", 292, 46, 120, 22, "", 15, "#7E9AB8", "right"),
+        label("custom_nav_turn", 80, 10, 114, 34, "", 27, "#FFFFFF", "left"),
+        label("custom_nav_road", 198, 12, 214, 30, "", 20, "#DCE9F9", "left"),
+        label("custom_nav_remain", 80, 46, 208, 22, "", 16, "#A6BDD8", "left"),
+        label("custom_nav_eta", 292, 46, 120, 22, "", 16, "#88A4C4", "right"),
     ]
     nav_card = mk("view", 426, 94, 428, 74, {
         "name": "custom_nav_card",
         "visible": "false",
     }, nav_children)
 
-    # 3. Serene center-stage music + cinema lyrics (380, 174, 520x144)
-    #    Includes live 96x96 decoded album cover art + rounded glass bezel + song title + artist!
-    lyric_2b = label("custom_lyric_2b", 4, 72, 512, 42, "", 25, "#FFFFFF", "center")
+    # 3. Center-stage cinema lyrics + optional live album cover art & song/artist (360, 168, 560x168)
+    #    Crisp large default fonts (32px main lyric, 20px side lines, 22px title, 16px artist)
+    #    Album/title/artist default hidden until enabled so there's zero unwanted icon when toggled off!
+    lyric_2b = label("custom_lyric_2b", 4, 88, 552, 46, "", 32, "#FFFFFF", "center")
     lyric_2b.props = [(k, "false" if k == "visible" else v) for k, v in lyric_2b.props]
-    lyric_4 = label("custom_lyric_4", 10, 48, 500, 18, "", 12, "#546B88", "center")
+    lyric_4 = label("custom_lyric_4", 10, 46, 540, 20, "", 14, "#6E85A3", "center")
     lyric_4.props = [(k, "false" if k == "visible" else v) for k, v in lyric_4.props]
-    lyric_5 = label("custom_lyric_5", 10, 134, 500, 18, "", 12, "#546B88", "center")
+    lyric_5 = label("custom_lyric_5", 10, 150, 540, 20, "", 14, "#6E85A3", "center")
     lyric_5.props = [(k, "false" if k == "visible" else v) for k, v in lyric_5.props]
+    song_title = label("custom_song_title", 204, 4, 286, 28, "", 22, "#FFFFFF", "left")
+    song_title.props = [(k, "false" if k == "visible" else v) for k, v in song_title.props]
+    song_artist = label("custom_song_artist", 204, 34, 286, 22, "", 16, "#A8BED8", "left")
+    song_artist.props = [(k, "false" if k == "visible" else v) for k, v in song_artist.props]
     lyric_children = [
-        mk("image", 140, 2, 46, 46, {
+        mk("image", 138, 2, 54, 54, {
             "name": "custom_album_art",
-            "visible": "true",
+            "visible": "false",
             "draw_type": "scale",
             "image": "AlbumDefault",
         }),
-        mk("image", 140, 2, 46, 46, {
+        mk("image", 138, 2, 54, 54, {
             "name": "custom_album_frame",
-            "visible": "true",
+            "visible": "false",
             "draw_type": "scale",
             "image": "AlbumFrame_Night",
         }),
-        label("custom_song_title", 196, 4, 240, 24, "", 17, "#F4F8FF", "left"),
-        label("custom_song_artist", 196, 28, 240, 18, "", 13, "#96B0CE", "left"),
+        song_title,
+        song_artist,
         lyric_4,
-        label("custom_lyric_1", 10, 52, 500, 22, "", 15, "#7A94B5", "center"),
+        label("custom_lyric_1", 10, 62, 540, 26, "", 20, "#9AB2CE", "center"),
         lyric_2b,
-        label("custom_lyric_2", 4, 76, 512, 38, "", 25, "#FFFFFF", "center"),
-        label("custom_lyric_3", 10, 116, 500, 22, "", 15, "#7A94B5", "center"),
+        label("custom_lyric_2", 4, 92, 552, 44, "", 32, "#FFFFFF", "center"),
+        label("custom_lyric_3", 10, 140, 540, 26, "", 20, "#9AB2CE", "center"),
         lyric_5,
     ]
-    lyric_box = mk("view", 380, 174, 520, 144, {
+    lyric_box = mk("view", 360, 168, 560, 168, {
         "name": "custom_lyric_box",
         "visible": "false",
     }, lyric_children)
@@ -372,10 +375,10 @@ def apply_assets(fw, full):
         if os.path.exists(p):
             n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
 
-    # 3. 16 drive-mode badges (v3 glowing pills)
-    dm_dir = os.path.join(V3_DIR, "drive_modes")
+    # 3. 16 drive-mode badges — ALWAYS preserve user's custom anime/star/mushroom/flame badges!
+    dm_dir = os.path.join(ASSETS_DIR, "drive_modes")
     if not os.path.isdir(dm_dir):
-        dm_dir = os.path.join(ASSETS_DIR, "drive_modes")
+        dm_dir = os.path.join(V3_DIR, "drive_modes")
     for fn in sorted(f for f in os.listdir(dm_dir) if f.endswith(".png")):
         n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(dm_dir, fn))
 

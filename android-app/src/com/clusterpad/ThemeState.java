@@ -56,21 +56,21 @@ public class ThemeState {
 
     public static final Profile DAY = new Profile(
             "day", "Bg_2", "NavCardBg_Day", "PillBg_Day", "MapMask_Day", "AlbumFrame_Day",
-            "#F5FAFF", "#3B82F6", "#253A52",
+            "#F5FAFF", "#3B82F6", "#000000",
             "#0B1522", "#1F2F45", "#4D627D", "#5E7490",
-            "#0B1626", "#4E637A", "#0E9F6E", "#1D68D8");
+            "#000000", "#3E526A", "#0E9F6E", "#1D68D8");
 
     public static final Profile NIGHT = new Profile(
             "night", "Bg_1", "NavCardBg_Night", "PillBg_Night", "MapMask_Night", "AlbumFrame_Night",
-            "#0D182E", "#4CA8FF", "#C5D8EE",
-            "#F4F8FF", "#D8E7FA", "#A7BEDA", "#87A4C4",
-            "#FFFFFF", "#8CA5C4", "#3CE69A", "#7CC8FF");
+            "#0D182E", "#4CA8FF", "#FFFFFF",
+            "#FFFFFF", "#DCE9F9", "#A6BDD8", "#88A4C4",
+            "#FFFFFF", "#9AB2CE", "#3CE69A", "#7CC8FF");
 
     public static final Profile PURPLE = new Profile(
             "purple", "CustomBg2", "NavCardBg_Purple", "PillBg_Purple", "MapMask_Night", "AlbumFrame_Night",
-            "#180F30", "#A85CFF", "#D8C6F2",
-            "#F7F0FF", "#DECFF5", "#B59EDB", "#9A80C4",
-            "#FFFFFF", "#A794C8", "#4AE8A8", "#C89CFF");
+            "#180F30", "#A85CFF", "#FFFFFF",
+            "#FFFFFF", "#E3D6FA", "#B8A2DE", "#9E84C8",
+            "#FFFFFF", "#B29ED4", "#4AE8A8", "#C89CFF");
 
     public static Profile forName(String name) {
         if ("day".equals(name)) return DAY;
@@ -175,7 +175,7 @@ public class ThemeState {
     public static String todayLabel() {
         Calendar c = Calendar.getInstance();
         String[] wd = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
-        return "·  " + (c.get(Calendar.MONTH) + 1) + "月" + c.get(Calendar.DAY_OF_MONTH) + "日 "
+        return (c.get(Calendar.MONTH) + 1) + "月" + c.get(Calendar.DAY_OF_MONTH) + "日 "
                 + wd[c.get(Calendar.DAY_OF_WEEK) - 1];
     }
 }

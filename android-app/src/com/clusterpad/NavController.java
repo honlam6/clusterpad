@@ -739,8 +739,13 @@ public class NavController {
         ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
         List<byte[]> f = new ArrayList<>();
         f.addAll(UiStyle.navStyleFrames(ctx));
-        f.add(Protocol.setBgColor(Protocol.ID_NAV_CARD, p.cardBg));
-        f.add(Protocol.setBorderColor(Protocol.ID_NAV_CARD, p.cardBorder));
+        if (ReverseChannel.get().supportsV3()) {
+            // v3.x uses translucent atmospheric glass PNG (custom_nav_bg) — NEVER paint opaque box/border!
+            f.add(Protocol.setImage(Protocol.ID_NAV_BG, p.navBg));
+        } else {
+            f.add(Protocol.setBgColor(Protocol.ID_NAV_CARD, p.cardBg));
+            f.add(Protocol.setBorderColor(Protocol.ID_NAV_CARD, p.cardBorder));
+        }
         f.add(Protocol.setColor(Protocol.ID_NAV_TURN, p.turn));
         f.add(Protocol.setColor(Protocol.ID_NAV_ROAD, p.road));
         f.add(Protocol.setColor(Protocol.ID_NAV_REMAIN, p.remain));
@@ -761,6 +766,83 @@ public class NavController {
         } else {
             Protocol.fromPrefs(ctx).sendAll(f);
         }
+    }
+
+    /** Parse Amap Auto 9.x JsonProtocolService AIDL payloads (bypasses Wuling protected-broadcast!). */
+    public static void handleAmapJson(Context ctx, String rawJson) {
+        if (ctx == null || rawJson == null || rawJson.trim().isEmpty()) return;
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
+        try {
+            JSONObject root = new JSONObject(rawJson);
+            int pid = root.optInt("protocolId", root.optInt("KEY_TYPE", -1));
+            JSONObject data = root.optJSONObject("data");
+            if (data == null) data = root;
+
+            if (pid == 30400 || pid == 10019) {
+                int st = data.optInt("state", data.optInt("EXTRA_STATE", data.optInt("naviState", -1)));
+                if (st == 9 || st == 25 || st == 0) {
+                    clearSource(ctx, SRC_AMAP, "AIDL navi ended state=" + st);
+                }
+                return;
+            }
+            String lightsRaw = data.optString("lightsData", data.optString("trafficLightInfos", ""));
+            if (!lightsRaw.isEmpty()) {
+                List<TrafficLights.DirLight> lights = TrafficLights.parse(lightsRaw);
+                if (!lights.isEmpty()) DynInfo.updateTraffic(ctx, lights);
+            }
+            int limit = data.optInt("limitedSpeed", data.optInt("LIMITED_SPEED", data.optInt("cameraSpeed", 0)));
+            int curSpd = data.optInt("curSpeed", data.optInt("CUR_SPEED", -1));
+            if (limit > 0 || curSpd > 0) DynInfo.updateSpeed(ctx, limit, curSpd);
+
+            String nextRoad = firstNonEmpty(data, "nextRoadName", "NEXT_ROAD_NAME", "nextRouteName", "curRoadName", "CUR_ROAD_NAME");
+            int icon = firstInt(data, -1, "icon", "ICON", "maneuverIcon", "newIcon", "NEW_ICON");
+            int segDis = firstInt(data, -1, "segRemainDis", "SEG_REMAIN_DIS", "distanceNextRoad", "nextDis");
+            int routeDis = firstInt(data, -1, "routeRemainDis", "ROUTE_REMAIN_DIS", "remainDist");
+            int routeTime = firstInt(data, -1, "routeRemainTime", "ROUTE_REMAIN_TIME", "remainTime");
+            String etaText = firstNonEmpty(data, "etaText", "ETA_TEXT", "eta");
+            if (segDis < 0 && routeDis < 0 && nextRoad.isEmpty() && icon < 0) return;
+
+            long now = SystemClock.elapsedRealtime();
+            boolean show = acceptSource(SRC_AMAP, now);
+            lastStructuredNavAt = now;
+            if (!show) return;
+
+            String iconRes = iconName(icon, segDis, nextRoad);
+            String turn = segDis >= 0 ? fmtDist(segDis) : "";
+            String remain = "";
+            if (routeDis >= 0) remain = "剩" + compactDist(routeDis);
+            if (routeTime >= 0) remain += (remain.isEmpty() ? "" : "·") + compactDuration(routeTime);
+            String eta = formatEta(etaText, routeTime);
+            pushNavCard(ctx, iconRes, turn, nextRoad, remain, eta);
+            cardVisible = true;
+            String logKey = "AMAP_AIDL|" + icon + "|" + segDis + "|" + nextRoad + "|" + remain;
+            if (!logKey.equals(lastLogKey)) {
+                lastLogKey = logKey;
+                AppLog.log(ctx, "NAV", "高德AIDL icon=" + iconRes + " turn=" + turn + " road=" + nextRoad + " remain=" + remain);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String firstNonEmpty(JSONObject o, String... keys) {
+        for (String k : keys) {
+            if (!o.has(k) || o.isNull(k)) continue;
+            String v = o.optString(k, "").trim();
+            if (!v.isEmpty() && !"null".equalsIgnoreCase(v)) return v;
+        }
+        return "";
+    }
+
+    private static int firstInt(JSONObject o, int def, String... keys) {
+        for (String k : keys) {
+            if (!o.has(k) || o.isNull(k)) continue;
+            Object v = o.opt(k);
+            if (v instanceof Number) return ((Number) v).intValue();
+            if (v instanceof String) {
+                try { return Integer.parseInt(((String) v).trim()); } catch (Exception ignored) {}
+            }
+        }
+        return def;
     }
 
     private static String inferIconFromText(String s) {
@@ -805,6 +887,7 @@ public class NavController {
         if (now - lastAmapProbeAt < 20_000L) return;
         lastAmapProbeAt = now;
         try {
+            AmapJsonAidlBridge.get().requestGuideSnapshot();
             Intent req = new Intent("AUTONAVI_STANDARD_BROADCAST_RECV");
             req.putExtra("KEY_TYPE", 10064);
             req.putExtra("SOURCE_APP", "ClusterPad");
@@ -846,6 +929,7 @@ public class NavController {
         sb.append("最近通知: ").append(lastNotification.isEmpty() ? "(无)" : lastNotification).append('\n');
         sb.append("最近解析: ").append(lastLogKey.isEmpty() ? "(无)" : lastLogKey).append('\n');
         sb.append("psmap AIDL: ").append(PsmapAidlBridge.statusLine()).append('\n');
+        sb.append("高德 AIDL: ").append(AmapJsonAidlBridge.statusLine()).append('\n');
         sb.append("无障碍: ").append(NavAccessibilityService.statusLine()).append('\n');
         sb.append("通知监听: ").append(NavNotificationService.isListenerConnected() ? "已连接" : "未连接").append('\n');
         ReverseChannel rev = ReverseChannel.get();

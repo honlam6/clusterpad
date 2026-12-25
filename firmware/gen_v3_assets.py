@@ -106,298 +106,201 @@ def make_wallpapers():
     save_rgba(Image.fromarray(np.clip(pur, 0, 255).astype(np.uint8), "RGB"), os.path.join(OUT, "CustomBg2.png"))
 
 
-# ------------------------------------------------------ Noise-Reduced OEM Adornments
+# ------------------------------------------------------ Noise-Reduced OEM Adornments (v3.2 Zero-Clutter)
 def make_adornments():
-    # 1. Left wing (388x454 @ x=56, y=26): ultra-clean transparent wing so custom wallpaper castles/artwork shine!
-    for idx, is_day in (("1", False), ("2", True)):
-        W, H = 388, 454
-        im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        save_rgba(im, os.path.join(OUT, f"BgDrivingAdorn_L{idx}.png"))
+    # 1. Left wing (388x454 @ x=56, y=26): 100% transparent so custom castle wallpaper & OEM tire pressure breathe!
+    for idx in ("1", "2"):
+        save_rgba(Image.new("RGBA", (388, 454), (0, 0, 0, 0)),
+                  os.path.join(OUT, f"BgDrivingAdorn_L{idx}.png"))
 
-    # 2. Right wing (388x454 @ x=836, y=26): ultra-delicate luminous speedometer halo (transparent center, zero diamond clutter!)
-    for idx, is_day in (("1", False), ("2", True)):
-        S = 2
-        W, H = 388, 454
-        im = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        dr = ImageDraw.Draw(im)
-        cx, cy = 194 * S, 250 * S
-        r_out = 132 * S
+    # 2. Right wing (388x454 @ x=836, y=26): 100% transparent — ZERO circle around speedometer!
+    for idx in ("1", "2"):
+        save_rgba(Image.new("RGBA", (388, 454), (0, 0, 0, 0)),
+                  os.path.join(OUT, f"BgDrivingAdorn_R{idx}.png"))
 
-        ring_soft = (46, 116, 210, 32) if is_day else (72, 182, 255, 38)
-        ring_main = (38, 108, 206, 86) if is_day else (126, 214, 255, 118)
-        tick_col  = (58, 114, 186, 62) if is_day else (150, 216, 255, 72)
-
-        dr.arc([cx - r_out, cy - r_out, cx + r_out, cy + r_out], start=142, end=398, fill=ring_soft, width=6 * S)
-        dr.arc([cx - r_out, cy - r_out, cx + r_out, cy + r_out], start=148, end=392, fill=ring_main, width=2 * S)
-        for deg in range(150, 391, 15):
-            rad = math.radians(deg)
-            major = ((deg - 150) % 60 == 0)
-            r0 = (126 if major else 129) * S
-            r1 = 135 * S
-            x0, y0 = cx + math.cos(rad) * r0, cy + math.sin(rad) * r0
-            x1, y1 = cx + math.cos(rad) * r1, cy + math.sin(rad) * r1
-            dr.line([(x0, y0), (x1, y1)], fill=ring_main if major else tick_col, width=(2 if major else 1) * S)
-
-        glow = im.filter(ImageFilter.GaussianBlur(5.0))
-        glow.putalpha(glow.getchannel("A").point(lambda a: int(a * 0.38)))
-        comp = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        comp.alpha_composite(glow)
-        comp.alpha_composite(im)
-        save_rgba(comp.resize((W, H), Image.LANCZOS), os.path.join(OUT, f"BgDrivingAdorn_R{idx}.png"))
-
-    # 3. Bottom dock (1280x76 @ 0, 400): sleek frosted gradient bar + 1px specular horizon edge
+    # 3. Bottom dock (1280x76 @ 0, 400): ZERO horizontal line! Pure invisible-edge soft vignette fade at bottom edge.
     for idx, is_day in (("1", False), ("2", True)):
         W, H = 1280, 76
-        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-        t = np.clip((yy - 16.0) / float(H - 16), 0.0, 1.0)
+        yy, _ = np.mgrid[0:H, 0:W].astype(np.float32)
+        # Smoothstep starting at y=28 (alpha=0, slope=0 -> completely invisible boundary, zero line!)
+        t = np.clip((yy - 28.0) / float(H - 28), 0.0, 1.0)
+        s = t * t * (3.0 - 2.0 * t)
         arr = np.zeros((H, W, 4), dtype=np.float32)
         if is_day:
-            arr[..., 0] = 235; arr[..., 1] = 242; arr[..., 2] = 250
-            arr[..., 3] = (t ** 1.15) * 165.0
-            line_col = np.array([120, 154, 196, 110], np.float32)
+            arr[..., 0] = 242; arr[..., 1] = 247; arr[..., 2] = 252
+            arr[..., 3] = s * 105.0
         else:
-            arr[..., 0] = 6; arr[..., 1] = 12; arr[..., 2] = 24
-            arr[..., 3] = (t ** 1.1) * 195.0
-            line_col = np.array([105, 185, 255, 95], np.float32)
-        # 1px fading horizon hairline at y=24
-        nx = (np.arange(W, dtype=np.float32) / float(W - 1)) * 2.0 - 1.0
-        fade = np.clip(1.0 - (nx ** 2) * 0.85, 0.0, 1.0)
-        arr[24, :, :3] = line_col[:3]
-        arr[24, :, 3] = np.maximum(arr[24, :, 3], line_col[3] * fade)
+            arr[..., 0] = 4; arr[..., 1] = 8; arr[..., 2] = 16
+            arr[..., 3] = s * 145.0
         save_rgba(Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA"),
                   os.path.join(OUT, f"BgDrivingAdorn_B{idx}.png"))
 
-    # 4. Center Perspective Lane (360x277 inside radar_D): ultra-delicate luminous rails + subtle car shadow
-    #    Zero milky fill so custom horizon/sunset/aurora wallpaper remains crystal clear!
+    # 4. Center Perspective Lane (360x277 inside radar_D): ZERO garish cyan rails!
+    #    Only a realistic soft ambient contact shadow underneath the car so the wallpaper stays 100% pure.
     for idx, is_day in (("1", False), ("2", True)):
         W, H = 360, 277
         S = 2
-        top_l, top_r = 126 * S, 234 * S
-        bot_l, bot_r = 22 * S, 338 * S
-        top_y, bot_y = 66 * S, H * S
-
-        yy, xx = np.mgrid[0:H * S, 0:W * S].astype(np.float32)
-        vt = np.clip((yy - top_y) / max(1.0, float(bot_y - top_y)), 0.0, 1.0)
-
-        rails = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        rdr = ImageDraw.Draw(rails)
-        rail_col = (64, 146, 240, 140) if is_day else (98, 206, 255, 175)
-        core_col = (255, 255, 255, 130)
-        rdr.line([(top_l, top_y), (bot_l, bot_y)], fill=rail_col, width=3 * S)
-        rdr.line([(top_r, top_y), (bot_r, bot_y)], fill=rail_col, width=3 * S)
-        rdr.line([(top_l, top_y), (bot_l, bot_y)], fill=core_col, width=1 * S)
-        rdr.line([(top_r, top_y), (bot_r, bot_y)], fill=core_col, width=1 * S)
-
-        r_arr = np.asarray(rails, dtype=np.float32)
-        r_arr[..., 3] *= np.clip((vt / 0.42), 0.0, 1.0) * (1.0 - 0.30 * np.clip((vt - 0.78) / 0.22, 0.0, 1.0))
-        rails_faded = Image.fromarray(np.clip(r_arr, 0, 255).astype(np.uint8), "RGBA")
-        rails_glow = rails_faded.filter(ImageFilter.GaussianBlur(4.0))
-
-        sh = _radial(H * S, W * S, 180 * S, 202 * S, 54 * S, 36 * S, 2.2)
+        sh = _radial(H * S, W * S, 180 * S, 206 * S, 54 * S, 32 * S, 2.3)
         sh_arr = np.zeros((H * S, W * S, 4), dtype=np.float32)
-        sh_arr[..., 0] = 4; sh_arr[..., 1] = 10; sh_arr[..., 2] = 22
-        sh_arr[..., 3] = sh * (78.0 if is_day else 125.0)
+        sh_arr[..., 0] = 4; sh_arr[..., 1] = 8; sh_arr[..., 2] = 16
+        sh_arr[..., 3] = sh * (68.0 if is_day else 115.0)
         sh_im = Image.fromarray(np.clip(sh_arr, 0, 255).astype(np.uint8), "RGBA")
-
-        comp = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        comp.alpha_composite(rails_glow)
-        comp.alpha_composite(rails_faded)
-        comp.alpha_composite(sh_im)
-        save_rgba(comp.resize((W, H), Image.LANCZOS), os.path.join(OUT, f"DrivingBg_Lane{idx}.png"))
+        save_rgba(sh_im.resize((W, H), Image.LANCZOS), os.path.join(OUT, f"DrivingBg_Lane{idx}.png"))
 
 
-# ---------------------------------------------------------- Glassmorphic v3 Overlays
-def make_glass_card(W, H, radius, bg_rgba, border_rgba, top_hi_rgba, accent_rgba, divider_y=None):
+# ---------------------------------------------------------- Atmospheric Borderless Glass Overlays (v3.2)
+def make_glass_card(W, H, radius, bg_rgba, border_rgba, top_hi_rgba, accent_rgba=None, divider_y=None):
     S = 2
     img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    # Soft drop shadow inset
-    pad = 6 * S
-    box = [pad, pad - 2 * S, W * S - pad, H * S - pad - 2 * S]
+    pad = 4 * S
+    box = [pad, pad - S, W * S - pad, H * S - pad - S]
+    # Soft ambient elevation shadow (floats organically over wallpaper with generous inner breathing room)
     sh = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    ImageDraw.Draw(sh).rounded_rectangle([pad, pad + 3 * S, W * S - pad, H * S - pad + 2 * S],
-                                         radius=radius * S, fill=(0, 6, 18, 120))
-    sh = sh.filter(ImageFilter.GaussianBlur(5 * S))
+    ImageDraw.Draw(sh).rounded_rectangle([pad + S, pad + 2 * S, W * S - pad - S, H * S - pad + S],
+                                         radius=radius * S, fill=(0, 4, 12, 82))
+    sh = sh.filter(ImageFilter.GaussianBlur(4 * S))
     img.alpha_composite(sh)
 
-    # Translucent frosted body with subtle top-to-bottom vertical sheen
-    card = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
+    # Translucent smoked/pearl atmospheric glass body
     mask = Image.new("L", (W * S, H * S), 0)
     ImageDraw.Draw(mask).rounded_rectangle(box, radius=radius * S, fill=255)
-    yy, xx = np.mgrid[0:H * S, 0:W * S].astype(np.float32)
+    yy, _ = np.mgrid[0:H * S, 0:W * S].astype(np.float32)
     t = np.clip((yy - box[1]) / max(1.0, float(box[3] - box[1])), 0.0, 1.0)
     c_arr = np.zeros((H * S, W * S, 4), dtype=np.float32)
-    c_arr[..., 0] = bg_rgba[0] + (1.0 - t) * 14.0
-    c_arr[..., 1] = bg_rgba[1] + (1.0 - t) * 18.0
-    c_arr[..., 2] = bg_rgba[2] + (1.0 - t) * 24.0
+    c_arr[..., 0] = bg_rgba[0] + (1.0 - t) * 10.0
+    c_arr[..., 1] = bg_rgba[1] + (1.0 - t) * 12.0
+    c_arr[..., 2] = bg_rgba[2] + (1.0 - t) * 16.0
     c_arr[..., 3] = bg_rgba[3]
-    # Subtle left-edge accent light bleed
-    if accent_rgba is not None:
-        bleed = np.exp(-np.maximum(0.0, (xx - box[0]) / (38.0 * S)) ** 1.4)
-        c_arr[..., 0] = c_arr[..., 0] * (1.0 - bleed * 0.22) + accent_rgba[0] * (bleed * 0.22)
-        c_arr[..., 1] = c_arr[..., 1] * (1.0 - bleed * 0.22) + accent_rgba[1] * (bleed * 0.22)
-        c_arr[..., 2] = c_arr[..., 2] * (1.0 - bleed * 0.22) + accent_rgba[2] * (bleed * 0.22)
     m_arr = np.asarray(mask, dtype=np.float32) / 255.0
     c_arr[..., 3] *= m_arr
     card = Image.fromarray(np.clip(c_arr, 0, 255).astype(np.uint8), "RGBA")
     img.alpha_composite(card)
 
-    # Crisp glass rim + specular top highlight
+    # Whisper-thin 1px luxury glass rim + delicate top light catch (NO harsh neon border!)
     dr = ImageDraw.Draw(img)
     dr.rounded_rectangle(box, radius=radius * S, outline=border_rgba, width=2)
     dr.line([(box[0] + radius * S, box[1] + 1), (box[2] - radius * S, box[1] + 1)], fill=top_hi_rgba, width=2)
-
-    # Glowing vertical semantic accent rail on left interior edge
-    if accent_rgba is not None:
-        rail = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-        rx0 = box[0] + 6 * S
-        ry0 = box[1] + 22 * S
-        ry1 = box[3] - 22 * S
-        ImageDraw.Draw(rail).rounded_rectangle([rx0, ry0, rx0 + 4 * S, ry1], radius=2 * S, fill=accent_rgba)
-        rail_g = rail.filter(ImageFilter.GaussianBlur(3 * S))
-        img.alpha_composite(rail_g)
-        img.alpha_composite(rail)
-
-    # Hairline horizontal divider above ETA/remain row
-    if divider_y is not None:
-        dy = divider_y * S
-        dr.line([(box[0] + 22 * S, dy), (box[2] - 22 * S, dy)], fill=(border_rgba[0], border_rgba[1], border_rgba[2], 70), width=2)
-
     return img.resize((W, H), Image.LANCZOS)
 
 
 def make_glass_overlays():
-    # Sleek Frosted Glass Navigation Card Backdrops (428x78 universal banner; scales cleanly to all 4 presets!)
+    # Ultra-clean Atmospheric Frosted Glass Navigation Capsule (zero harsh box / zero blue stick!)
     save_rgba(make_glass_card(
-        428, 78, 20,
-        bg_rgba=(10, 20, 38, 186),
-        border_rgba=(124, 194, 255, 118),
-        top_hi_rgba=(225, 244, 255, 175),
-        accent_rgba=(56, 186, 255, 245),
-        divider_y=None,
+        428, 78, 22,
+        bg_rgba=(8, 14, 26, 152),
+        border_rgba=(215, 232, 255, 48),
+        top_hi_rgba=(255, 255, 255, 95),
     ), os.path.join(OUT, "NavCardBg_Night.png"))
 
     save_rgba(make_glass_card(
-        428, 78, 20,
-        bg_rgba=(250, 252, 255, 204),
-        border_rgba=(140, 176, 224, 148),
-        top_hi_rgba=(255, 255, 255, 245),
-        accent_rgba=(37, 118, 246, 245),
-        divider_y=None,
+        428, 78, 22,
+        bg_rgba=(248, 251, 255, 186),
+        border_rgba=(160, 184, 214, 72),
+        top_hi_rgba=(255, 255, 255, 210),
     ), os.path.join(OUT, "NavCardBg_Day.png"))
 
     save_rgba(make_glass_card(
-        428, 78, 20,
-        bg_rgba=(22, 14, 44, 188),
-        border_rgba=(182, 136, 255, 125),
-        top_hi_rgba=(238, 218, 255, 175),
-        accent_rgba=(172, 98, 255, 245),
-        divider_y=None,
+        428, 78, 22,
+        bg_rgba=(16, 10, 32, 156),
+        border_rgba=(218, 195, 255, 52),
+        top_hi_rgba=(245, 232, 255, 98),
     ), os.path.join(OUT, "NavCardBg_Purple.png"))
 
-    # Top-Right Traffic-Light / Speed-Limit Capsule Pills (336x38 @ 904,84)
+    # Top-Right Traffic-Light / Speed-Limit Capsule Pills (subtle smoked glass)
     save_rgba(make_glass_card(
         336, 38, 16,
-        bg_rgba=(12, 22, 42, 205),
-        border_rgba=(110, 180, 255, 95),
-        top_hi_rgba=(210, 238, 255, 140),
-        accent_rgba=None,
+        bg_rgba=(8, 14, 26, 150),
+        border_rgba=(215, 232, 255, 42),
+        top_hi_rgba=(255, 255, 255, 80),
     ), os.path.join(OUT, "PillBg_Night.png"))
 
     save_rgba(make_glass_card(
         336, 38, 16,
-        bg_rgba=(245, 250, 255, 224),
-        border_rgba=(140, 176, 224, 140),
-        top_hi_rgba=(255, 255, 255, 240),
-        accent_rgba=None,
+        bg_rgba=(248, 251, 255, 186),
+        border_rgba=(160, 184, 214, 68),
+        top_hi_rgba=(255, 255, 255, 200),
     ), os.path.join(OUT, "PillBg_Day.png"))
 
     save_rgba(make_glass_card(
         336, 38, 16,
-        bg_rgba=(24, 14, 46, 208),
-        border_rgba=(176, 130, 255, 110),
-        top_hi_rgba=(236, 212, 255, 150),
-        accent_rgba=None,
+        bg_rgba=(16, 10, 32, 156),
+        border_rgba=(218, 195, 255, 48),
+        top_hi_rgba=(245, 232, 255, 85),
     ), os.path.join(OUT, "PillBg_Purple.png"))
 
     # Center PiP Map Cinema Edge-Feathered Vignette (500x340 around 480x320 stream @ 392,96)
-    # Wide soft gradient dissolve on all 4 sides so the live map melts naturally into the cockpit!
-    for tag, frame_rgb, rim_rgba in (
-        ("Night", (6, 13, 25), (108, 192, 255, 110)),
-        ("Day",   (228, 238, 248), (118, 156, 206, 125)),
+    # Ultra-wide 44px seamless dissolve on all 4 sides, ZERO hard border box!
+    for tag, frame_rgb in (
+        ("Night", (5, 10, 20)),
+        ("Day",   (232, 240, 248)),
     ):
         W, H = 500, 340
         outer = Image.new("RGBA", (W, H), (frame_rgb[0], frame_rgb[1], frame_rgb[2], 255))
         hole = Image.new("L", (W, H), 255)
-        ImageDraw.Draw(hole).rounded_rectangle([10, 10, W - 11, H - 11], radius=24, fill=0)
-        # Wide 30px soft feather dissolve into the map interior (reference-photo seamless look!)
+        ImageDraw.Draw(hole).rounded_rectangle([12, 12, W - 13, H - 13], radius=28, fill=0)
         hole_soft = Image.new("L", (W, H), 255)
-        ImageDraw.Draw(hole_soft).rounded_rectangle([32, 28, W - 33, H - 29], radius=22, fill=0)
-        hole_soft = hole_soft.filter(ImageFilter.GaussianBlur(14.0))
+        ImageDraw.Draw(hole_soft).rounded_rectangle([42, 36, W - 43, H - 37], radius=24, fill=0)
+        hole_soft = hole_soft.filter(ImageFilter.GaussianBlur(18.0))
         a_out = np.asarray(hole, dtype=np.float32)
-        a_soft = np.asarray(hole_soft, dtype=np.float32) * 0.88
-        alpha = np.clip(np.maximum(a_out, a_soft), 0, 255).astype(np.uint8)
+        a_soft = np.asarray(hole_soft, dtype=np.float32) * 0.92
+        alpha = np.clip(np.maximum(a_out, a_soft), 0, 255).astype(np.float32)
         yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
         edge_d = np.minimum(np.minimum(xx, W - 1 - xx), np.minimum(yy, H - 1 - yy))
-        edge_fade = np.clip(edge_d / 12.0, 0.0, 1.0)
-        alpha = (alpha.astype(np.float32) * edge_fade).astype(np.uint8)
-        outer.putalpha(Image.fromarray(alpha, "L"))
-        rim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(rim).rounded_rectangle([12, 12, W - 13, H - 13], radius=22, outline=rim_rgba, width=1)
-        outer.alpha_composite(rim)
+        edge_fade = np.clip(edge_d / 16.0, 0.0, 1.0)
+        edge_fade = edge_fade * edge_fade * (3.0 - 2.0 * edge_fade)
+        outer.putalpha(Image.fromarray(np.clip(alpha * edge_fade, 0, 255).astype(np.uint8), "L"))
         save_rgba(outer, os.path.join(OUT, f"MapMask_{tag}.png"))
 
-    # Rounded Glass Bezel Overlay for Live 96x96 Album Cover Art (AlbumFrame_Night/Day.png)
-    # Masks square RGB565 JPEG corners into razor-sharp rounded squares + specular glass rim!
+    # Sleek Rounded Corner Mask + 1px Specular Edge for Live 96x96 Album Cover Art
     for tag, corner_rgb, rim_rgba in (
-        ("Night", (10, 20, 38), (185, 224, 255, 165)),
-        ("Day",   (242, 248, 255), (120, 160, 212, 165)),
+        ("Night", (8, 14, 26), (225, 240, 255, 90)),
+        ("Day",   (240, 246, 254), (150, 178, 210, 110)),
     ):
         W, H = 96, 96
-        bezel = Image.new("RGBA", (W, H), (corner_rgb[0], corner_rgb[1], corner_rgb[2], 235))
+        bezel = Image.new("RGBA", (W, H), (corner_rgb[0], corner_rgb[1], corner_rgb[2], 220))
         hole = Image.new("L", (W, H), 255)
-        ImageDraw.Draw(hole).rounded_rectangle([2, 2, W - 3, H - 3], radius=16, fill=0)
+        ImageDraw.Draw(hole).rounded_rectangle([2, 2, W - 3, H - 3], radius=18, fill=0)
         bezel.putalpha(hole)
         rim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(rim).rounded_rectangle([2, 2, W - 3, H - 3], radius=16, outline=rim_rgba, width=2)
+        ImageDraw.Draw(rim).rounded_rectangle([2, 2, W - 3, H - 3], radius=18, outline=rim_rgba, width=1)
         bezel.alpha_composite(rim)
         save_rgba(bezel, os.path.join(OUT, f"AlbumFrame_{tag}.png"))
 
-    # Default Fallback Vinyl/Music Cover Art (96x96) when Bluetooth sends no artwork
+    # Default Subtle Glass Music Cover Art (96x96) when track has no artwork yet
     W, H = 96, 96
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     t = (xx + yy) / float(W + H)
     alb = np.zeros((H, W, 4), dtype=np.float32)
-    alb[..., 0] = 28 + t * 54
-    alb[..., 1] = 52 + t * 88
-    alb[..., 2] = 112 + t * 116
-    alb[..., 3] = 255
+    alb[..., 0] = 22 + t * 38
+    alb[..., 1] = 38 + t * 64
+    alb[..., 2] = 74 + t * 86
+    alb[..., 3] = 245
     alb_im = Image.fromarray(np.clip(alb, 0, 255).astype(np.uint8), "RGBA")
     adr = ImageDraw.Draw(alb_im)
-    adr.ellipse([16, 16, 80, 80], fill=(14, 22, 38, 220), outline=(140, 210, 255, 190), width=2)
-    adr.ellipse([36, 36, 60, 60], fill=(56, 164, 255, 235), outline=(235, 248, 255, 230), width=2)
-    adr.ellipse([45, 45, 51, 51], fill=(14, 22, 38, 255))
+    adr.ellipse([18, 18, 78, 78], fill=(12, 18, 32, 210), outline=(180, 220, 255, 130), width=2)
+    adr.ellipse([38, 38, 58, 58], fill=(78, 170, 255, 220), outline=(245, 250, 255, 200), width=2)
+    adr.ellipse([45, 45, 51, 51], fill=(12, 18, 32, 255))
     mask = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, W - 1, H - 1], radius=16, fill=255)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, W - 1, H - 1], radius=18, fill=255)
     alb_im.putalpha(mask)
     save_rgba(alb_im, os.path.join(OUT, "AlbumDefault.png"))
 
 
-# ---------------------------------------------------------- Crisp 64x64 Nav Icons
+# ---------------------------------------------------------- Clean Floating Vector Nav Icons (v3.2)
 def make_nav_icons():
     d = os.path.join(OUT, "nav_icons")
     os.makedirs(d, exist_ok=True)
     S = 4
     W = H = 64
-    fg = (248, 252, 255, 255)
-    accent = (74, 210, 255, 255)
-    badge_bg = (32, 102, 224, 225)
-    badge_rim = (138, 210, 255, 175)
+    fg = (255, 255, 255, 255)
+    accent = (74, 206, 255, 255)
 
     def new():
+        # Clean translucent circular/squircle glass badge (no heavy flat blue sticker box!)
         im = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
         dr = ImageDraw.Draw(im)
-        dr.rounded_rectangle([3 * S, 3 * S, (W - 3) * S, (H - 3) * S],
-                             radius=16 * S, fill=badge_bg, outline=badge_rim, width=2 * S)
+        dr.rounded_rectangle([4 * S, 4 * S, (W - 4) * S, (H - 4) * S],
+                             radius=18 * S, fill=(38, 128, 255, 195), outline=(210, 236, 255, 110), width=2 * S)
         return im
 
     def stroke(dr, pts, color=fg, width=6):

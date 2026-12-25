@@ -1,45 +1,44 @@
-# ClusterPad 交接文档（App v3.1 / 固件 v3.1）
+# ClusterPad 交接文档（App v3.2 / 固件 v3.2）
 
 > 适用车型：SGMW E260S 组合仪表（AMT630HV100 / ARMv7 FreeRTOS + AWTK，1280×480）
 > 车机端：Android 9（MT6771 root ADB，usb1 = 192.168.2.99，仪表 = 192.168.2.100）
-> 本文档记录当前仓库状态、v3.1 架构、已验证项、已知限制与后续路线，接手即可继续开发。
+> 本文档记录当前仓库状态、v3.2 架构与根因修复、已验证项、已知限制与后续路线，接手即可继续开发。
 
 ---
 
-## 1. 当前交付状态（v3.1 终极升级）
+## 1. 当前交付状态（v3.2 实车反馈全面修复与重构）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v3.1**（versionCode 31） |
-| 固件版本 | **v3.1**（心跳版本 `0x43500301`，magic `0x4350` + major 3 + minor 1） |
-| 固件内核 | 纯 C 编译 ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，15,344 B），**3 钩子主线程安全架构**（`0x2008EC80` cmd114 + `0x200524CC` 调度器 + **`0x201B34A8` AWTK `main_loop_step` 主线程钩子**）；启动期零 `pvPortMalloc`、`vid_slot` 按需惰性分配（常规驾驶 RAM ~72 KB） |
-| 实时专辑封面 | 新增 **`subtype 23` 实时专辑封面通道**（96×96 Baseline JPEG 约 2–4 KB 直解到 `"ALBM"` RGB565 显存 + 抗锯齿圆角玻璃相框 + 歌名/歌手） |
-| 视频通道 | 独立 **UDP 10005**（`CPV3` 分片重组，与控制面物理隔离零阻塞）+ **Tile-Delta RLE-16 无损（fmt 6）** + **内置整型 Baseline JPEG 解码（fmt 7）**，默认 **中路四边柔焦羽化画中画 480×320** |
-| 视觉与布局 | **完整保留用户原高分辨率城堡壁纸**（`custom_assets/Bg_1.png`/`Bg_2.png`），清除原厂左右菱形杂讯与死白车道；内置 **5 套可实时热切换布局风格**（默认「天幕均衡」**0 遮挡左翼胎压/功率/能耗**；第 5 套「全能融合」实现左翼封面歌词 + 中路羽化地图 + 右翼车速同屏） |
-| 内置基础固件 | APK 内置 `assets/base_full_update.bin` = `firmware/update_final.bin`（SHA-256 `005d0ea7…`） |
+| App 版本 | **v3.2**（versionCode 32，极简 3 页小白主界面 + `⚙ 高级` 工程收纳弹窗） |
+| 固件版本 | **v3.2**（心跳版本 `0x43500302`，magic `0x4350` + major 3 + minor 2） |
+| 固件内核 | 纯 C 编译 ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，15,472 B，单函数最大栈 300 B），3 钩子主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8`）；新增 **`ui_mark_bitmap_dirty`（调用原厂 `darray_find @ 0x20113f48` + `cmp_by_buffer @ 0x200aa024` 置位 `BITMAP_FLAG_CHANGED`）** 修复 GPU 纹理不刷新；新增 `vid_lock_idx` 消除并发踩踏；PiP/全屏共享单块 480×320（307 KB）显存省下 480 KB 堆内存 |
+| 导航与原生地图 | 新增 **`AmapJsonAidlBridge`**（直连 `JsonProtocolService` 绕过五菱 Android 9 拦截 `AUTONAVI_STANDARD_BROADCAST_SEND` 的 `Permission Denial`）与 **`AmapMapSurfaceClient`**（直连 `AutoSimilarWidgetService` 免授权离屏 480×320 地图流，自动回退 screencap）；`StreamingController` 加 `ENCODE_LOCK` 与 16 MB 内存上限杜绝崩溃 |
+| 专辑封面与歌词 | 默认主歌词放大至 **32px**（歌名 22px / 歌手 16px），提供独立「显示专辑封面与歌名/歌手」开关；蓝牙 AVRCP 无本地封面时自动联网（网易云/QQ音乐/iTunes）拉取并缓存 |
+| 视觉与转向灯 | 恢复用户原 **16 张蘑菇/星星/火焰驾驶模式徽章**；彻底清除车速表圆圈、底部水平横线、车道亮条与导航实色外框；**日期回归底部正中 `(480, 440)`**（28px 居中，夜间 `#FFFFFF` / 白天 `#000000`，仍可拖动并支持双击复位）；**6 张 `NomCarTurn*.png` 重绘精准对齐左右后视镜与尾灯** |
+| 内置基础固件 | APK 内置 `assets/base_full_update.bin` == `firmware/update_final.bin`（SHA-256 `150e92d8…`），升级自动刷新 |
 
-### 关键产物
+### 关键产物（v3.2 SHA-256 校验表）
 
-- App：`android-app/ClusterPad.apk`（28 MB，SHA-256 `81a11888b322d1a17f502c4b2d742e865f665a14890ad5c7a433f3caa7340789`）
-- 固件：`firmware/update_final.bin`（15,644,352 B，SHA-256 `005d0ea77aeff9b5ed78132d9396e08864093b8eb26f94e8dda2adf4674f174f`）
-- 固件包：`firmware/cluster_ICsystem_final.zip`（8.1 MB，SHA-256 `e8889c4eebc17e8208fee0709b0f030976188f32d0669526e27e1687023dfed1`）
-- 恢复包：`firmware/cluster_ICsystem_recovery.zip`（8.1 MB，SHA-256 `132898fa3cf0fd93d6ade2bbaa299cc0b3b95f9921a0bd4bf92875ba5442c912`）、`firmware/update_recovery.bin`（极简 `stub_recovery.s` 兜底不变）
-- 纯资源包：`firmware/cluster_ICsystem_assets.zip`（7.9 MB，SHA-256 `71d21ad5b30d367afcc33dc9a4cffdd179acf185beb363830305376054565086`）、`firmware/update_assets.bin`（SHA-256 `17a3626e3e93cc890cbf375c99d8de3ea6f05ae15762c10e4e04e9c945988e1e`）
+- App：`android-app/ClusterPad.apk`（SHA-256 `ffc359b6d11d08f7a64381ec0611a46d6d6ce8fd65d07de317d755cd827115f8`）
+- 完整动态固件：`firmware/update_final.bin`（15,544,768 B，SHA-256 `150e92d8b0f03cfc035aa0cb717741832ef6a1b337cb7ed462e47fec2af43bba`）
+- 完整刷机包：`firmware/cluster_ICsystem_final.zip`（8,367,616 B，SHA-256 `6d299f45b322cbf1d8793a10fa25e76ae8d4173bbd9c2a66829c9b7dbc5b871f`）
+- 恢复兜底包：`firmware/cluster_ICsystem_recovery.zip`（8,361,180 B，SHA-256 `79dbb69373e71722e5621205b7446913e48f81029668ae8edc3c92e8e9a55f4b`）、`firmware/update_recovery.bin`（SHA-256 `77654f47eec72882f9b9f0a2ca2e96ee3c540940cc1cfe8233108961bc9b0930`）
+- 纯资源安全包：`firmware/cluster_ICsystem_assets.zip`（8,216,756 B，SHA-256 `001cb015f6a30e4b05e652612afc148df3e79bb107fb0a4a2ed4fc5f60dc3191`）、`firmware/update_assets.bin`（SHA-256 `20ed34b987e3a923dbe9a480d8210373151f25d7802c6f1318cb1b3942b33fb3`）
 
 ---
 
 ## 2. 快速使用
 
-1. 安装 `android-app/ClusterPad.apk`（与旧版同签名，覆盖安装保留设置）。
-2. 首次启动自动解压内置原厂/完整基础固件并校验 SHA-256；`BUNDLE_BASE_VER` 变更时自动刷新内置固件。
-3. 「④ 刷写仪表」→ 直接点「生成定制包并安全体检」→ 6 项门禁通过后「开始刷写」。无需外部文件。
-4. 「③ 实时联动」：
-   - 导航诊断：显示各导航源新鲜度、最近广播/通知/psmap AIDL 回调原文、无障碍状态、固件版本。
-   - 测试导航卡/隐藏导航卡/测试歌词：只验证仪表显示，不影响真实导航数据。
-   - 布局微调：在左侧预览点选文字/卡片直接上下左右拖动，或方向键 1/5/10px 微调。
-   - 地图页/整屏投屏：开启 ADB 截图地图页（无需授权）或录屏授权地图页；框选地图区域；铺满/等比；红蓝补偿；帧率 1–10；导航时自动显示。
-5. 「① 壁纸」：选图 → 裁剪弹窗（默认自动居中铺满，可拖动/双指/滑块缩放）→ 亮度/对比度/饱和度实时重渲染 → 夜间暗度实时预览。
-6. 「② 图标车模」：模式图标自动方形裁切 256×256 RGBA；车模可选文件夹或 ZIP，自动匹配/缩放/转码/原子替换。
+1. 安装 `android-app/ClusterPad.apk`（与旧版同签名，覆盖安装保留设置，首次启动自动刷新内置 v3.2 完整动态底包与原厂备份）。
+2. 「③ 刷写仪表」→ ① 点「生成定制升级包并体检」→ ② 挂 P 档拉手刹勾选确认并等待 5 秒 → ③ 6 项绿灯通过后点「开始刷写到仪表」。
+3. 「① 仪表联动」（默认首页）：
+   - 权限提示条缺失时点「一键开启」即可自动开启通知与导航辅助权限；
+   - 一键切换 **极简全景（默认·不挡胎压） / 全能融合（封面歌词 + 羽化地图） / 歌词剧场（超大歌词）**；
+   - 点「开启实时地图」优先直连高德原生离屏地图（免授权、后台可用），点「样式：画中画/全景」随时切换；
+   - 独立开关「显示专辑封面与歌名/歌手」与「底部正中显示日期」，左侧预览直接拖动日期/导航/歌词调整位置，双击即可复位。
+4. 「② 壁纸车模」：选图居中裁剪 1280×480、调节夜间暗度、按需替换经济/标准/运动图标或 30 件套车模（修改后到第 ③ 页重新生成并刷写）。
+5. 右上角 **「⚙ 高级」**：收纳 IP/端口、系统录屏授权、地图区域框选、帧率/红蓝补偿、5 行歌词、底包切换、导航诊断与运行日志。
 
 ---
 
