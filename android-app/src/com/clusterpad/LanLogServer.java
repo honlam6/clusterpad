@@ -38,15 +38,15 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 /**
- * ClusterPad v3.7 LAN Phone QR Web Studio & Diagnostic Server.
+ * ClusterPad v3.8 LAN Phone Web Studio & Diagnostic Server.
  *
  * Phone scans QR on head unit (same Wi-Fi / hotspot) -> full mobile web console:
  *  1. Remote Control: cockpit presets, Day/Night theme, date, lyrics, font/offset, App picker,
  *     live HD casting toggle, PiP/Fullscreen, aspect ratio, crop presets, PiP size/pos/opacity, Best Layout.
  *  2. Visual Studio: touch-draggable 1280x480 wallpaper cropper (strict 8-bit RGBA PNG),
- *     256x256 drive-mode icons (ECO/STD/SPT), 30-layer car model ZIP importer, and
- *     one-tap Theme Pack (.zip) export & strictly validated import.
- *  3. Diagnostics: module-filtered live logs, one-tap copy, and .txt download.
+ *     256x256 drive-mode icons (ECO/STD/SPT) with reset, 30-layer car model ZIP importer,
+ *     one-tap Theme Pack (.zip) export & strictly validated import, and unflashed-changes banner.
+ *  3. Diagnostics & OTA: module-filtered live logs, copy/.txt download, and OTA extract download.
  */
 public final class LanLogServer {
     public static final int DEFAULT_PORT = 18080;
@@ -90,7 +90,7 @@ public final class LanLogServer {
         t.setDaemon(true);
         t.start();
         String url = primaryUrl();
-        AppLog.log(appCtx, "LAN", "手机扫码控制台已启动: " + url);
+        AppLog.log(appCtx, "LAN", "手机控台已启动: " + url);
         return url;
     }
 
@@ -101,7 +101,7 @@ public final class LanLogServer {
         if (ss != null) {
             try { ss.close(); } catch (Exception ignored) {}
         }
-        if (appCtx != null) AppLog.log(appCtx, "LAN", "手机扫码控制台已停止");
+        if (appCtx != null) AppLog.log(appCtx, "LAN", "手机控台已停止");
     }
 
     public boolean isRunning() { return running; }
@@ -343,6 +343,40 @@ public final class LanLogServer {
                 sendText(out, "200 OK", "text/plain; charset=utf-8", buildDiagnosticBundle(appCtx, tag), null);
                 return;
             }
+            if ("/api/ota/scan".equals(path) && "POST".equalsIgnoreCase(method)) {
+                byte[] body = contentLen > 0 ? readExact(in, contentLen) : new byte[0];
+                JSONObject req = body.length > 0 ? new JSONObject(new String(body, StandardCharsets.UTF_8)) : new JSONObject();
+                boolean incOta = req.optBoolean("includeOta", true);
+                boolean redact = req.optBoolean("redact", false);
+                String extraDir = req.optString("extraDir", "");
+                OtaExtractor.ExtractResult er = OtaExtractor.extract(appCtx, incOta, redact, extraDir, null);
+                JSONObject ok = new JSONObject();
+                ok.put("ok", er.ok);
+                ok.put(er.ok ? "msg" : "error", er.message);
+                ok.put("count", er.otaFileCount);
+                ok.put("state", buildStateJson(appCtx));
+                sendJson(out, "200 OK", ok.toString());
+                return;
+            }
+            if ("/api/ota/download".equals(path)) {
+                File f = OtaExtractor.latestExtractZip(appCtx);
+                if (f == null || !f.isFile()) {
+                    sendText(out, "404 Not Found", "text/plain; charset=utf-8", "尚未生成 OTA 提取包，请先点击扫描提取。", null);
+                    return;
+                }
+                sendFileStream(out, "application/zip", f, "attachment; filename=\"" + f.getName() + "\"");
+                return;
+            }
+            if ("/api/update/apk".equals(path)) {
+                File f = UpdateChecker.latestDownloadedApk(appCtx);
+                if (f == null || !f.isFile()) {
+                    sendText(out, "404 Not Found", "text/plain; charset=utf-8", "车机暂无已下载的更新 APK。", null);
+                    return;
+                }
+                sendFileStream(out, "application/vnd.android.package-archive", f,
+                        "attachment; filename=\"ClusterPad_update.apk\"");
+                return;
+            }
             if ("/download".equals(path)) {
                 String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                 sendText(out, "200 OK", "text/plain; charset=utf-8", buildDiagnosticBundle(appCtx, ""),
@@ -363,6 +397,7 @@ public final class LanLogServer {
         try {
             SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
             ReverseChannel rev = ReverseChannel.get();
+            j.put("appVersion", AppConfig.APP_VERSION);
             j.put("online", rev.isActive());
             j.put("fw", rev.firmwareVersionLabel());
             j.put("oemTheme", rev.oemThemeLabel());
@@ -397,6 +432,16 @@ public final class LanLogServer {
             j.put("hasStdIcon", new File(idir, "std.png").isFile());
             j.put("hasSptIcon", new File(idir, "spt.png").isFile());
             j.put("hasCarModel", nc.isFile());
+            j.put("dirty", AssetOptions.isDirtySinceFlash(ctx));
+            j.put("needsRebuild", AssetOptions.needsRebuild(ctx));
+            j.put("assetSummary", AssetOptions.summary(ctx));
+            j.put("vehicleSummary", VehicleIdentity.capture(ctx).compactSummary());
+            File ota = OtaExtractor.latestExtractZip(ctx);
+            j.put("otaReady", ota != null && ota.isFile());
+            j.put("otaName", ota != null ? ota.getName() : "");
+            j.put("otaSizeKb", ota != null ? (ota.length() / 1024L) : 0L);
+            File upd = UpdateChecker.latestDownloadedApk(ctx);
+            j.put("updateApkReady", upd != null && upd.isFile());
         } catch (Throwable ignored) {}
         return j;
     }
@@ -493,8 +538,12 @@ public final class LanLogServer {
                 StreamingController.setFps(ctx, j.optInt("fps", 6));
             }
             if (j.has("targetPkg")) {
-                StreamingController.setTargetApp(ctx,
-                        j.optString("targetPkg", ""), j.optString("targetLabel", "当前车机屏幕"));
+                String newPkg = j.optString("targetPkg", "");
+                String newLbl = j.optString("targetLabel", "当前车机屏幕");
+                StreamingController.setTargetApp(ctx, newPkg, newLbl);
+                if (StreamingController.isRunning() && !newPkg.isEmpty()) {
+                    new Thread(() -> StreamingController.launchTargetAppIfSelected(ctx), "lan-switch-cast").start();
+                }
             }
             if (j.has("regionPreset")) {
                 String rp = j.optString("regionPreset", "full");
@@ -528,15 +577,20 @@ public final class LanLogServer {
             } else if ("reset_wp_day".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day.png"));
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day_src"));
+                AssetOptions.markDirty(ctx);
             } else if ("reset_wp_night".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "night.png"));
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "night_src"));
+                AssetOptions.markDirty(ctx);
             } else if ("reset_icon_eco".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "icons"), "eco.png"));
+                AssetOptions.markDirty(ctx);
             } else if ("reset_icon_std".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "icons"), "std.png"));
+                AssetOptions.markDirty(ctx);
             } else if ("reset_icon_spt".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "icons"), "spt.png"));
+                AssetOptions.markDirty(ctx);
             } else if ("test_lyric".equals(act)) {
                 NavNotificationService.sendTestLyric(ctx);
             } else {
@@ -561,6 +615,9 @@ public final class LanLogServer {
             tmp = File.createTempFile("lan_wp_" + slot + "_", ".tmp", ctx.getCacheDir());
             writeFileBytes(tmp, raw);
             if (ImagePipeline.detectFormat(tmp) == null) {
+                if (ImagePipeline.isHeicFormat(tmp)) {
+                    return jsonErr("检测到 iPhone HEIC/HEIF 格式，暂不支持；请截图或转成 JPG/PNG 后再上传");
+                }
                 return jsonErr("图片格式无效（仅支持 PNG / JPG / WebP / BMP）");
             }
             src = ImagePipeline.decodeOriented(tmp, 3840);
@@ -573,12 +630,14 @@ public final class LanLogServer {
             ImagePipeline.atomicWrite(new File(wd, slot + ".png"), png);
             ImagePipeline.atomicWrite(new File(wd, slot + "_src"), raw);
             ImagePipeline.saveCropSpec(ctx, slot, spec);
-            AppLog.log(ctx, "LAN", "手机网页更新" + ("day".equals(slot) ? "白天" : "夜间")
-                    + "壁纸 (1280x480 RGBA PNG, " + (png.length / 1024) + " KB)");
+            AssetOptions.setWpSource(ctx, AssetOptions.SRC_CUSTOM);
+            AssetOptions.markDirty(ctx);
+            AppLog.log(ctx, "LAN", "手机控台更新" + ("day".equals(slot) ? "白天" : "夜间")
+                    + "壁纸 (1280x480 RGBA PNG, " + (png.length / 1024) + " KB，待重新打包刷写)");
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
-            ok.put("msg", ("day".equals(slot) ? "白天" : "夜间") + "壁纸已裁剪并保存为 1280×480 8-bit RGBA PNG ✓");
+            ok.put("msg", ("day".equals(slot) ? "白天" : "夜间") + "壁纸已保存到车机 ✓ 请到车机「③ 刷写仪表」重新生成并刷写才会显示在仪表盘！");
             ok.put("state", buildStateJson(ctx));
             return ok.toString();
         } catch (Throwable t) {
@@ -599,16 +658,21 @@ public final class LanLogServer {
             tmp = File.createTempFile("lan_icon_" + slot + "_", ".tmp", ctx.getCacheDir());
             writeFileBytes(tmp, raw);
             if (ImagePipeline.detectFormat(tmp) == null) {
+                if (ImagePipeline.isHeicFormat(tmp)) {
+                    return jsonErr("检测到 iPhone HEIC/HEIF 格式，暂不支持；请改为 PNG/JPG 后上传");
+                }
                 return jsonErr("图标格式无效（请上传 PNG / JPG / WebP）");
             }
             icon = ImagePipeline.normalizeIcon(tmp, ImagePipeline.ICON_SIZE);
             byte[] png = ImagePipeline.encodeRgbaPng(icon);
             ImagePipeline.atomicWrite(new File(d, slot + ".png"), png);
-            AppLog.log(ctx, "LAN", "手机网页更新模式图标 " + slot + " (256x256 RGBA PNG)");
+            AssetOptions.setIconSource(ctx, AssetOptions.SRC_CUSTOM);
+            AssetOptions.markDirty(ctx);
+            AppLog.log(ctx, "LAN", "手机控台更新模式图标 " + slot + " (256x256 RGBA PNG，待重新打包刷写)");
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
-            ok.put("msg", slot.toUpperCase(Locale.US) + " 模式图标已规范为 256×256 RGBA PNG ✓");
+            ok.put("msg", slot.toUpperCase(Locale.US) + " 图标已保存 (256×256) ✓ 需在车机「③ 刷写仪表」重新打包刷写后生效");
             ok.put("state", buildStateJson(ctx));
             return ok.toString();
         } catch (Throwable t) {
@@ -630,10 +694,12 @@ public final class LanLogServer {
             CarModelImporter.Result r = CarModelImporter.importFrom(base, tmp, dst,
                     msg -> AppLog.log(ctx, "LAN", msg));
             if (!r.ok) return jsonErr("车模校验未通过: " + r.message);
+            AssetOptions.setCarSource(ctx, AssetOptions.SRC_CUSTOM);
+            AssetOptions.markDirty(ctx);
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
-            ok.put("msg", "30/30 车模图层已通过尺寸与格式校验并导入 ✓");
+            ok.put("msg", "30/30 车模图层已导入 ✓ 需在车机「③ 刷写仪表」重新打包刷写后生效");
             ok.put("state", buildStateJson(ctx));
             return ok.toString();
         } catch (Throwable t) {
@@ -696,6 +762,15 @@ public final class LanLogServer {
                     items.put("nomcar/*.png (30-layer car model)");
                 }
             }
+            if (count == 0) {
+                String readme = "当前车机尚无自定义壁纸/图标/车模（均使用内置或原厂资源）。\n"
+                        + "如需制作主题套装，请放入：\n"
+                        + "  wallpapers/day.png (1280x480)\n"
+                        + "  wallpapers/night.png (1280x480)\n"
+                        + "  icons/eco.png, std.png, spt.png (256x256)\n"
+                        + "  nomcar/*.png (30 图层)\n";
+                addZipEntry(zos, "README.txt", readme.getBytes(StandardCharsets.UTF_8));
+            }
             JSONObject manifest = new JSONObject();
             try {
                 manifest.put("format", "clusterpad_theme_pack_v1");
@@ -735,16 +810,17 @@ public final class LanLogServer {
                     if (name.contains("..") || name.startsWith("/")) continue;
                     byte[] entryBytes = readLimited(zis, 12 * 1024 * 1024);
                     String low = name.toLowerCase(Locale.ROOT);
+                    String base = low.contains("/") ? low.substring(low.lastIndexOf('/') + 1) : low;
 
-                    if (low.endsWith("wallpapers/day.png") || low.equals("day.png") || low.equals("bg_2.png")) {
+                    if (low.endsWith("wallpapers/day.png") || base.equals("day.png") || base.equals("bg_2.png")) {
                         if (validateAndSavePackWallpaper(ctx, "day", entryBytes)) wpImported++;
-                    } else if (low.endsWith("wallpapers/night.png") || low.equals("night.png") || low.equals("bg_1.png")) {
+                    } else if (low.endsWith("wallpapers/night.png") || base.equals("night.png") || base.equals("bg_1.png")) {
                         if (validateAndSavePackWallpaper(ctx, "night", entryBytes)) wpImported++;
-                    } else if (low.endsWith("icons/eco.png") || low.equals("eco.png")) {
+                    } else if (low.endsWith("icons/eco.png") || base.equals("eco.png")) {
                         if (validateAndSavePackIcon(ctx, "eco", entryBytes)) iconImported++;
-                    } else if (low.endsWith("icons/std.png") || low.equals("std.png")) {
+                    } else if (low.endsWith("icons/std.png") || base.equals("std.png")) {
                         if (validateAndSavePackIcon(ctx, "std", entryBytes)) iconImported++;
-                    } else if (low.endsWith("icons/spt.png") || low.equals("spt.png")) {
+                    } else if (low.endsWith("icons/spt.png") || base.equals("spt.png")) {
                         if (validateAndSavePackIcon(ctx, "spt", entryBytes)) iconImported++;
                     } else if (low.contains("nomcar/") && low.endsWith(".png")) {
                         String baseName = name.substring(name.lastIndexOf('/') + 1);
@@ -766,15 +842,19 @@ public final class LanLogServer {
                             base, nomTmp, new File(ctx.getFilesDir(), "nomcar"),
                             msg -> AppLog.log(ctx, "LAN", msg));
                     if (!r.ok) return jsonErr("套装车模校验失败: " + r.message);
+                    AssetOptions.setCarSource(ctx, AssetOptions.SRC_CUSTOM);
                     carMsg = " · 车模 30/30 ✓";
                 }
             }
             if (wpImported == 0 && iconImported == 0 && nomCount == 0) {
                 return jsonErr("套装内未找到可识别的壁纸(day/night.png)、图标(eco/std/spt.png)或车模(nomcar/*.png)");
             }
+            if (wpImported > 0) AssetOptions.setWpSource(ctx, AssetOptions.SRC_CUSTOM);
+            if (iconImported > 0) AssetOptions.setIconSource(ctx, AssetOptions.SRC_CUSTOM);
+            AssetOptions.markDirty(ctx);
             MainActivity.notifyExternalConfigChanged();
-            String summary = "套装导入成功：壁纸 " + wpImported + " 张 (1280×480) · 图标 "
-                    + iconImported + " 个 (256×256)" + carMsg;
+            String summary = "套装导入成功：壁纸 " + wpImported + " 张 · 图标 "
+                    + iconImported + " 个" + carMsg + "（请到车机「③ 刷写仪表」重新打包刷写生效）";
             AppLog.log(ctx, "LAN", summary);
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
@@ -924,6 +1004,24 @@ public final class LanLogServer {
         out.flush();
     }
 
+    private static void sendFileStream(OutputStream out, String contentType, File f, String disposition) throws IOException {
+        long len = f.length();
+        StringBuilder h = new StringBuilder();
+        h.append("HTTP/1.1 200 OK\r\n");
+        h.append("Content-Type: ").append(contentType).append("\r\n");
+        h.append("Content-Length: ").append(len).append("\r\n");
+        h.append("Cache-Control: no-store\r\n");
+        if (disposition != null) h.append("Content-Disposition: ").append(disposition).append("\r\n");
+        h.append("Connection: close\r\n\r\n");
+        out.write(h.toString().getBytes(StandardCharsets.US_ASCII));
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fis.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        out.flush();
+    }
+
     // ------------------------------------------------------------ diagnostics
     public static String buildDiagnosticBundle(Context ctx, String filterTag) {
         StringBuilder sb = new StringBuilder();
@@ -931,8 +1029,9 @@ public final class LanLogServer {
         ReverseChannel rev = ReverseChannel.get();
         Protocol.Sender sender = Protocol.fromPrefs(ctx);
         sb.append("========================================\n");
-        sb.append("ClusterPad v3.7 诊断报告  ").append(now).append("\n");
+        sb.append("ClusterPad v").append(AppConfig.APP_VERSION).append(" 诊断报告  ").append(now).append("\n");
         sb.append("========================================\n");
+        sb.append("车型指纹: ").append(VehicleIdentity.capture(ctx).compactSummary()).append("\n");
         sb.append("仪表通道: ").append(rev.isActive() ? "在线 (" + rev.endpoint() + ")" : "离线")
                 .append(" | 固件: ").append(rev.firmwareVersionLabel())
                 .append(" | 仪表日夜: ").append(rev.oemThemeLabel())
@@ -946,6 +1045,8 @@ public final class LanLogServer {
         sb.append("投屏状态: ").append(StreamingController.modeLabel())
                 .append(" | 主题: ").append(ThemeState.effectiveTheme(ctx))
                 .append(" | 风格: ").append(UiStyle.currentPreset(ctx)).append("\n");
+        sb.append("打包素材: ").append(AssetOptions.summary(ctx))
+                .append(" | 未刷写变更: ").append(AssetOptions.isDirtySinceFlash(ctx) ? "是" : "否").append("\n");
         sb.append("回滚备份: ").append(BackupManager.hasValidBackup(ctx)
                 ? ("有效 (" + BackupManager.originLabel(ctx) + ")") : "未就绪").append("\n");
         sb.append("权限状态: 通知=").append(PermissionAutoGrant.notificationStatusLabel(ctx))
@@ -980,12 +1081,13 @@ public final class LanLogServer {
     private static String buildMobileHtml(String tok) {
         return "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
                 + "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
-                + "<title>ClusterPad v3.7 手机控制台</title>"
+                + "<title>ClusterPad v" + AppConfig.APP_VERSION + " 手机控台</title>"
                 + "<style>"
                 + "*{box-sizing:border-box}body{margin:0;background:#070e18;color:#e6f0ff;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:12px 12px 60px;}"
                 + ".top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;}"
                 + "h1{font-size:18px;margin:0;color:#fff}.pill{font-size:12px;padding:4px 10px;border-radius:12px;background:#1d2e46;color:#9fc5f8;}"
                 + ".pill.ok{background:#0f2e22;color:#72eea2;border:1px solid #267050;}"
+                + ".warnbar{background:#3a270c;border:1px solid #b87c24;color:#ffd899;border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.45;margin-bottom:10px;display:none;}"
                 + ".tabs{display:flex;gap:6px;margin-bottom:12px;}"
                 + ".tab{flex:1;padding:10px 6px;border-radius:10px;background:#122033;color:#9db7d6;border:1px solid #233a56;font-size:14px;font-weight:600;cursor:pointer;}"
                 + ".tab.act{background:#2575fc;color:#fff;border-color:#63a8ff;}"
@@ -995,8 +1097,8 @@ public final class LanLogServer {
                 + ".row:last-child{margin-bottom:0}"
                 + "button,a.btn,label.btn{background:#182a42;color:#e6f0ff;border:1px solid #2e4b70;border-radius:10px;padding:9px 12px;"
                 + "font-size:13px;font-weight:600;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}"
-                + "button.pri{background:#2575fc;border-color:#63a8ff;color:#fff;}"
-                + "button.on{background:#174736;border-color:#3ec98c;color:#9ff7cf;}"
+                + "button.pri,a.pri{background:#2575fc;border-color:#63a8ff;color:#fff;}"
+                + "button.on,a.on{background:#174736;border-color:#3ec98c;color:#9ff7cf;}"
                 + "button.dan{background:#3a1b20;border-color:#8a3b44;color:#ffb4ae;}"
                 + ".flex1{flex:1}select,input[type=range]{width:100%;}"
                 + "select{background:#081220;color:#e6f0ff;border:1px solid #2c4668;border-radius:9px;padding:9px;font-size:13px;}"
@@ -1005,7 +1107,6 @@ public final class LanLogServer {
                 + ".hint{font-size:12px;color:#829cb8;line-height:1.45;margin-top:4px;}"
                 + ".cropBox{width:100%;aspect-ratio:8/3;background:#04080f;border:1px solid #355884;border-radius:10px;overflow:hidden;touch-action:none;position:relative;}"
                 + "canvas{width:100%;height:100%;display:block;}"
-                + ".thumb{width:100%;aspect-ratio:8/3;object-fit:cover;border-radius:8px;border:1px solid #233b59;background:#050b14;}"
                 + ".icgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}"
                 + ".iccard{background:#091320;border:1px solid #1f334d;border-radius:10px;padding:8px;text-align:center;}"
                 + ".icimg{width:52px;height:52px;object-fit:contain;border-radius:8px;background:#122033;display:block;margin:0 auto 6px;}"
@@ -1014,13 +1115,14 @@ public final class LanLogServer {
                 + ".chip.act{background:#2575fc;border-color:#63a8ff;}"
                 + "pre{background:#040911;border:1px solid #1d314a;border-radius:12px;padding:10px;font-size:11px;line-height:1.45;overflow:auto;max-height:60vh;white-space:pre-wrap;word-break:break-all;color:#cfe2fa;}"
                 + ".pane{display:none}.pane.act{display:block}"
-                + "#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#2575fc;color:#fff;padding:9px 18px;border-radius:20px;font-size:13px;display:none;z-index:99;box-shadow:0 4px 16px rgba(0,0,0,.55);max-width:90vw;text-align:center;}"
+                + "#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#2575fc;color:#fff;padding:9px 18px;border-radius:20px;font-size:13px;display:none;z-index:99;box-shadow:0 4px 16px rgba(0,0,0,.55);max-width:92vw;text-align:center;}"
                 + "</style></head><body>"
-                + "<div class='top'><h1>ClusterPad v3.7</h1><span id='pill' class='pill'>连接中…</span></div>"
+                + "<div class='top'><h1>ClusterPad v" + AppConfig.APP_VERSION + "</h1><span id='pill' class='pill'>连接中…</span></div>"
+                + "<div id='dirtyBanner' class='warnbar'>⚠️ 壁纸 / 图标 / 车模已修改，尚未刷入仪表！请到车机 <b>「③ 刷写仪表」</b> 点击生成并刷写后才会在仪表盘生效（刷写前请挂 P 档拉手刹）。</div>"
                 + "<div class='tabs'>"
                 + "<button class='tab act' onclick='showTab(0,this)'>⚡ 遥控设置</button>"
                 + "<button class='tab' onclick='showTab(1,this)'>🎨 壁纸/图标/套装</button>"
-                + "<button class='tab' onclick='showTab(2,this)'>📋 诊断日志</button>"
+                + "<button class='tab' onclick='showTab(2,this)'>📋 日志/OTA</button>"
                 + "</div>"
 
                 // ---------------- TAB 0: REMOTE CONTROL ----------------
@@ -1061,7 +1163,8 @@ public final class LanLogServer {
                 + "<div class='slrow'><span>上下位置</span><input id='slY' type='range' min='0' max='340' oninput='pipChange()'><span id='vY' class='slval'>108</span></div>"
                 + "<div class='slrow'><span>透明度</span><input id='slOp' type='range' min='30' max='100' oninput='pipChange()'><span id='vOp' class='slval'>95%</span></div>"
                 + "<div class='slrow'><span>目标帧率</span><input id='slFps' type='range' min='2' max='12' onchange=\"cfg({fps:+this.value})\" oninput=\"document.getElementById('vFps').textContent=this.value+'fps'\"><span id='vFps' class='slval'>6fps</span></div>"
-                + "<div id='castInfo' class='hint'>未运行</div></div>"
+                + "<div id='castInfo' class='hint'>未运行</div>"
+                + "<div class='hint'>注：投屏抓取的是车机当前前台屏幕画面；开启后会自动拉起选定 App（如果切回 ClusterPad 则会投射 ClusterPad 画面）。</div></div>"
 
                 + "<div class='card'><div class='ct'>歌词与专辑封面</div>"
                 + "<div class='row'>"
@@ -1076,6 +1179,9 @@ public final class LanLogServer {
                 + "<button class='flex1' onclick='stepOff(500)'>偏移 +0.5s</button>"
                 + "</div>"
                 + "<div id='songInfo' class='hint'>当前歌曲：无</div></div>"
+                + "<div id='vehCard' class='card'><div class='ct'>当前车型与风险提示</div>"
+                + "<div id='vehInfo' class='hint'>读取中…</div>"
+                + "<div class='hint'>仅限个人学习研究，行车切勿操作；异常黑屏可用 FAT32 U 盘 + 官方回滚包恢复。</div></div>"
                 + "</div>"
 
                 // ---------------- TAB 1: WALLPAPER CROPPER / ICONS / CAR MODEL / THEME PACKS ----------------
@@ -1086,7 +1192,7 @@ public final class LanLogServer {
                 + "<button id='slotNight' class='flex1' onclick=\"setWpSlot('night')\">夜间壁纸 (Bg_1)</button>"
                 + "</div>"
                 + "<div class='row'>"
-                + "<label class='btn flex1'>📷 从手机相册选图<input id='wpFile' type='file' accept='image/*' style='display:none' onchange='onWpFile(this)'></label>"
+                + "<label class='btn flex1'>📷 从手机相册选图<input id='wpFile' type='file' accept='image/png,image/jpeg,image/webp,image/gif,image/bmp' style='display:none' onchange='onWpFile(this)'></label>"
                 + "<button class='pri flex1' onclick='uploadWp()'>✂️ 裁切并上传到车机</button>"
                 + "</div>"
                 + "<div class='cropBox'><canvas id='cropCv' width='640' height='240'></canvas></div>"
@@ -1095,17 +1201,21 @@ public final class LanLogServer {
                 + "<button class='flex1' onclick='resetCrop()'>自动居中</button>"
                 + "<button class='dan flex1' onclick=\"act(wpSlot==='day'?'reset_wp_day':'reset_wp_night')\">恢复内置壁纸</button>"
                 + "</div>"
-                + "<div class='hint'>手指在预览框拖动图片位置，滑块调整缩放；上传后车机自动生成严格 1280×480 8-bit RGBA PNG，刷写时直接生效。</div></div>"
+                + "<div class='hint'>上传后只保存到车机，<b>必须到车机「③ 刷写仪表」重新打包并刷入后才会显示在仪表盘</b>。iPhone 请用 JPG/PNG（暂不支持 HEIC）。</div></div>"
 
                 + "<div class='card'><div class='ct'>2. 驾驶模式图标（自动规范 256×256 RGBA PNG）</div>"
                 + "<div class='icgrid'>"
                 + "<div class='iccard'><img id='img_eco' class='icimg'><div style='font-size:12px;margin-bottom:6px'>经济 ECO</div>"
-                + "<label class='btn' style='width:100%;padding:6px'>选图<input type='file' accept='image/*' style='display:none' onchange=\"uploadIcon('eco',this)\"></label></div>"
+                + "<label class='btn' style='width:100%;padding:6px;margin-bottom:4px'>选图<input type='file' accept='image/png,image/jpeg,image/webp,image/bmp' style='display:none' onchange=\"uploadIcon('eco',this)\"></label>"
+                + "<button class='dan' style='width:100%;padding:4px;font-size:11px' onclick=\"act('reset_icon_eco')\">恢复默认</button></div>"
                 + "<div class='iccard'><img id='img_std' class='icimg'><div style='font-size:12px;margin-bottom:6px'>标准 STD</div>"
-                + "<label class='btn' style='width:100%;padding:6px'>选图<input type='file' accept='image/*' style='display:none' onchange=\"uploadIcon('std',this)\"></label></div>"
+                + "<label class='btn' style='width:100%;padding:6px;margin-bottom:4px'>选图<input type='file' accept='image/png,image/jpeg,image/webp,image/bmp' style='display:none' onchange=\"uploadIcon('std',this)\"></label>"
+                + "<button class='dan' style='width:100%;padding:4px;font-size:11px' onclick=\"act('reset_icon_std')\">恢复默认</button></div>"
                 + "<div class='iccard'><img id='img_spt' class='icimg'><div style='font-size:12px;margin-bottom:6px'>运动 SPT</div>"
-                + "<label class='btn' style='width:100%;padding:6px'>选图<input type='file' accept='image/*' style='display:none' onchange=\"uploadIcon('spt',this)\"></label></div>"
-                + "</div></div>"
+                + "<label class='btn' style='width:100%;padding:6px;margin-bottom:4px'>选图<input type='file' accept='image/png,image/jpeg,image/webp,image/bmp' style='display:none' onchange=\"uploadIcon('spt',this)\"></label>"
+                + "<button class='dan' style='width:100%;padding:4px;font-size:11px' onclick=\"act('reset_icon_spt')\">恢复默认</button></div>"
+                + "</div>"
+                + "<div class='hint'>同样需在车机「③ 刷写仪表」重新打包并刷写后生效。</div></div>"
 
                 + "<div class='card'><div class='ct'>3. 30 层车模 & 完整主题套装 (.zip)</div>"
                 + "<div class='row'>"
@@ -1115,11 +1225,24 @@ public final class LanLogServer {
                 + "<a class='btn pri flex1' href='/api/pack/export?t=" + tok + "'>📦 打包下载当前套装 (.zip)</a>"
                 + "<label class='btn on flex1'>📥 导入主题套装 (.zip)<input type='file' accept='.zip,application/zip' style='display:none' onchange='importPack(this)'></label>"
                 + "</div>"
-                + "<div id='packHint' class='hint'>套装格式：wallpapers/day.png、night.png (1280×480)、icons/eco|std|spt.png (256×256)、nomcar/*.png (30图层)。导入时车机端自动严格校验每张图的魔数、通道与尺寸，不合格将拒绝写入。</div></div>"
+                + "<div id='packHint' class='hint'>套装支持 wallpapers/day|night.png、icons/eco|std|spt.png、nomcar/*.png（也兼容子目录里的 Bg_1/Bg_2.png）。</div></div>"
+
+                + "<div class='card'><div class='ct'>4. 在线主题套装库（敬请期待）</div>"
+                + "<div class='hint'>后续版本将提供多套精选壁纸 / 图标 / 30 层车模一键下载切换。</div></div>"
                 + "</div>"
 
-                // ---------------- TAB 2: DIAGNOSTICS ----------------
+                // ---------------- TAB 2: DIAGNOSTICS & OTA EXTRACT ----------------
                 + "<div id='p2' class='pane'>"
+                + "<div class='card'><div class='ct'>提取 OTA 仪表盘包 & 车型指纹发给作者</div>"
+                + "<div class='row'>"
+                + "<button class='pri flex1' onclick='scanOta(true)'>📦 扫描并提取 OTA 包</button>"
+                + "<button class='flex1' onclick='scanOta(false)'>🪪 仅导出车型指纹</button>"
+                + "</div>"
+                + "<div class='row' style='font-size:12px'><label style='display:flex;align-items:center;gap:6px'><input id='cbRedact' type='checkbox'> 脱敏导出（隐藏 VIN / MAC / 序列号，发公开群/Issue 建议勾选）</label></div>"
+                + "<div class='row'><a id='btnDlOta' class='btn on flex1' href='/api/ota/download?t=" + tok + "' style='display:none'>⬇️ 下载最新 OTA 提取包到手机</a></div>"
+                + "<div class='row'><a id='btnDlApk' class='btn pri flex1' href='/api/update/apk?t=" + tok + "' style='display:none'>⬇️ 下载车机缓存的新版 APK</a></div>"
+                + "<div id='otaHint' class='hint'>默认不脱敏；下载后可通过网盘 / 群 / 邮箱发给作者用于新车型适配。</div></div>"
+
                 + "<div class='row'>"
                 + "<button class='pri' onclick='copyAll()'>📋 一键复制日志</button>"
                 + "<a class='btn' href='/download?t=" + tok + "'>⬇️ 下载 .txt</a>"
@@ -1134,6 +1257,8 @@ public final class LanLogServer {
                 + "<button class='chip' onclick=\"setTag(this,'MEDIA')\">歌词封面</button>"
                 + "<button class='chip' onclick=\"setTag(this,'MIRROR')\">投屏</button>"
                 + "<button class='chip' onclick=\"setTag(this,'LAN')\">手机控台</button>"
+                + "<button class='chip' onclick=\"setTag(this,'OTA')\">OTA提取</button>"
+                + "<button class='chip' onclick=\"setTag(this,'UPDATE')\">更新</button>"
                 + "<button class='chip' onclick=\"setTag(this,'UPGRADE')\">刷写</button>"
                 + "</div>"
                 + "<pre id='log'>正在加载诊断日志…</pre>"
@@ -1143,7 +1268,7 @@ public final class LanLogServer {
                 + "<script>"
                 + "const TOK='" + tok + "'; let ST={}; let curTag=''; let autoTimer=null; let lastText=''; let pipTimer=null;"
                 + "let wpSlot='day', wpFileObj=null, wpImg=null, cCx=0.5, cCy=0.5, cZoom=1.0, dragging=false, lx=0, ly=0;"
-                + "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',2600);}"
+                + "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',3600);}"
                 + "function showTab(i,el){document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('act',idx===i));document.querySelectorAll('.tab').forEach(b=>b.classList.remove('act'));el.classList.add('act');if(i===1)refreshAssets();if(i===2)loadLogs();}"
                 + "async function api(p,body){const r=await fetch(p+(p.includes('?')?'&':'?')+'t='+TOK,body!==undefined?{method:'POST',body:typeof body==='string'?body:JSON.stringify(body)}:{});return r.json();}"
                 + "async function refreshState(){try{ST=await api('/api/state');renderState();}catch(e){}}"
@@ -1151,6 +1276,7 @@ public final class LanLogServer {
                 + "function setPri(id,on){const e=document.getElementById(id);if(e)e.classList.toggle('pri',!!on);}"
                 + "function renderState(){"
                 + "const pl=document.getElementById('pill');pl.textContent=ST.online?('在线 · '+ST.fw):'等待仪表连入';pl.className='pill'+(ST.online?' ok':'');"
+                + "document.getElementById('dirtyBanner').style.display=ST.dirty?'block':'none';"
                 + "['sky_balanced','fusion_pro','lyric_cinema'].forEach(p=>setPri('pr_'+p,ST.preset===p));"
                 + "['auto','day','night'].forEach(m=>setPri('th_'+m,ST.themeMode===m));"
                 + "setOn('btnDate',ST.syncDate);setOn('btnNav',ST.amapNav);setOn('btnLyr',ST.btLyrics);setOn('btnAlb',ST.showAlbum);"
@@ -1168,10 +1294,13 @@ public final class LanLogServer {
                 + "const off=(ST.lyricOffsetMs||0)/1000;document.getElementById('vOff').textContent=(off>0?'+':'')+off.toFixed(1)+'s';"
                 + "document.getElementById('castInfo').textContent='状态: '+ST.castLabel+' · 区域: '+ST.regionLabel+' · 目标: '+ST.targetLabel;"
                 + "document.getElementById('songInfo').textContent='当前歌曲: '+(ST.song?ST.song+(ST.artist?' - '+ST.artist:''):'无');"
+                + "document.getElementById('vehInfo').textContent=(ST.vehicleSummary||'未知')+' | 打包素材: '+(ST.assetSummary||'');"
+                + "const bo=document.getElementById('btnDlOta');bo.style.display=ST.otaReady?'inline-flex':'none';if(ST.otaReady)bo.textContent='⬇️ 下载 '+ST.otaName+' ('+ST.otaSizeKb+' KB)';"
+                + "document.getElementById('btnDlApk').style.display=ST.updateApkReady?'inline-flex':'none';"
                 + "const sel=document.getElementById('appSel');if(sel.options.length>1)sel.value=ST.targetPkg||'';"
                 + "}"
                 + "async function cfg(obj){const r=await api('/api/config',obj);if(r.ok){ST=r.state;renderState();toast('已同步到车机与仪表');}else toast(r.error||'失败');}"
-                + "async function act(a){const r=await api('/api/action',{action:a});if(r.ok){ST=r.state;renderState();refreshAssets();toast('操作完成');}else toast(r.error||'失败');}"
+                + "async function act(a){const r=await api('/api/action',{action:a});if(r.ok){ST=r.state;renderState();refreshAssets();toast('操作完成（若改壁纸/图标请到车机重新刷写）');}else toast(r.error||'失败');}"
                 + "function toggleFlag(k){const o={};o[k]=!ST[k];cfg(o);}"
                 + "function toggleCast(){act(ST.casting?'cast_stop':'cast_start');}"
                 + "function toggleScale(){cfg({scaleMode:ST.scaleMode==='contain'?'cover':'contain'});}"
@@ -1185,11 +1314,15 @@ public final class LanLogServer {
                 + "sel.value=ST.targetPkg||'';}catch(e){}}"
                 + "function pickApp(){const sel=document.getElementById('appSel');const opt=sel.options[sel.selectedIndex];"
                 + "const lbl=sel.value?opt.textContent.replace(/ \\([^)]*\\)$/,'') : '当前车机屏幕';cfg({targetPkg:sel.value,targetLabel:lbl});}"
+                + "async function scanOta(incOta){toast(incOta?'正在扫描车机 OTA 目录，请稍候…':'正在采集车型指纹…');"
+                + "const redact=!!document.getElementById('cbRedact').checked;"
+                + "const r=await api('/api/ota/scan',{includeOta:incOta,redact:redact});"
+                + "if(r.ok){ST=r.state;renderState();document.getElementById('otaHint').textContent=r.msg;toast(r.msg);}else toast(r.error||'扫描失败');}"
                 // ---- Wallpaper Canvas Cropper ----
-                + "function setWpSlot(s){wpSlot=s;setPri('slotDay',s==='day');setPri('slotNight',s==='night');if(!wpFileObj)loadExistingWp();}"
+                + "function setWpSlot(s){if(wpSlot===s)return;wpSlot=s;wpFileObj=null;document.getElementById('wpFile').value='';setPri('slotDay',s==='day');setPri('slotNight',s==='night');loadExistingWp();}"
                 + "function loadExistingWp(){const img=new Image();img.onload=()=>{wpImg=img;cCx=0.5;cCy=0.5;cZoom=1;document.getElementById('cropZoom').value=100;document.getElementById('vZoom').textContent='1.00×';drawCrop();};"
                 + "img.onerror=()=>{wpImg=null;drawCrop();};img.src='/api/asset?name='+wpSlot+'&t='+TOK+'&_='+Date.now();}"
-                + "function onWpFile(inp){const f=inp.files&&inp.files[0];if(!f)return;wpFileObj=f;const img=new Image();img.onload=()=>{wpImg=img;cCx=0.5;cCy=0.5;cZoom=1;document.getElementById('cropZoom').value=100;document.getElementById('vZoom').textContent='1.00×';drawCrop();};img.src=URL.createObjectURL(f);}"
+                + "function onWpFile(inp){const f=inp.files&&inp.files[0];if(!f)return;wpFileObj=f;const img=new Image();img.onload=()=>{wpImg=img;cCx=0.5;cCy=0.5;cZoom=1;document.getElementById('cropZoom').value=100;document.getElementById('vZoom').textContent='1.00×';drawCrop();};img.onerror=()=>{wpFileObj=null;toast('图片无法解码（若为 iPhone HEIC 请截图或转成 JPG/PNG）');};img.src=URL.createObjectURL(f);}"
                 + "function setCropZoom(z){cZoom=Math.max(1,Math.min(4,z));document.getElementById('vZoom').textContent=cZoom.toFixed(2)+'×';clampCrop();drawCrop();}"
                 + "function resetCrop(){cCx=0.5;cCy=0.5;setCropZoom(1);document.getElementById('cropZoom').value=100;}"
                 + "function clampCrop(){if(!wpImg)return;const cw=640,ch=240,sw=wpImg.width,sh=wpImg.height,sc=Math.max(cw/sw,ch/sh)*cZoom;"
@@ -1207,7 +1340,7 @@ public final class LanLogServer {
                 + "cvEl.addEventListener('pointerup',()=>dragging=false);cvEl.addEventListener('pointercancel',()=>dragging=false);"
                 + "async function uploadWp(){if(!wpFileObj){toast('请先从手机相册选择一张图片');return;}toast('正在上传并生成 1280×480 RGBA PNG…');"
                 + "const r=await fetch('/api/upload/wallpaper?slot='+wpSlot+'&cx='+cCx.toFixed(4)+'&cy='+cCy.toFixed(4)+'&zoom='+cZoom.toFixed(3)+'&t='+TOK,{method:'POST',body:wpFileObj});"
-                + "const j=await r.json();if(j.ok){ST=j.state;wpFileObj=null;renderState();loadExistingWp();toast(j.msg);}else toast(j.error||'上传失败');}"
+                + "const j=await r.json();if(j.ok){ST=j.state;wpFileObj=null;document.getElementById('wpFile').value='';renderState();loadExistingWp();toast(j.msg);}else toast(j.error||'上传失败');}"
                 + "async function uploadIcon(slot,inp){const f=inp.files&&inp.files[0];if(!f)return;toast('正在规范化图标…');"
                 + "const r=await fetch('/api/upload/icon?slot='+slot+'&t='+TOK,{method:'POST',body:f});const j=await r.json();"
                 + "if(j.ok){ST=j.state;renderState();refreshAssets();toast(j.msg);}else toast(j.error||'失败');inp.value='';}"

@@ -8,16 +8,15 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
 
-/** Theme profiles + preference keys shared by the UI, nav bridge and media service (v3.0). */
+/** Theme profiles + preference keys shared by the UI, nav bridge and media service (v3.8). */
 public class ThemeState {
     public static final String PREFS = "cluster_prefs";
     public static final String KEY_THEME = "theme";
     public static final String KEY_THEME_AUTO = "theme_auto";
-    public static final String KEY_THEME_MODE = "theme_mode";    // auto | day | night | purple
+    public static final String KEY_THEME_MODE = "theme_mode";    // auto | day | night (placeholder for future downloadable theme packs)
     public static final String THEME_MODE_AUTO = "auto";
     public static final String THEME_MODE_DAY = "day";
     public static final String THEME_MODE_NIGHT = "night";
-    public static final String THEME_MODE_PURPLE = "purple";
     public static final String KEY_AMAP_NAV = "amap_nav";
     public static final String KEY_BT_LYRICS = "bt_lyrics";
     public static final String KEY_SYNC_DATE = "sync_date";
@@ -66,36 +65,36 @@ public class ThemeState {
             "#FFFFFF", "#DCE9F9", "#A6BDD8", "#88A4C4",
             "#FFFFFF", "#9AB2CE", "#3CE69A", "#7CC8FF");
 
-    public static final Profile PURPLE = new Profile(
-            "purple", "CustomBg2", "NavCardBg_Purple", "PillBg_Purple", "MapMask_Night", "AlbumFrame_Night",
-            "#180F30", "#A85CFF", "#FFFFFF",
-            "#FFFFFF", "#E3D6FA", "#B8A2DE", "#9E84C8",
-            "#FFFFFF", "#B29ED4", "#4AE8A8", "#C89CFF");
+    // Placeholder extension point: future downloadable theme packs can register extra Profile entries here.
 
     public static Profile forName(String name) {
         if ("day".equals(name)) return DAY;
-        if ("purple".equals(name)) return PURPLE;
         return NIGHT;
     }
 
     public static String effectiveTheme(Context ctx) {
         String m = mode(ctx);
         if (THEME_MODE_DAY.equals(m)) return "day";
-        if (THEME_MODE_PURPLE.equals(m)) return "purple";
         if (THEME_MODE_NIGHT.equals(m)) return "night";
         return systemNight(ctx) ? "night" : "day";
     }
 
     public static void migrateThemeMode(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (sp.contains(KEY_THEME_MODE)) return;
+        if (sp.contains(KEY_THEME_MODE)) {
+            String cur = sp.getString(KEY_THEME_MODE, THEME_MODE_AUTO);
+            if ("purple".equals(cur)) {
+                sp.edit().putString(KEY_THEME_MODE, THEME_MODE_AUTO).apply();
+            }
+            return;
+        }
         String m;
         if (sp.getBoolean(KEY_THEME_AUTO, false)) {
             m = THEME_MODE_AUTO;
         } else {
             String t = sp.getString(KEY_THEME, "");
             m = THEME_MODE_DAY.equals(t) ? THEME_MODE_DAY
-                    : THEME_MODE_PURPLE.equals(t) ? THEME_MODE_PURPLE : THEME_MODE_NIGHT;
+                    : THEME_MODE_NIGHT.equals(t) ? THEME_MODE_NIGHT : THEME_MODE_AUTO;
         }
         sp.edit().putString(KEY_THEME_MODE, m).apply();
     }
@@ -107,8 +106,7 @@ public class ThemeState {
     private static String mode(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String m = sp.getString(KEY_THEME_MODE, THEME_MODE_AUTO);
-        return THEME_MODE_DAY.equals(m) || THEME_MODE_NIGHT.equals(m) || THEME_MODE_PURPLE.equals(m)
-                ? m : THEME_MODE_AUTO;
+        return THEME_MODE_DAY.equals(m) || THEME_MODE_NIGHT.equals(m) ? m : THEME_MODE_AUTO;
     }
 
     public static boolean systemNight(Context ctx) {

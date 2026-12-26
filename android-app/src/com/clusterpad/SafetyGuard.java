@@ -126,17 +126,28 @@ public class SafetyGuard {
     public static class Report {
         public boolean ok;
         public boolean structureOk, crcOk, boundaryOk, modeOk, backupOk, vehicleOk;
+        public boolean modelOk = true;
         public boolean needVehicleConfirm;
+        public boolean canForceOverride;
+        public boolean forceOverrideApplied;
+        public String pkgHwid = "";
         public String detectedMode = "";
         public String expectedMode = "";
         public String vehicleMessage = "";
         public String codeSha256 = "";
+        public String modelSummary = "";
+        public final List<String> mismatchReasons = new ArrayList<>();
         public final List<String> lines = new ArrayList<>();
 
         public String summary() {
             StringBuilder sb = new StringBuilder();
             for (String l : lines) sb.append(l).append('\n');
-            sb.append("结论: ").append(ok ? "全部通过，可刷写" : "存在未通过项，禁止刷写");
+            if (forceOverrideApplied) {
+                sb.append("结论: 已通过二级「坚持刷入」跳过车型/哈希警告（风险自担）");
+            } else {
+                sb.append("结论: ").append(ok ? "全部通过，可刷写"
+                        : (canForceOverride ? "检测到车型/版本/哈希不匹配（可二级确认坚持刷入）" : "存在硬性未通过项，禁止刷写"));
+            }
             return sb.toString();
         }
     }
@@ -234,27 +245,35 @@ public class SafetyGuard {
             boolean magic = tagAt(h, 0, 4).equals("UPDF");
             int version = le32(h, 4);
             boolean totalOk = le32(h, 8) == len;
-            boolean hwid = tagAt(h, 16, 8).equals("HV10260P");
+            String hwidStr = tagAt(h, 16, 8).trim();
+            r.pkgHwid = hwidStr;
+            boolean hwid = hwidStr.equals("HV10260P");
             int appOff = le32(h, 0x1C), appSize = le32(h, 0x20);
             int baniOff = le32(h, 0x28), baniSize = le32(h, 0x2C);
             int romaOff = le32(h, 0x34), romaSize = le32(h, 0x38);
 
-            boolean struct = magic && version == 3 && totalOk && hwid
+            // Container structural validity (independent of HWID so mismatched-model packs can still be force-tested)
+            boolean containerOk = magic && version == 3 && totalOk
                     && appOff == FirmwarePacker.APP_OFF && appSize > 0
                     && baniOff == FirmwarePacker.BANI_OFF && baniSize > 0 && (long) baniOff + baniSize <= len
                     && romaOff == FirmwarePacker.ROMA_OFF && romaSize > 0 && (long) romaOff + romaSize <= len
                     && (long) romaOff + romaSize <= MAX_SIZE
                     && (long) appOff + appSize <= baniOff;
-            if (struct) {
+            if (containerOk) {
                 byte[] t = new byte[4];
                 raf.seek(baniOff); raf.readFully(t); String baniTag = tagAt(t, 0, 4);
                 raf.seek(romaOff); raf.readFully(t); String romaTag = tagAt(t, 0, 4);
-                struct = baniTag.equals("BANI") && romaTag.equals("ROMA");
+                containerOk = baniTag.equals("BANI") && romaTag.equals("ROMA");
             }
-            r.structureOk = struct;
-            r.lines.add("1. 固件结构: " + (struct ? "OK" : "FAIL") + " (" + len + " B, "
-                    + (magic ? "UPDF" : "bad-magic") + ", " + (hwid ? "HV10260P" : "bad-hwid") + ")");
-            if (!struct) return;
+            boolean struct = containerOk && hwid;
+            r.structureOk = containerOk;
+            if (containerOk && !hwid) {
+                r.modelOk = false;
+                r.mismatchReasons.add("固件包 HWID=" + hwidStr + " ≠ 基准 HV10260P");
+            }
+            r.lines.add("1. 固件结构: " + (struct ? "OK" : (containerOk ? "WARN(HWID不匹配)" : "FAIL"))
+                    + " (" + len + " B, " + (magic ? "UPDF" : "bad-magic") + ", " + hwidStr + ")");
+            if (!containerOk) return;
 
             int hcrc = le32(h, 0x0C);
             int calcH = crcRange(raf, 0, len, 0x0C, 4, 0xFFFFFFFF);
@@ -281,6 +300,7 @@ public class SafetyGuard {
             if (manifest == null || manifest.stockCodeSha256.isEmpty()) {
                 r.boundaryOk = false;
                 r.detectedMode = "unknown";
+                r.mismatchReasons.add("缺少内置官方代码哈希清单");
                 r.lines.add("3. 代码签名校验: FAIL (缺少内置官方代码哈希清单)");
                 return;
             }
@@ -307,6 +327,7 @@ public class SafetyGuard {
             } else {
                 r.detectedMode = "tampered";
                 r.boundaryOk = false;
+                r.mismatchReasons.add("代码段/钩子哈希与当前官方清单不匹配 (sha256=" + codeSha.substring(0, 12) + "…)");
                 r.lines.add("3. 代码哈希: FAIL (代码段/钩子被修改或与当前 App 不匹配! sha256="
                         + codeSha.substring(0, 16) + "…)");
             }
@@ -324,15 +345,16 @@ public class SafetyGuard {
     public static String validateStockUpdateFile(File f, Manifest manifest) {
         Report r = new Report();
         inspectFirmwareFile(f, manifest, r);
-        if (!r.structureOk) return "结构校验失败";
+        if (!r.structureOk || !VehicleIdentity.EXPECTED_HWID.equals(r.pkgHwid)) return "结构或硬件标识校验失败";
         if (!r.crcOk) return "CRC 校验失败";
         if (!r.boundaryOk) return "代码段哈希校验失败（可能已被篡改或版本不匹配）";
         if (!"assets-only".equals(r.detectedMode)) return "检测到自定义代码钩子，不是原厂固件";
         return null;
     }
 
-    /** Inspect zip entries: reject duplicates, unexpected sizes, zip bombs, and verify mcuapp.bin SHA-256. */
-    private static String extractAndVerifyZip(File zip, Manifest manifest, File dstUpdateBin) throws Exception {
+    /** Inspect zip entries: reject duplicates, unexpected sizes, zip bombs; returns mcu mismatch error separately. */
+    private static String extractAndVerifyZip(File zip, Manifest manifest, File dstUpdateBin,
+                                                boolean strictMcu, List<String> mismatchOut) throws Exception {
         if (zip == null || !zip.isFile() || zip.length() <= 0 || zip.length() > MAX_ZIP_SIZE) {
             return "升级包 zip 不存在或大小异常";
         }
@@ -355,12 +377,14 @@ public class SafetyGuard {
             if (me.getSize() <= 0 || me.getSize() > 2L * 1024 * 1024 || ue.getSize() <= 0 || ue.getSize() > MAX_SIZE) {
                 return "zip 条目大小异常";
             }
-            // Verify mcuapp.bin exact size & SHA-256 (prevents mismatched/corrupted/bomb mcuapp.bin)
-            long mcuLimit = manifest != null && manifest.mcuappSize > 0 ? manifest.mcuappSize : 512 * 1024;
+            // Verify mcuapp.bin size & SHA-256 (hard limit prevents zip-bomb; mismatch can be overridden if requested)
+            long mcuLimit = Math.max(2L * 1024 * 1024, manifest != null ? manifest.mcuappSize : 512 * 1024);
             String mcuSha = copyLimitedAndHash(zf.getInputStream(me), null, mcuLimit);
             if (manifest != null && !manifest.mcuappSha256.isEmpty()) {
                 if (me.getSize() != manifest.mcuappSize || !mcuSha.equals(manifest.mcuappSha256)) {
-                    return "mcuapp.bin 哈希或大小与本版本底包不匹配 (" + mcuSha.substring(0, 12) + "…)";
+                    String msg = "mcuapp.bin 哈希或大小与本版本底包不匹配 (" + mcuSha.substring(0, 12) + "…)";
+                    if (strictMcu) return msg;
+                    if (mismatchOut != null) mismatchOut.add(msg);
                 }
             }
             copyLimitedAndHash(zf.getInputStream(ue), dstUpdateBin, MAX_SIZE);
@@ -374,7 +398,7 @@ public class SafetyGuard {
         File tmp = null;
         try {
             tmp = new File(ctx.getCacheDir(), "backup_check_" + System.nanoTime() + ".bin");
-            String zipErr = extractAndVerifyZip(zip, manifest, tmp);
+            String zipErr = extractAndVerifyZip(zip, manifest, tmp, true, null);
             if (zipErr != null) return zipErr;
             return validateStockUpdateFile(tmp, manifest);
         } catch (Exception e) {
@@ -388,6 +412,17 @@ public class SafetyGuard {
     }
 
     public static Report inspect(Context ctx, File zip, String expectedMode, boolean userConfirmed) {
+        return inspect(ctx, zip, expectedMode, userConfirmed, false);
+    }
+
+    /**
+     * Layered safety inspection:
+     *  - HARD BLOCK (never overridable): missing/corrupt zip, zip bomb, invalid UPDF container,
+     *    triple CRC failure, and VehicleState.UNSAFE (|speed| > 0.5 m/s).
+     *  - DEFAULT BLOCK + 2-step forceOverride: model / cmd-112 / HWID / code-hash / mcuapp / mode / backup mismatch.
+     */
+    public static Report inspect(Context ctx, File zip, String expectedMode,
+                                 boolean userConfirmed, boolean forceOverride) {
         Report r = new Report();
         r.expectedMode = expectedMode == null ? "" : expectedMode;
         Manifest manifest = loadManifest(ctx);
@@ -398,11 +433,13 @@ public class SafetyGuard {
                 return r;
             }
             tmp = new File(ctx.getCacheDir(), "safety_" + System.nanoTime() + ".bin");
-            String zipErr = extractAndVerifyZip(zip, manifest, tmp);
+            List<String> zipMismatches = new ArrayList<>();
+            String zipErr = extractAndVerifyZip(zip, manifest, tmp, false, zipMismatches);
             if (zipErr != null) {
                 r.lines.add("1. 固件结构: FAIL (" + zipErr + ")");
                 return r;
             }
+            r.mismatchReasons.addAll(zipMismatches);
 
             inspectFirmwareFile(tmp, manifest, r);
             if (!r.structureOk || !r.crcOk) return r;
@@ -410,14 +447,42 @@ public class SafetyGuard {
             boolean modeOk = r.boundaryOk && (r.expectedMode.isEmpty() || "auto".equals(r.expectedMode)
                     || r.expectedMode.equals(r.detectedMode));
             r.modeOk = modeOk;
+            if (!modeOk && r.boundaryOk) {
+                r.mismatchReasons.add("模式不匹配 (选择 " + r.expectedMode + ", 实际 " + r.detectedMode + ")");
+            }
             r.lines.add("4. 模式匹配: " + (modeOk ? "OK" : "FAIL")
                     + " (选择 " + (r.expectedMode.isEmpty() ? "自动" : r.expectedMode)
                     + ", 实际 " + r.detectedMode + ")");
 
             r.backupOk = BackupManager.hasValidBackup(ctx);
+            if (!r.backupOk) r.mismatchReasons.add("本地原厂回滚备份未就绪");
             r.lines.add("5. 回滚包校验: " + (r.backupOk
                     ? "OK (" + BackupManager.originLabel(ctx) + ", SHA-256 匹配)"
-                    : "FAIL (请先导入原厂包生成备份)"));
+                    : "FAIL (建议先备好 FAT32 U 盘原厂回滚包)"));
+
+            // Model / vehicle identity check (real getprop + cmd 112 + package HWID)
+            VehicleIdentity.Snapshot snap = VehicleIdentity.capture(ctx);
+            VehicleIdentity.MatchResult mr = VehicleIdentity.evaluateModelMatch(
+                    snap.model, snap.product, snap.cluster112Ascii, r.pkgHwid);
+            r.modelSummary = mr.summary;
+            if (mr.severity == VehicleIdentity.Severity.MISMATCH) {
+                r.modelOk = false;
+                for (String rs : mr.reasons) {
+                    if (!r.mismatchReasons.contains(rs)) r.mismatchReasons.add(rs);
+                }
+                r.lines.add("7. 车型校验: FAIL (" + mr.summary + " · " + joinStrings(mr.reasons) + ")");
+            } else if (mr.severity == VehicleIdentity.Severity.WARN_UNKNOWN) {
+                r.modelOk = true;
+                r.lines.add("7. 车型校验: 提示 (" + mr.summary + ")");
+            } else {
+                r.modelOk = true;
+                r.lines.add("7. 车型校验: OK (" + mr.summary + ")");
+            }
+
+            if (!zipMismatches.isEmpty()) {
+                r.boundaryOk = false;
+                r.lines.add("3b. MCU校验: FAIL (" + joinStrings(zipMismatches) + ")");
+            }
 
             VehicleState.Result vr = VehicleState.check(ctx);
             r.vehicleMessage = vr.message;
@@ -434,7 +499,21 @@ public class SafetyGuard {
                 r.lines.add("6. 车辆状态: " + (userConfirmed ? "OK (已手动确认 P 档+手刹)" : "需勾选确认")
                         + " (" + vr.message + ")");
             }
-            r.ok = r.structureOk && r.crcOk && r.boundaryOk && r.modeOk && r.backupOk && r.vehicleOk;
+
+            boolean hardOk = r.structureOk && r.crcOk && vr.state != VehicleState.State.UNSAFE && userConfirmed;
+            boolean strictAllOk = hardOk && r.boundaryOk && r.modeOk && r.backupOk && r.modelOk
+                    && zipMismatches.isEmpty() && VehicleIdentity.EXPECTED_HWID.equals(r.pkgHwid);
+
+            r.canForceOverride = hardOk && !strictAllOk;
+            if (strictAllOk) {
+                r.ok = true;
+            } else if (forceOverride && hardOk) {
+                r.ok = true;
+                r.forceOverrideApplied = true;
+                r.lines.add("⚠ 用户已二次确认「坚持刷入」，跳过车型/哈希/备份不匹配限制（风险自担）");
+            } else {
+                r.ok = false;
+            }
             return r;
         } catch (Exception e) {
             r.ok = false;
@@ -446,5 +525,14 @@ public class SafetyGuard {
                 tmp.delete();
             }
         }
+    }
+
+    private static String joinStrings(List<String> list) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append("; ");
+            sb.append(list.get(i));
+        }
+        return sb.toString();
     }
 }

@@ -53,16 +53,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * ClusterPad v3.2 Consumer Control Center:
+ * ClusterPad v3.8 Control Center:
  *  Left  = Live interactive 1280x480 cluster preview (drag date / nav / lyrics, double-tap to reset)
- *  Right = 3 clean consumer tabs:
+ *  Right = 4 clear tabs:
  *          1. 仪表联动 (default home: style presets, nav & live map, music/album/lyrics, date & theme)
- *          2. 壁纸与车模 (day/night wallpaper crop, drive mode icons, 30-piece car model)
- *          3. 刷写仪表 (3-step foolproof upgrade + 6-gate safety check + factory rollback)
- *  Header "⚙ 高级" button holds all engineering / network / diagnostic / raw options out of sight.
+ *          2. 壁纸车模 (day/night wallpaper crop, drive mode icons + reset, 30-piece car model, dirty banner)
+ *          3. 刷写仪表 (per-asset stock/builtin/custom selector, model/112 check, disclaimer & force-flash, FAT32 rollback)
+ *          4. 手机控台 (auto-started LAN Web Studio large QR, OTA package extractor, update check, disclaimer & guide)
+ *  Header "⚙ 高级" button holds engineering / network / update repo / diagnostic options out of sight.
  */
 public class MainActivity extends Activity {
-    private static final int BUNDLE_BASE_VER = 37;
+    private static final int BUNDLE_BASE_VER = 38;
 
     private static volatile MainActivity activeInstance;
     public static void notifyExternalConfigChanged() {
@@ -81,37 +82,47 @@ public class MainActivity extends Activity {
     // Left pane
     private ClusterPreviewView preview;
     private TextView tvConnPill, tvStatusBar;
-    private final Button[] themeChips = new Button[3];
+    private final Button[] themeChips = new Button[3]; // auto | day | night
     private Button chipMode;
 
-    // Right pane tabs (3 tabs)
-    private final Button[] tabButtons = new Button[3];
-    private final View[] panels = new View[3];
-    private final ScrollView[] tabScrolls = new ScrollView[3];
+    // Right pane tabs (4 tabs)
+    private final Button[] tabButtons = new Button[4];
+    private final View[] panels = new View[4];
+    private final ScrollView[] tabScrolls = new ScrollView[4];
     private int currentTab = 0;
 
     // Tab 0: 仪表联动
     private LinearLayout permBanner, pipTunerBox;
     private TextView tvPermStatus, tvMapStatus, tvLyricFontVal, tvLyricOffset;
     private TextView tvPipWVal, tvPipHVal, tvPipXVal, tvPipYVal, tvPipOpVal;
-    private Button btnMapToggle, btnMapShape, btnTargetApp, btnScaleMode, btnCropRegion;
+    private Button btnMapToggle, btnMapShape, btnTargetApp, btnScaleMode, btnCropRegion, btnPipFold;
     private final Button[] presetButtons = new Button[3];
     private CheckBox cbAmap, cbBt, cbShowAlbum, cbDate;
     private SeekBar sbLyricFont, sbPipW, sbPipH, sbPipX, sbPipY, sbPipOp;
     private RadioGroup rgDayNight;
     private RadioButton rbFollowCar, rbForceDay, rbForceNight;
+    private boolean pipExpanded = false;
 
     // Tab 1: 壁纸与车模
+    private LinearLayout visualDirtyBanner;
     private TextView tvDayName, tvNightName, tvDimVal, tvIconEco, tvIconStd, tvIconSpt, tvCarStatus;
     private Button btnRecropDay, btnRecropNight;
     private SeekBar sbDim;
 
     // Tab 2: 刷写仪表
-    private TextView tvBaseMode, tvBackupStatus, tvProgress, tvConfirm;
-    private Button btnBuild, btnFlash;
+    private LinearLayout flashDirtyBanner;
+    private TextView tvBaseMode, tvBackupStatus, tvProgress, tvConfirm, tvVehicleInfo;
+    private Button btnBuild, btnFlash, btnForceFlash;
+    private Button[] srcWpBtns = new Button[3], srcIconBtns = new Button[3], srcCarBtns = new Button[3];
     private CheckBox cbConfirm;
     private LinearLayout gateContainer;
     private ProgressBar pbUpgrade;
+
+    // Tab 3: 手机控台 & 工具
+    private android.widget.ImageView ivPhoneQr;
+    private TextView tvPhoneUrl, tvPhoneStatus, tvOtaStatus, tvUpdateStatus;
+    private Button btnPhoneToggle;
+    private CheckBox cbOtaRedact;
 
     // Runtime state
     private Protocol.Sender sender;
@@ -126,10 +137,12 @@ public class MainActivity extends Activity {
     private int confirmCountdown = 0;
     private int confirmGen = 0;
     private File lastZip;
+    private int lastBuiltRev = -1;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
     private boolean lastAutoLayoutSupported = false;
     private long previewNavSeenAt = -1, previewLyricSeenAt = -1;
+    private boolean updateCheckedThisLaunch = false;
 
     // ---------------- periodic UI sync ----------------
     private final Runnable previewTick = new Runnable() {
@@ -205,6 +218,8 @@ public class MainActivity extends Activity {
                 setStatus((ok ? "刷写完成: " : "刷写失败: ") + msg);
                 toast(msg);
                 refreshBackupStatus();
+                refreshDirtyBanners();
+                refreshVehicleInfoUi();
             });
         }
     };
@@ -213,6 +228,7 @@ public class MainActivity extends Activity {
         @Override public void onConnectionChanged(boolean connected, String endpoint) {
             ui.post(() -> {
                 updateConnPill();
+                refreshVehicleInfoUi();
                 setStatus(connected ? "仪表已连接（高速双向通道）" : "仪表通道已断开，等待自动重连");
             });
         }
@@ -236,6 +252,7 @@ public class MainActivity extends Activity {
         activeInstance = this;
         enterImmersiveMode();
         sp = getSharedPreferences(ThemeState.PREFS, MODE_PRIVATE);
+        ThemeState.migrateThemeMode(this);
         nightDim = sp.getInt("night_dim", 35);
         showDate = sp.getBoolean(ThemeState.KEY_SYNC_DATE, true);
         loadingUi = true;
@@ -246,6 +263,13 @@ public class MainActivity extends Activity {
         PermissionAutoGrant.ensure(this);
         loadStateFromDisk();
         renderPreviewState();
+        startPhoneStudioAsync(false); // Auto-start LAN Phone Studio so Tab 4 QR is immediately ready
+        if (!AppConfig.isDisclaimerAccepted(this)) {
+            ui.post(this::showFirstLaunchDisclaimer);
+        } else if (AppConfig.isAutoCheckEnabled(this) && !updateCheckedThisLaunch) {
+            updateCheckedThisLaunch = true;
+            checkForUpdates(true);
+        }
     }
 
     @Override protected void onStart() {
@@ -467,12 +491,13 @@ public class MainActivity extends Activity {
         leftLp.setMargins(0, 0, dp(6), 0);
         root.addView(left, leftLp);
 
-        // Top header bar: Title + single clean Connection Pill + ⚙ 高级
+        // Top header bar: Title + single clean Connection Pill + ℹ 关于/免责 + ⚙ 高级
         LinearLayout head = row();
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.addView(tv("ClusterPad", 22, 0xFFF2F7FF, true));
-        brand.addView(tv("v3.7 · 仪表盘控制中心", 12, 0xFF839AB8, false));
+        brand.addView(tv("v" + AppConfig.APP_VERSION + " · 仪表控制中心（固件 v" + AppConfig.BUNDLED_FW_VERSION + "）",
+                12, 0xFF839AB8, false));
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         tvConnPill = tv("● 等待仪表连入", 12, 0xFFFFC069, true);
@@ -480,10 +505,10 @@ public class MainActivity extends Activity {
         tvConnPill.setBackground(rr(0xFF2B2111, 12, 0xFF7A5622, 1));
         head.addView(tvConnPill);
 
-        Button btnQrLog = chipBtn("📱 手机控台", this::showLanQrLogDialog);
-        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(-2, dp(34));
-        qrLp.setMargins(dp(6), 0, 0, 0);
-        head.addView(btnQrLog, qrLp);
+        Button btnAbout = chipBtn("ℹ 免责/帮助", this::showAboutHelpDialog);
+        LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-2, dp(34));
+        abLp.setMargins(dp(6), 0, 0, 0);
+        head.addView(btnAbout, abLp);
 
         Button btnAdv = chipBtn("⚙ 高级", this::showAdvancedDialog);
         LinearLayout.LayoutParams advLp = new LinearLayout.LayoutParams(-2, dp(34));
@@ -491,13 +516,21 @@ public class MainActivity extends Activity {
         head.addView(btnAdv, advLp);
         addGap(left, head, 8);
 
-        // Quick preview switch bar (白天 / 黑夜 / 紫夜 / 驾驶模式)
+        // Quick preview switch bar (跟随车机 / 白天 / 黑夜 / 驾驶模式) — 紫夜 removed cleanly
         LinearLayout quick = row();
-        String[] tnames = {"白天", "黑夜", "紫夜"};
-        final String[] tvals = {"day", "night", "purple"};
+        String[] tnames = {"跟随车机", "白天", "黑夜"};
+        final String[] tvals = {ThemeState.THEME_MODE_AUTO, ThemeState.THEME_MODE_DAY, ThemeState.THEME_MODE_NIGHT};
         for (int i = 0; i < 3; i++) {
             final String v = tvals[i];
-            themeChips[i] = chipBtn(tnames[i], () -> selectTheme(v, true));
+            themeChips[i] = chipBtn(tnames[i], () -> {
+                if (ThemeState.THEME_MODE_AUTO.equals(v)) {
+                    sp.edit().putString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO).apply();
+                    refreshDayNightPicker();
+                    applyDayNightMode();
+                } else {
+                    selectTheme(v, true);
+                }
+            });
             addRow(quick, themeChips[i], 1f);
         }
         chipMode = chipBtn("模式：经济", () -> {
@@ -505,7 +538,7 @@ public class MainActivity extends Activity {
             preview.setMode(previewMode);
             updateLeftChips();
         });
-        addRow(quick, chipMode, 1.15f);
+        addRow(quick, chipMode, 1.05f);
         addGap(left, quick, 8);
 
         // Interactive 1280x480 Preview
@@ -531,11 +564,18 @@ public class MainActivity extends Activity {
             toast("已复位「" + UiStyle.widgetName(id) + "」默认位置");
             setStatus("已复位「" + UiStyle.widgetName(id) + "」默认位置");
         });
+        preview.setPipListener((x, y, w, h, finished) -> {
+            StreamingController.setPipRect(MainActivity.this, x, y, w, h);
+            syncPipControls();
+            if (finished) {
+                setStatus("已调整画中画：" + w + "×" + h + " @(" + x + "," + y + ")");
+            }
+        });
         LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(-1, 0, 1f);
         pvLp.setMargins(0, 0, 0, dp(6));
         left.addView(preview, pvLp);
 
-        left.addView(hint("提示：拖动画面里的日期 / 导航 / 歌词可实时调位置，双击即可复位。"));
+        left.addView(hint("提示：拖动日期/导航/歌词可调位置；画中画开启时可拖框体移动、拖右下角 ↘ 调大小。壁纸/图标/车模需刷写后生效。"));
 
         tvStatusBar = tv("就绪 · 实时联动已在后台运行", 12, 0xFF93AAC7, false);
         tvStatusBar.setSingleLine(true);
@@ -545,7 +585,7 @@ public class MainActivity extends Activity {
         sbLp.setMargins(0, dp(6), 0, 0);
         left.addView(tvStatusBar, sbLp);
 
-        // ---- Right Pane: 3 Clean Consumer Tabs ----
+        // ---- Right Pane: 4 Clear Tabs ----
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
         right.setBackground(rr(0xFF0B1420, 16, 0xFF1C2B40, 1));
@@ -553,24 +593,26 @@ public class MainActivity extends Activity {
         root.addView(right, new LinearLayout.LayoutParams(0, -1, 0.45f));
 
         LinearLayout tabBar = row();
-        String[] tabNames = {"① 仪表联动", "② 壁纸车模", "③ 刷写仪表"};
-        for (int i = 0; i < 3; i++) {
+        String[] tabNames = {"① 联动", "② 壁纸", "③ 刷写", "④ 手机控台"};
+        for (int i = 0; i < 4; i++) {
             final int idx = i;
             tabButtons[i] = makeBtn(tabNames[i], false, false, () -> switchTab(idx));
-            tabButtons[i].setTextSize(14);
+            tabButtons[i].setTextSize(13);
             tabButtons[i].setMinHeight(dp(40));
-            addRow(tabBar, tabButtons[i], 1f);
+            addRow(tabBar, tabButtons[i], i == 3 ? 1.25f : 1f);
         }
         addGap(right, tabBar, 8);
 
         panels[0] = buildLiveTab();
         panels[1] = buildVisualTab();
         panels[2] = buildFlashTab();
+        panels[3] = buildPhoneStudioTab();
 
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             ScrollView sv = new ScrollView(this);
             sv.setFillViewport(true);
-            sv.setVerticalScrollBarEnabled(false);
+            sv.setVerticalScrollBarEnabled(true);
+            sv.setScrollbarFadingEnabled(false);
             sv.addView(panels[i], new ViewGroup.LayoutParams(-1, -2));
             tabScrolls[i] = sv;
             sv.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
@@ -583,13 +625,20 @@ public class MainActivity extends Activity {
 
     private void switchTab(int idx) {
         currentTab = idx;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             if (tabScrolls[i] != null) tabScrolls[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             boolean active = (i == idx);
             tabButtons[i].setBackground(rr(active ? 0xFF2575FC : 0xFF132033, 11,
                     active ? 0xFF63A8FF : 0xFF243852, 1));
             tabButtons[i].setTextColor(active ? 0xFFFFFFFF : 0xFFA4B9D4);
             tabButtons[i].setTypeface(Typeface.create("sans-serif-medium", active ? Typeface.BOLD : Typeface.NORMAL));
+        }
+        if (idx == 2) {
+            refreshDirtyBanners();
+            refreshVehicleInfoUi();
+            refreshAssetSourceChips();
+        } else if (idx == 3) {
+            refreshPhoneStudioUi();
         }
     }
 
@@ -706,11 +755,30 @@ public class MainActivity extends Activity {
         addRow(rScreen, btnCropRegion, 0.54f);
         addGap(cNav, rScreen, 4);
 
-        // PiP custom size, position & opacity sliders (live-updates cluster & preview!)
+        LinearLayout rPipBar = row();
+        btnPipFold = chipBtn("▾ 展开画中画微调 / 预览拖改大小", () -> {
+            pipExpanded = !pipExpanded;
+            if (pipTunerBox != null) pipTunerBox.setVisibility(pipExpanded ? View.VISIBLE : View.GONE);
+            if (preview != null) preview.setShowPipPreview(pipExpanded || StreamingController.isRunning());
+            btnPipFold.setText(pipExpanded ? "▴ 收起画中画微调" : "▾ 展开画中画微调 / 预览拖改大小");
+        });
+        addRow(rPipBar, btnPipFold, 0.66f);
+        addRow(rPipBar, chipBtn("切到目标App", () -> {
+            String pkg = StreamingController.targetAppPackage(this);
+            if (pkg == null || pkg.isEmpty()) { toast("请先选择投屏目标 App"); return; }
+            new Thread(() -> {
+                boolean ok = StreamingController.launchTargetAppIfSelected(this);
+                ui.post(() -> toast(ok ? "已尝试切到目标 App" : "拉起失败，请手动打开目标 App"));
+            }, "manual-switch-cast").start();
+        }), 0.34f);
+        addGap(cNav, rPipBar, 4);
+
+        // PiP custom size, position & opacity sliders (collapsed by default for cleaner UI)
         pipTunerBox = new LinearLayout(this);
         pipTunerBox.setOrientation(LinearLayout.VERTICAL);
         pipTunerBox.setPadding(dp(8), dp(6), dp(8), dp(4));
         pipTunerBox.setBackground(rr(0xFF0A1422, 10, 0xFF20344E, 1));
+        pipTunerBox.setVisibility(pipExpanded ? View.VISIBLE : View.GONE);
 
         tvPipWVal = tv("", 12, 0xFFEAF2FF, true);
         sbPipW = makePipSlider(740, p -> { // 220..960
@@ -762,7 +830,7 @@ public class MainActivity extends Activity {
         pipTunerBox.addView(makeSliderRow("透明度", sbPipOp, tvPipOpVal));
         addGap(cNav, pipTunerBox, 4);
 
-        tvMapStatus = hint("实时投屏：未开启（640×352 高清无黑边 · 保持正确比例 · 低占用防卡顿）");
+        tvMapStatus = hint("实时投屏：未开启（注：投屏抓取当前前台屏幕；开启后自动拉起目标 App）");
         addGap(cNav, tvMapStatus, 4);
 
         LinearLayout rNavSub = row();
@@ -910,8 +978,23 @@ public class MainActivity extends Activity {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
 
+        // Prominent amber dirty banner when assets changed since last flash
+        visualDirtyBanner = new LinearLayout(this);
+        visualDirtyBanner.setOrientation(LinearLayout.HORIZONTAL);
+        visualDirtyBanner.setGravity(Gravity.CENTER_VERTICAL);
+        visualDirtyBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
+        visualDirtyBanner.setBackground(rr(0xFF3A270C, 12, 0xFFB87C24, 1));
+        TextView tvDirty = tv("⚠ 素材已修改，尚未刷入仪表！", 12, 0xFFFFD899, true);
+        visualDirtyBanner.addView(tvDirty, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button btnGoFlash = makeBtn("去刷写 →", true, false, () -> switchTab(2));
+        btnGoFlash.setMinHeight(dp(32));
+        btnGoFlash.setTextSize(12);
+        visualDirtyBanner.addView(btnGoFlash, new LinearLayout.LayoutParams(-2, dp(32)));
+        visualDirtyBanner.setVisibility(View.GONE);
+        addGap(l, visualDirtyBanner, 8);
+
         // 1. Wallpapers
-        LinearLayout cWp = card("仪表壁纸（自动裁剪 1280×480）");
+        LinearLayout cWp = card("仪表壁纸（自动裁剪 1280×480 · 刷写后生效）");
         LinearLayout rDay = row();
         tvDayName = tv("白天：内置城堡", 13, 0xFFDCE9F8, false);
         addRow(rDay, tvDayName, 0.46f);
@@ -945,6 +1028,7 @@ public class MainActivity extends Activity {
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 sp.edit().putInt("night_dim", nightDim).apply();
+                invalidateBuiltPackage();
             }
         });
         addRow(rDim, sbDim, 0.57f);
@@ -957,21 +1041,21 @@ public class MainActivity extends Activity {
         cWp.addView(rWpAct);
         addGap(l, cWp, 8);
 
-        // 2. Drive Mode Icons
-        LinearLayout cIcon = card("驾驶模式图标");
-        addGap(cIcon, hint("固件已保留内置 16 张蘑菇 / 星星 / 火焰图标，如需替换可点下方选图："), 6);
+        // 2. Drive Mode Icons (with reset buttons)
+        LinearLayout cIcon = card("驾驶模式图标（256×256 · 刷写后生效）");
+        addGap(cIcon, hint("可选替换经济 / 标准 / 运动图标；想保留原厂图标请到「③ 刷写」选择「原厂」。"), 6);
         LinearLayout rIc = row();
         tvIconEco = tv("内置", 11, 0xFF8CA4C2, false);
         tvIconStd = tv("内置", 11, 0xFF8CA4C2, false);
         tvIconSpt = tv("内置", 11, 0xFF8CA4C2, false);
-        addRow(rIc, makeIconColumn("经济图标", tvIconEco, REQ_ICON_ECO), 1f);
-        addRow(rIc, makeIconColumn("标准图标", tvIconStd, REQ_ICON_STD), 1f);
-        addRow(rIc, makeIconColumn("运动图标", tvIconSpt, REQ_ICON_SPT), 1f);
+        addRow(rIc, makeIconColumn("经济图标", tvIconEco, REQ_ICON_ECO, "eco"), 1f);
+        addRow(rIc, makeIconColumn("标准图标", tvIconStd, REQ_ICON_STD, "std"), 1f);
+        addRow(rIc, makeIconColumn("运动图标", tvIconSpt, REQ_ICON_SPT, "spt"), 1f);
         cIcon.addView(rIc);
         addGap(l, cIcon, 8);
 
         // 3. 30-piece Car Model
-        LinearLayout cCar = card("30 件套车模（转向灯已精准对齐）");
+        LinearLayout cCar = card("30 层车模（转向灯已精准对齐）");
         tvCarStatus = tv("车模：已内置精准对齐版 30 图层", 13, 0xFFB8CCE4, false);
         addGap(cCar, tvCarStatus, 6);
         LinearLayout rCar = row();
@@ -979,49 +1063,127 @@ public class MainActivity extends Activity {
         addRow(rCar, chipBtn("选 ZIP", this::pickNomCarZip), 0.33f);
         addRow(rCar, chipBtn("内置示例", this::loadBuiltinNomCar), 0.33f);
         cCar.addView(rCar);
-        addGap(l, cCar, 6);
+        addGap(l, cCar, 8);
 
-        addGap(l, hint("修改壁纸、图标或车模后，切到「③ 刷写仪表」生成升级包刷入即可生效。"), 4);
+        // 4. Experimental Dynamic Wallpaper (uses v3.7 UDP 10005 stream; no reflash required!)
+        LinearLayout cDynWp = card("✨ 动态壁纸（实验版 · 免刷机）");
+        cDynWp.addView(hint("通过 v3.7 投屏通道 (UDP 10005) 实时推送动态渐变/星空/日夜轮播；开启期间与投屏互斥，停用即恢复原画面。"));
+        LinearLayout rDyn1 = row();
+        for (int i = 0; i < 2; i++) {
+            final String mode = DynamicWallpaperRenderer.MODES[i];
+            final String lbl = DynamicWallpaperRenderer.LABELS[i];
+            addRow(rDyn1, chipBtn(lbl, () -> {
+                if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可开启"); return; }
+                String err = StreamingController.checkFirmwareSafety();
+                if (err != null) { toast(err); return; }
+                StreamingController.startDynamicWallpaper(this, mode,
+                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+                setStatus("已启动实验动态壁纸：" + lbl);
+                updateMapUi();
+            }), 1f);
+        }
+        addGap(cDynWp, rDyn1, 4);
+        LinearLayout rDyn2 = row();
+        for (int i = 2; i < 4; i++) {
+            final String mode = DynamicWallpaperRenderer.MODES[i];
+            final String lbl = DynamicWallpaperRenderer.LABELS[i];
+            addRow(rDyn2, chipBtn(lbl, () -> {
+                if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可开启"); return; }
+                String err = StreamingController.checkFirmwareSafety();
+                if (err != null) { toast(err); return; }
+                StreamingController.startDynamicWallpaper(this, mode,
+                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+                setStatus("已启动实验动态壁纸：" + lbl);
+                updateMapUi();
+            }), 1f);
+        }
+        addGap(cDynWp, rDyn2, 4);
+        cDynWp.addView(makeBtn("停止动态壁纸", false, true, () -> {
+            StreamingController.stop(this);
+            setStatus("已停止实验动态壁纸");
+            updateMapUi();
+        }));
+        addGap(l, cDynWp, 8);
+
+        // 5. Future Online Theme Library Placeholder
+        LinearLayout cLib = card("在线主题套装库（敬请期待）");
+        cLib.addView(hint("后续将提供多套精选壁纸 / 图标 / 30 层车模一键下载切换。当前可去「④ 手机控台」上传裁剪或导入套装。"));
+        addGap(l, cLib, 8);
+
+        addGap(l, makeBtn("前往「③ 刷写」生成并刷入仪表 →", true, false, () -> switchTab(2)), 6);
         refreshWallpaperLabels();
+        refreshDirtyBanners();
         return l;
     }
 
-    private View makeIconColumn(String label, TextView statusTv, int req) {
+    private View makeIconColumn(String label, TextView statusTv, int req, final String slot) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
         Button b = chipBtn(label, () -> pickImage(req));
         box.addView(b, new LinearLayout.LayoutParams(-1, dp(36)));
         statusTv.setGravity(Gravity.CENTER);
-        statusTv.setPadding(0, dp(3), 0, 0);
+        statusTv.setPadding(0, dp(3), 0, dp(2));
         box.addView(statusTv);
+        Button rst = chipBtn("恢复默认", () -> resetSingleIcon(slot));
+        rst.setTextSize(10);
+        rst.setPadding(dp(4), dp(2), dp(4), dp(2));
+        box.addView(rst, new LinearLayout.LayoutParams(-1, dp(26)));
         return box;
     }
 
-    // ---------------- Tab 2: 刷写仪表 (Foolproof 3-Step Wizard) ----------------
+    // ---------------- Tab 2: 刷写仪表 ----------------
     private View buildFlashTab() {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
+
+        flashDirtyBanner = new LinearLayout(this);
+        flashDirtyBanner.setOrientation(LinearLayout.HORIZONTAL);
+        flashDirtyBanner.setGravity(Gravity.CENTER_VERTICAL);
+        flashDirtyBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
+        flashDirtyBanner.setBackground(rr(0xFF3A270C, 12, 0xFFB87C24, 1));
+        flashDirtyBanner.addView(tv("⚠ 壁纸/图标/车模有未刷写变更，请重新点击第①步打包！", 12, 0xFFFFD899, true));
+        flashDirtyBanner.setVisibility(View.GONE);
+        addGap(l, flashDirtyBanner, 6);
 
         // Clean 3-step instruction header
         LinearLayout guide = new LinearLayout(this);
         guide.setOrientation(LinearLayout.VERTICAL);
         guide.setBackground(rr(0xFF102847, 14, 0xFF3378E8, 1));
-        guide.setPadding(dp(12), dp(10), dp(12), dp(10));
-        guide.addView(tv("3 步安全刷写到仪表", 16, 0xFFFFFFFF, true));
-        TextView gStep = tv("① 点击「生成定制升级包并体检」\n② 挂 P 档拉手刹，手动勾选下方确认\n③ 全部绿灯后，点「开始刷写到仪表」", 13, 0xFFD6E6FF, false);
-        gStep.setLineSpacing(0, 1.35f);
-        gStep.setPadding(0, dp(4), 0, 0);
+        guide.setPadding(dp(12), dp(9), dp(12), dp(9));
+        guide.addView(tv("3 步安全刷写到仪表（仅限学习研究 · 风险自担）", 14, 0xFFFFFFFF, true));
+        TextView gStep = tv("① 选好下方素材策略，点「生成定制升级包并体检」\n② 挂 P 档拉手刹，勾选手动确认\n③ 通过体检后点「开始刷写」（弹出免责声明确认）", 12, 0xFFD6E6FF, false);
+        gStep.setLineSpacing(0, 1.3f);
+        gStep.setPadding(0, dp(3), 0, 0);
         guide.addView(gStep);
         addGap(l, guide, 8);
 
+        // Per-asset source selector: lets users keep STOCK wallpaper/icons/car model and only patch lyrics/cast/day-night!
+        LinearLayout cSrc = card("打包素材策略（可选保留原厂，只改歌词/投屏/日夜）");
+        addGap(cSrc, makeAssetSrcRow("壁纸", srcWpBtns, s -> { AssetOptions.setWpSource(this, s); onAssetSourceChanged(); }), 4);
+        addGap(cSrc, makeAssetSrcRow("图标", srcIconBtns, s -> { AssetOptions.setIconSource(this, s); onAssetSourceChanged(); }), 4);
+        cSrc.addView(makeAssetSrcRow("车模", srcCarBtns, s -> { AssetOptions.setCarSource(this, s); onAssetSourceChanged(); }));
+        refreshAssetSourceChips();
+        addGap(l, cSrc, 8);
+
+        // Real Vehicle / Cluster Identity Card
+        LinearLayout cVeh = card("车型与仪表识别（cmd 112 + getprop）");
+        tvVehicleInfo = tv("读取中…", 11, 0xFFB8CCE4, false);
+        addGap(cVeh, tvVehicleInfo, 4);
+        LinearLayout rVeh = row();
+        addRow(rVeh, chipBtn("探测仪表 112 版本", this::probeCluster112), 0.56f);
+        addRow(rVeh, chipBtn("导出车型指纹", () -> switchTab(3)), 0.44f);
+        cVeh.addView(rVeh);
+        addGap(l, cVeh, 8);
+
         LinearLayout cStep = card(null);
-        tvBaseMode = tv("当前底包：内置 v3.6 完整动态包（含导航/歌词/投屏修复）", 12, 0xFF8CA4C2, false);
-        addGap(cStep, tvBaseMode, 8);
+        tvBaseMode = tv("当前底包：内置 v" + AppConfig.BUNDLED_FW_VERSION + " 完整动态包（硬件日夜/高清投屏/歌词/导航）",
+                12, 0xFF8CA4C2, false);
+        addGap(cStep, tvBaseMode, 6);
 
         btnBuild = makeBtn("① 生成定制升级包并体检", true, false, this::buildCustomPackage);
-        btnBuild.setMinHeight(dp(46));
-        addGap(cStep, btnBuild, 8);
+        btnBuild.setMinHeight(dp(44));
+        addGap(cStep, btnBuild, 6);
 
         gateContainer = new LinearLayout(this);
         gateContainer.setOrientation(LinearLayout.VERTICAL);
@@ -1035,41 +1197,139 @@ public class MainActivity extends Activity {
             if (!checked) {
                 tvConfirm.setText("");
                 if (btnFlash != null) btnFlash.setEnabled(false);
+                if (btnForceFlash != null) btnForceFlash.setVisibility(View.GONE);
             } else {
                 tvConfirm.setText("✓ 已手动确认 P 档 + 手刹");
                 recheckLastPackage();
             }
         });
         cStep.addView(cbConfirm);
-        tvConfirm = tv("", 13, 0xFF7FC1FF, true);
+        tvConfirm = tv("", 12, 0xFF7FC1FF, true);
         addGap(cStep, tvConfirm, 6);
 
-        btnFlash = makeBtn("③ 开始刷写到仪表", true, false, this::startUpgrade);
-        btnFlash.setMinHeight(dp(46));
+        btnFlash = makeBtn("③ 开始刷写到仪表", true, false, () -> confirmAndStartUpgrade(false));
+        btnFlash.setMinHeight(dp(44));
         btnFlash.setEnabled(false);
-        addGap(cStep, btnFlash, 8);
+        addGap(cStep, btnFlash, 6);
+
+        btnForceFlash = makeBtn("⚠ 坚持刷入（跳过车型/哈希警告 · 高风险）", false, true, this::showForceFlashDialog);
+        btnForceFlash.setMinHeight(dp(40));
+        btnForceFlash.setVisibility(View.GONE);
+        addGap(cStep, btnForceFlash, 6);
 
         pbUpgrade = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         pbUpgrade.setMax(100);
         pbUpgrade.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
         addGap(cStep, pbUpgrade, 4);
 
-        tvProgress = tv("准备就绪，请先点击第①步", 13, 0xFFB8CCE4, false);
+        tvProgress = tv("准备就绪，请先点击第①步", 12, 0xFFB8CCE4, false);
         cStep.addView(tvProgress);
         addGap(l, cStep, 8);
 
-        // Safe Factory Rollback card
-        LinearLayout cBack = card("原厂安全兜底");
+        // Safe Factory Rollback card + FAT32 USB guide
+        LinearLayout cBack = card("原厂安全兜底 & FAT32 U 盘救砖");
         LinearLayout rBack = row();
         tvBackupStatus = tv("原厂备份检查中…", 12, 0xFF8CA4C2, false);
-        addRow(rBack, tvBackupStatus, 0.64f);
-        addRow(rBack, makeBtn("恢复原厂", false, true, this::startRollback), 0.36f);
-        cBack.addView(rBack);
+        addRow(rBack, tvBackupStatus, 0.62f);
+        addRow(rBack, makeBtn("恢复原厂", false, true, this::confirmAndStartRollback), 0.38f);
+        addGap(cBack, rBack, 6);
+        cBack.addView(chipBtn("📖 查看 FAT32 U 盘官方回滚救砖教程", this::showUsbRollbackDialog));
         addGap(l, cBack, 6);
 
         String last = sp.getString(UpgradeService.KEY_LAST_RESULT, "");
         if (!last.isEmpty()) tvProgress.setText("上次结果：" + last);
         refreshBackupStatus();
+        refreshVehicleInfoUi();
+        refreshDirtyBanners();
+        return l;
+    }
+
+    private LinearLayout makeAssetSrcRow(String label, Button[] btnHolder, final java.util.function.Consumer<String> onPick) {
+        LinearLayout r = row();
+        addRow(r, tv(label, 12, 0xFFDCE9F8, true), 0.19f);
+        String[] labels = {"原厂", "内置定制", "我的自选"};
+        String[] vals = {AssetOptions.SRC_STOCK, AssetOptions.SRC_BUILTIN, AssetOptions.SRC_CUSTOM};
+        for (int i = 0; i < 3; i++) {
+            final String v = vals[i];
+            Button b = chipBtn(labels[i], () -> onPick.accept(v));
+            b.setTextSize(11);
+            b.setPadding(dp(4), dp(4), dp(4), dp(4));
+            btnHolder[i] = b;
+            addRow(r, b, 0.27f);
+        }
+        return r;
+    }
+
+    // ---------------- Tab 3: 手机控台 & 工具 ----------------
+    private View buildPhoneStudioTab() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout cQr = card("📱 手机控台（同 Wi-Fi / 热点扫码即用）");
+        LinearLayout qrWrap = new LinearLayout(this);
+        qrWrap.setOrientation(LinearLayout.VERTICAL);
+        qrWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        ivPhoneQr = new android.widget.ImageView(this);
+        ivPhoneQr.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        ivPhoneQr.setPadding(dp(8), dp(8), dp(8), dp(8));
+        ivPhoneQr.setBackground(rr(0xFFFFFFFF, 12, 0xFF335C8F, 1));
+        qrWrap.addView(ivPhoneQr, new LinearLayout.LayoutParams(dp(190), dp(190)));
+        tvPhoneUrl = tv("正在启动局域网控台服务…", 12, 0xFF7FC1FF, true);
+        tvPhoneUrl.setGravity(Gravity.CENTER);
+        tvPhoneUrl.setTextIsSelectable(true);
+        tvPhoneUrl.setPadding(0, dp(6), 0, dp(2));
+        qrWrap.addView(tvPhoneUrl);
+        tvPhoneStatus = hint("手机网页支持：遥控设置 · 裁切壁纸 (1280×480) · 模式图标 (256×256) · 30 层车模 · 主题套装 · 日志/OTA 下载");
+        tvPhoneStatus.setGravity(Gravity.CENTER);
+        qrWrap.addView(tvPhoneStatus);
+        addGap(cQr, qrWrap, 6);
+
+        LinearLayout rQrBtn = row();
+        addRow(rQrBtn, chipBtn("复制地址", () -> {
+            if (!LanLogServer.get().isRunning()) { toast("请先开启服务"); return; }
+            copyText("clusterpad_lan_url", LanLogServer.get().primaryUrl());
+            toast("已复制手机控台地址");
+        }), 0.34f);
+        addRow(rQrBtn, chipBtn("放大二维码", this::showLanQrLogDialog), 0.33f);
+        btnPhoneToggle = chipBtn("停止服务", () -> {
+            if (LanLogServer.get().isRunning()) {
+                LanLogServer.get().stop();
+                refreshPhoneStudioUi();
+                toast("已停止手机控台服务");
+            } else {
+                startPhoneStudioAsync(true);
+            }
+        });
+        addRow(rQrBtn, btnPhoneToggle, 0.33f);
+        cQr.addView(rQrBtn);
+        addGap(l, cQr, 8);
+
+        // OTA Extractor card
+        LinearLayout cOta = card("📦 提取 OTA 仪表盘包 & 车型指纹发给作者");
+        cOta.addView(hint("用于协助适配其他年份/配置车型。扫描常见 OTA 缓存与 /data 目录并打包导出，可在上方手机网页直接下载。"));
+        cbOtaRedact = makeCheck("脱敏导出（隐藏 VIN / MAC / 序列号；发公开群/Issue 建议勾选）", false, null);
+        cbOtaRedact.setTextSize(11);
+        addGap(cOta, cbOtaRedact, 4);
+        LinearLayout rOta = row();
+        addRow(rOta, makeBtn("扫描并提取 OTA 包", true, false, () -> runOtaExtract(true)), 0.56f);
+        addRow(rOta, makeBtn("仅导车型指纹", false, false, () -> runOtaExtract(false)), 0.44f);
+        addGap(cOta, rOta, 4);
+        tvOtaStatus = hint("尚未执行提取");
+        cOta.addView(tvOtaStatus);
+        addGap(l, cOta, 8);
+
+        // Update & Legal card
+        LinearLayout cUpd = card("版本更新 · 免责声明 · 救砖教程");
+        tvUpdateStatus = hint("当前版本：v" + AppConfig.APP_VERSION + "（仓库: " + AppConfig.githubRepo(this) + "）");
+        addGap(cUpd, tvUpdateStatus, 6);
+        LinearLayout rUpd = row();
+        addRow(rUpd, makeBtn("🔄 检查更新", true, false, () -> checkForUpdates(false)), 0.38f);
+        addRow(rUpd, chipBtn("免责声明", this::showAboutHelpDialog), 0.31f);
+        addRow(rUpd, chipBtn("U盘救砖教程", this::showUsbRollbackDialog), 0.31f);
+        cUpd.addView(rUpd);
+        addGap(l, cUpd, 6);
+
+        refreshPhoneStudioUi();
         return l;
     }
 
@@ -1187,10 +1447,34 @@ public class MainActivity extends Activity {
         addRow(rFw2, chipBtn("导入原厂备份…", () -> pickAny(REQ_BACKUP)), 0.50f);
         addGap(box, rFw2, 12);
 
-        // 5. Diagnostics & Logs
+        // 5. Auto-Update Repo & Mirrors (configurable for rename / public release)
+        box.addView(tv("自动更新源配置（仓库改名/公开后可改）", 14, 0xFF7FC1FF, true));
+        EditText etRepo = new EditText(this);
+        etRepo.setText(AppConfig.githubRepo(this));
+        etRepo.setHint("owner/repo");
+        styleInput(etRepo);
+        addGap(box, etRepo, 4);
+        EditText etMirrors = new EditText(this);
+        etMirrors.setText(AppConfig.mirrorsRaw(this));
+        etMirrors.setHint("国内镜像前缀，逗号分隔");
+        styleInput(etMirrors);
+        addGap(box, etMirrors, 4);
+        CheckBox cbAutoUpd = makeCheck("启动时自动静默检查更新", AppConfig.isAutoCheckEnabled(this), null);
+        box.addView(cbAutoUpd);
+        LinearLayout rUpdCfg = row();
+        addRow(rUpdCfg, chipBtn("保存更新源", () -> {
+            AppConfig.saveUpdateConfig(this, etRepo.getText().toString(),
+                    etMirrors.getText().toString(), cbAutoUpd.isChecked());
+            toast("更新源已保存: " + AppConfig.githubRepo(this));
+            refreshPhoneStudioUi();
+        }), 0.50f);
+        addRow(rUpdCfg, chipBtn("立即检查更新", () -> checkForUpdates(false)), 0.50f);
+        addGap(box, rUpdCfg, 12);
+
+        // 6. Diagnostics & Logs
         box.addView(tv("排查与日志", 14, 0xFF7FC1FF, true));
         LinearLayout rDiag0 = row();
-        addRow(rDiag0, makeBtn("📱 手机局域网扫码查/导日志（推荐）", true, false, this::showLanQrLogDialog), 1f);
+        addRow(rDiag0, makeBtn("📱 打开「④ 手机控台」二维码页", true, false, () -> switchTab(3)), 1f);
         addGap(box, rDiag0, 6);
         LinearLayout rDiag1 = row();
         addRow(rDiag1, chipBtn("导航诊断", this::showNavDiagnostics), 0.34f);
@@ -1252,10 +1536,11 @@ public class MainActivity extends Activity {
     }
 
     private void updateLeftChips() {
-        String[] tvals = {"day", "night", "purple"};
+        String curMode = sp.getString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO);
+        String[] tvals = {ThemeState.THEME_MODE_AUTO, ThemeState.THEME_MODE_DAY, ThemeState.THEME_MODE_NIGHT};
         for (int i = 0; i < 3; i++) {
             if (themeChips[i] == null) continue;
-            boolean active = tvals[i].equals(previewTheme);
+            boolean active = tvals[i].equals(curMode);
             themeChips[i].setBackground(rr(active ? 0xFF2575FC : 0xFF142235, 10,
                     active ? 0xFF63A8FF : 0xFF283D58, 1));
             themeChips[i].setTextColor(active ? 0xFFFFFFFF : 0xFFAAC0DB);
@@ -1458,6 +1743,12 @@ public class MainActivity extends Activity {
         }
         updateLeftChips();
         refreshWallpaperLabels();
+        refreshAssetSourceChips();
+        refreshDirtyBanners();
+        if (AssetOptions.needsRebuild(this)) {
+            invalidateBuiltPackageOnlyUi();
+        }
+        refreshPhoneStudioUi();
         // Reload custom wallpapers, icons, and car model thumbnails into live preview
         io.execute(() -> {
             try {
@@ -1505,7 +1796,11 @@ public class MainActivity extends Activity {
                             } else {
                                 String[] chosen = items.get(which - 1);
                                 StreamingController.setTargetApp(this, chosen[0], chosen[1]);
-                                setStatus("投屏目标已选：" + chosen[1] + "（点击开启投屏时自动打开）");
+                                setStatus("投屏目标已选：" + chosen[1] + "（开启投屏时自动拉起）");
+                                if (StreamingController.isRunning()) {
+                                    new Thread(() -> StreamingController.launchTargetAppIfSelected(this),
+                                            "picker-switch-cast").start();
+                                }
                             }
                             updateMapUi();
                         })
@@ -1714,9 +2009,9 @@ public class MainActivity extends Activity {
 
                     StringBuilder sub = new StringBuilder("手机连接同一 Wi-Fi 或车机连接手机热点后，扫码即可在手机网页上：\n"
                             + "1. 远程控制全部功能（日夜配色、风格、歌词、App 投屏、画中画尺寸/透明度）\n"
-                            + "2. 上传并交互裁剪仪表壁纸 (1280×480)、模式图标 (28×28)、30层车模\n"
+                            + "2. 上传并交互裁剪仪表壁纸 (1280×480)、模式图标 (256×256)、30层车模\n"
                             + "3. 打包导出 / 一键导入完整主题套装 (.zip，严格校验尺寸与格式)\n"
-                            + "4. 查看、一键复制或导出诊断日志 (.txt)");
+                            + "4. 查看、一键复制日志，或下载 OTA 提取包与新版 APK");
                     if (all.size() > 1) {
                         sub.append("\n\n备用地址：");
                         for (int i = 1; i < all.size(); i++) sub.append("\n").append(all.get(i));
@@ -1726,7 +2021,7 @@ public class MainActivity extends Activity {
                     box.addView(tvTip);
 
                     AlertDialog dlg = new AlertDialog.Builder(this)
-                            .setTitle("📱 手机扫码控台（全功能设置 / 裁切壁纸 / 套装 / 日志）")
+                            .setTitle("📱 手机控台（全功能设置 / 壁纸裁切 / OTA / 日志）")
                             .setView(box)
                             .setPositiveButton("复制地址", (d, w) -> {
                                 copyText("clusterpad_lan_url", url);
@@ -1735,7 +2030,8 @@ public class MainActivity extends Activity {
                             .setNeutralButton("后台保持开启", null)
                             .setNegativeButton("停止共享并关闭", (d, w) -> {
                                 LanLogServer.get().stop();
-                                toast("已停止局域网日志服务");
+                                refreshPhoneStudioUi();
+                                toast("已停止手机控台服务");
                             })
                             .create();
                     dlg.show();
@@ -1845,7 +2141,7 @@ public class MainActivity extends Activity {
                 if (tvBaseMode != null) {
                     tvBaseMode.setText(baseStock
                             ? "当前底包：纯资源安全包（仅替换壁纸/图标/车模）"
-                            : "当前底包：内置 v3.6 完整动态包（RGBA8888防死机·安全JPEG·可靠UDP·导航/歌词/封面/地图）");
+                            : "当前底包：内置 v" + AppConfig.BUNDLED_FW_VERSION + " 完整动态包（硬件日夜·640×352高清投屏·歌词·导航）");
                 }
                 preview.setNightDim(nightDim);
                 preview.setCustomWallpapers(d, n);
@@ -1900,9 +2196,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     expectedMode = full ? "full" : "assets-only";
                     if (tvBaseMode != null) tvBaseMode.setText("当前底包：内置 " + label);
-                    lastZip = null; lastReport = null;
-                    if (btnFlash != null) btnFlash.setEnabled(false);
-                    renderGateSummary(null);
+                    invalidateBuiltPackage();
                     if (tvProgress != null) tvProgress.setText("已切换为" + label + "，请重新生成升级包");
                     refreshBackupStatus();
                     toast("已切换为内置" + label);
@@ -2063,11 +2357,14 @@ public class MainActivity extends Activity {
                 }
                 Bitmap db = ImagePipeline.decodeCanonical(new File(wd, "day.png"));
                 Bitmap nb = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
+                AssetOptions.setWpSource(this, AssetOptions.SRC_CUSTOM);
+                AssetOptions.markDirty(this);
                 ui.post(() -> {
                     preview.setCustomWallpapers(db, nb);
                     refreshWallpaperLabels();
-                    toast("壁纸已更新");
-                    setStatus("已裁剪壁纸：" + src.getName());
+                    invalidateBuiltPackage();
+                    toast("壁纸已更新！请到「③ 刷写」重新打包刷入仪表");
+                    setStatus("已裁剪壁纸：" + src.getName() + "（待刷写生效）");
                 });
             } catch (Exception e) {
                 ui.post(() -> toast("壁纸保存失败: " + e.getMessage()));
@@ -2106,10 +2403,35 @@ public class MainActivity extends Activity {
             new File(wd, "day_src").delete();
             new File(wd, "night_src").delete();
             sp.edit().remove("wp_day_name").remove("wp_night_name").apply();
+            AssetOptions.setWpSource(this, AssetOptions.SRC_BUILTIN);
+            AssetOptions.markDirty(this);
             ui.post(() -> {
                 preview.setCustomWallpapers(null, null);
                 refreshWallpaperLabels();
-                toast("已恢复内置城堡/星空壁纸");
+                invalidateBuiltPackage();
+                toast("已恢复内置壁纸（需重新刷写生效）");
+            });
+        });
+    }
+
+    private void resetSingleIcon(final String slot) {
+        io.execute(() -> {
+            new File(new File(getFilesDir(), "icons"), slot + ".png").delete();
+            File d = new File(getFilesDir(), "icons");
+            Bitmap e = ImagePipeline.decodeCanonical(new File(d, "eco.png"));
+            Bitmap s = ImagePipeline.decodeCanonical(new File(d, "std.png"));
+            Bitmap t = ImagePipeline.decodeCanonical(new File(d, "spt.png"));
+            if (e == null && s == null && t == null) {
+                AssetOptions.setIconSource(this, AssetOptions.SRC_BUILTIN);
+            }
+            AssetOptions.markDirty(this);
+            ui.post(() -> {
+                preview.setCustomIcons(e, s, t);
+                if ("eco".equals(slot) && tvIconEco != null) tvIconEco.setText("默认图标");
+                if ("std".equals(slot) && tvIconStd != null) tvIconStd.setText("默认图标");
+                if ("spt".equals(slot) && tvIconSpt != null) tvIconSpt.setText("默认图标");
+                invalidateBuiltPackage();
+                toast("已恢复 " + slot.toUpperCase(Locale.US) + " 默认图标（需重新刷写生效）");
             });
         });
     }
@@ -2137,12 +2459,15 @@ public class MainActivity extends Activity {
                 Bitmap e = ImagePipeline.decodeCanonical(new File(d, "eco.png"));
                 Bitmap s = ImagePipeline.decodeCanonical(new File(d, "std.png"));
                 Bitmap t = ImagePipeline.decodeCanonical(new File(d, "spt.png"));
+                AssetOptions.setIconSource(this, AssetOptions.SRC_CUSTOM);
+                AssetOptions.markDirty(this);
                 ui.post(() -> {
                     preview.setCustomIcons(e, s, t);
                     if (req == REQ_ICON_ECO) tvIconEco.setText("已自选 ✓");
                     if (req == REQ_ICON_STD) tvIconStd.setText("已自选 ✓");
                     if (req == REQ_ICON_SPT) tvIconSpt.setText("已自选 ✓");
-                    toast("模式图标已更新");
+                    invalidateBuiltPackage();
+                    toast("模式图标已更新！请到「③ 刷写」重新打包刷入仪表");
                 });
             } catch (Exception e) {
                 ui.post(() -> toast("图标处理失败: " + e.getMessage()));
@@ -2158,11 +2483,14 @@ public class MainActivity extends Activity {
             CarModelImporter.Result r = CarModelImporter.importFrom(base, src, dst,
                     msg -> AppLog.log(this, "NOMCAR", msg));
             if (r.ok) {
+                AssetOptions.setCarSource(this, AssetOptions.SRC_CUSTOM);
+                AssetOptions.markDirty(this);
                 Bitmap car = ImagePipeline.decodeCanonical(new File(dst, "NomCar.png"));
                 ui.post(() -> {
                     tvCarStatus.setText("车模：已导入 30/30 图层 ✓");
                     if (car != null) preview.setCustomCar(car);
-                    toast("车模导入成功");
+                    invalidateBuiltPackage();
+                    toast("车模导入成功！请到「③ 刷写」重新打包刷入仪表");
                 });
             } else {
                 ui.post(() -> toast("车模导入失败: " + r.message));
@@ -2188,11 +2516,14 @@ public class MainActivity extends Activity {
                 CarModelImporter.Result res = CarModelImporter.importFrom(base, tmp, dst,
                         msg -> AppLog.log(this, "NOMCAR", msg));
                 if (!res.ok) throw new Exception(res.message);
+                AssetOptions.setCarSource(this, AssetOptions.SRC_BUILTIN);
+                AssetOptions.markDirty(this);
                 Bitmap car = ImagePipeline.decodeCanonical(new File(dst, "NomCar.png"));
                 ui.post(() -> {
                     tvCarStatus.setText("车模：内置精准对齐 30/30 ✓");
                     if (car != null) preview.setCustomCar(car);
-                    toast("已载入内置示例车模");
+                    invalidateBuiltPackage();
+                    toast("已载入内置示例车模（需重新刷写生效）");
                 });
             } catch (Exception e) {
                 ui.post(() -> toast("载入失败: " + e.getMessage()));
@@ -2270,9 +2601,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     expectedMode = stock ? "assets-only" : "full";
                     if (tvBaseMode != null) tvBaseMode.setText("当前底包：外部导入 (" + (stock ? "纯资源" : "完整动态") + ")");
-                    lastZip = null; lastReport = null;
-                    if (btnFlash != null) btnFlash.setEnabled(false);
-                    renderGateSummary(null);
+                    invalidateBuiltPackage();
                     refreshBackupStatus();
                     toast("外部底包已通过代码校验并导入");
                 });
@@ -2316,38 +2645,68 @@ public class MainActivity extends Activity {
         building = true;
         btnBuild.setEnabled(false);
         btnFlash.setEnabled(false);
+        if (btnForceFlash != null) btnForceFlash.setVisibility(View.GONE);
         lastReport = null;
         renderGateSummary(null);
-        tvProgress.setText("正在打包并执行 6 项安全体检…");
+        tvProgress.setText("正在按策略打包（" + AssetOptions.summary(this) + "）并执行安全体检…");
         final String mode = expectedMode;
         final boolean confirmed = confirmReady;
+        final int revSnap = AssetOptions.currentRev(this);
+        final String wpSrc = AssetOptions.wpSource(this);
+        final String iconSrc = AssetOptions.iconSource(this);
+        final String carSrc = AssetOptions.carSource(this);
         io.execute(() -> {
             Bitmap day = null, night = null, eco = null, std = null, spt = null;
+            File stockTmp = null;
             try {
-                File wd = new File(getFilesDir(), "wallpapers");
-                File df = new File(wd, "day.png"), nf = new File(wd, "night.png");
-                File icd = new File(getFilesDir(), "icons");
-                File ef = new File(icd, "eco.png"), sf = new File(icd, "std.png"), pf = new File(icd, "spt.png");
-
                 FirmwarePacker fp = new FirmwarePacker(base);
-                if (df.isFile()) {
-                    String err = ImagePipeline.validateCanonicalWallpaper(df);
-                    if (err != null) throw new Exception("白天壁纸异常: " + err);
-                    day = ImagePipeline.decodeCanonical(df);
-                    fp.replaceDayWallpaper(day);
+                FirmwarePacker stockFp = null;
+                if (AssetOptions.SRC_STOCK.equals(wpSrc)
+                        || AssetOptions.SRC_STOCK.equals(iconSrc)
+                        || AssetOptions.SRC_STOCK.equals(carSrc)) {
+                    stockTmp = new File(getCacheDir(), "stock_ref_" + System.nanoTime() + ".bin");
+                    copyAssetToFile("base_stock_update.bin", stockTmp);
+                    stockFp = new FirmwarePacker(stockTmp);
                 }
-                if (nf.isFile()) {
-                    String err = ImagePipeline.validateCanonicalWallpaper(nf);
-                    if (err != null) throw new Exception("夜间壁纸异常: " + err);
-                    night = ImagePipeline.decodeCanonical(nf);
-                    fp.replaceNightWallpaper(night, nightDim / 100f);
-                }
-                if (ef.isFile()) { eco = ImagePipeline.decodeCanonical(ef); fp.replaceDriveModeIcon("ECO", eco); }
-                if (sf.isFile()) { std = ImagePipeline.decodeCanonical(sf); fp.replaceDriveModeIcon("Std", std); }
-                if (pf.isFile()) { spt = ImagePipeline.decodeCanonical(pf); fp.replaceDriveModeIcon("Spt", spt); }
 
-                File nc = new File(getFilesDir(), "nomcar");
-                if (countNomCar(nc) == 30) fp.replaceNomCarAssets(nc);
+                // 1. Wallpaper category
+                if (AssetOptions.SRC_STOCK.equals(wpSrc) && stockFp != null) {
+                    fp.restoreStockWallpapers(stockFp);
+                } else if (AssetOptions.SRC_CUSTOM.equals(wpSrc)) {
+                    File wd = new File(getFilesDir(), "wallpapers");
+                    File df = new File(wd, "day.png"), nf = new File(wd, "night.png");
+                    if (df.isFile()) {
+                        String err = ImagePipeline.validateCanonicalWallpaper(df);
+                        if (err != null) throw new Exception("白天壁纸异常: " + err);
+                        day = ImagePipeline.decodeCanonical(df);
+                        fp.replaceDayWallpaper(day);
+                    }
+                    if (nf.isFile()) {
+                        String err = ImagePipeline.validateCanonicalWallpaper(nf);
+                        if (err != null) throw new Exception("夜间壁纸异常: " + err);
+                        night = ImagePipeline.decodeCanonical(nf);
+                        fp.replaceNightWallpaper(night, nightDim / 100f);
+                    }
+                }
+
+                // 2. Drive mode icons category
+                if (AssetOptions.SRC_STOCK.equals(iconSrc) && stockFp != null) {
+                    fp.restoreStockDriveModeIcons(stockFp);
+                } else if (AssetOptions.SRC_CUSTOM.equals(iconSrc)) {
+                    File icd = new File(getFilesDir(), "icons");
+                    File ef = new File(icd, "eco.png"), sf = new File(icd, "std.png"), pf = new File(icd, "spt.png");
+                    if (ef.isFile()) { eco = ImagePipeline.decodeCanonical(ef); fp.replaceDriveModeIcon("ECO", eco); }
+                    if (sf.isFile()) { std = ImagePipeline.decodeCanonical(sf); fp.replaceDriveModeIcon("Std", std); }
+                    if (pf.isFile()) { spt = ImagePipeline.decodeCanonical(pf); fp.replaceDriveModeIcon("Spt", spt); }
+                }
+
+                // 3. 30-layer car model category
+                if (AssetOptions.SRC_STOCK.equals(carSrc) && stockFp != null) {
+                    fp.restoreStockNomCar(stockFp);
+                } else if (AssetOptions.SRC_CUSTOM.equals(carSrc)) {
+                    File nc = new File(getFilesDir(), "nomcar");
+                    if (countNomCar(nc) == 30) fp.replaceNomCarAssets(nc);
+                }
 
                 byte[] out = fp.buildUpdateBin();
                 File outDir = new File(getFilesDir(), "build");
@@ -2359,21 +2718,29 @@ public class MainActivity extends Activity {
                 FirmwarePacker.writeUpdateZip(updateBin, getAssets().open("mcuapp.bin"), zip);
                 String zipSha = BackupManager.sha256(zip);
 
-                SafetyGuard.Report report = SafetyGuard.inspect(this, zip, mode, confirmed);
+                SafetyGuard.Report report = SafetyGuard.inspect(this, zip, mode, confirmed, false);
                 report.lines.add("包 SHA-256: " + zipSha);
                 for (String line : report.lines) AppLog.log(this, "SAFETY", line);
+                AssetOptions.markBuilt(this, revSnap);
                 ui.post(() -> {
                     lastZip = zip;
+                    lastBuiltRev = revSnap;
                     lastReport = report;
                     renderGateSummary(report);
                     btnFlash.setEnabled(report.ok);
+                    if (btnForceFlash != null) {
+                        btnForceFlash.setVisibility(report.canForceOverride ? View.VISIBLE : View.GONE);
+                    }
                     pbUpgrade.setProgress(0);
                     tvProgress.setText(report.ok
-                            ? "✓ 6 项体检全部通过！请点击第③步开始刷写"
-                            : (report.needVehicleConfirm && !confirmed
-                                    ? "体检基本通过，请勾选第②步手动确认 P 档+手刹"
-                                    : "体检未通过，请查看上方提示"));
-                    setStatus(report.ok ? "升级包已通过 6 项安全体检" : "等待第②步手动确认");
+                            ? "✓ 体检全部通过！请点击第③步开始刷写（将弹窗确认免责）"
+                            : (report.canForceOverride
+                                    ? "⚠ 检测到车型/版本/哈希不匹配，默认阻止；如确认测试可点红色「坚持刷入」"
+                                    : (report.needVehicleConfirm && !confirmed
+                                            ? "体检基本通过，请勾选第②步手动确认 P 档+手刹"
+                                            : "体检未通过，请查看上方提示")));
+                    setStatus(report.ok ? "升级包已通过安全体检" : "等待确认或存在风险警告");
+                    refreshDirtyBanners();
                 });
             } catch (Exception e) {
                 ui.post(() -> {
@@ -2381,6 +2748,10 @@ public class MainActivity extends Activity {
                     toast("打包失败: " + e.getMessage());
                 });
             } finally {
+                if (stockTmp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stockTmp.delete();
+                }
                 if (day != null) day.recycle();
                 if (night != null) night.recycle();
                 if (eco != null) eco.recycle();
@@ -2400,16 +2771,21 @@ public class MainActivity extends Activity {
         final boolean confirmedSnap = confirmReady && cbConfirm != null && cbConfirm.isChecked();
         io.execute(() -> {
             try {
-                SafetyGuard.Report r = SafetyGuard.inspect(this, zip, mode, confirmedSnap);
+                SafetyGuard.Report r = SafetyGuard.inspect(this, zip, mode, confirmedSnap, false);
                 ui.post(() -> {
                     if (genSnap != confirmGen) return; // User unchecked/re-toggled while inspecting!
                     boolean stillConfirmed = confirmReady && cbConfirm != null && cbConfirm.isChecked();
                     lastReport = r;
                     renderGateSummary(r);
                     btnFlash.setEnabled(r.ok && stillConfirmed);
+                    if (btnForceFlash != null) {
+                        btnForceFlash.setVisibility(r.canForceOverride && stillConfirmed ? View.VISIBLE : View.GONE);
+                    }
                     tvProgress.setText(r.ok && stillConfirmed
                             ? "✓ 全部绿灯！现在可点「③ 开始刷写到仪表」"
-                            : "体检未通过或等待确认，请查看上方状态");
+                            : (r.canForceOverride && stillConfirmed
+                                    ? "⚠ 检测到车型/版本/哈希不匹配，默认阻止；如确认测试可点红色「坚持刷入」"
+                                    : "体检未通过或等待确认，请查看上方状态"));
                 });
             } catch (Exception e) {
                 ui.post(() -> tvProgress.setText("重新体检失败: " + e.getMessage()));
@@ -2417,26 +2793,89 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void startUpgrade() {
+    private void confirmAndStartUpgrade(final boolean forceOverride) {
         if (lastZip == null || !lastZip.isFile()) { toast("请先点击第①步生成升级包"); return; }
-        if (lastReport == null || !lastReport.ok) { toast("请先通过全部安全体检"); return; }
+        if (!confirmReady) { toast("请先勾选第②步手动确认 P 档+手刹"); return; }
+        if (!forceOverride && (lastReport == null || !lastReport.ok)) {
+            toast("请先通过全部安全体检");
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(6));
+        TextView msg = tv(AppConfig.FLASH_DISCLAIMER_TEXT, 13, 0xFFE6F0FF, false);
+        msg.setLineSpacing(0, 1.3f);
+        box.addView(msg);
+        CheckBox cbAck = makeCheck("我已阅读并同意免责声明，确认车辆停稳挂 P 档且自担风险", false, null);
+        addGap(box, cbAck, 6);
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(forceOverride ? "⚠ 坚持刷入最终确认（高风险）" : "刷写前免责声明与安全确认")
+                .setView(box)
+                .setPositiveButton(forceOverride ? "确认坚持刷入" : "同意并开始刷写", null)
+                .setNeutralButton("U盘救砖教程", (d, w) -> showUsbRollbackDialog())
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.show();
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (!cbAck.isChecked()) {
+                toast("请先勾选确认免责声明");
+                return;
+            }
+            dlg.dismiss();
+            startUpgrade(forceOverride);
+        });
+    }
+
+    private void showForceFlashDialog() {
+        if (lastReport == null || !lastReport.canForceOverride) {
+            toast("当前存在硬性错误（如行驶中或 CRC/结构损坏），不可跳过");
+            return;
+        }
+        StringBuilder reasons = new StringBuilder("检测到以下不匹配/风险项：\n\n");
+        for (String rs : lastReport.mismatchReasons) {
+            reasons.append("• ").append(rs).append('\n');
+        }
+        reasons.append("\n不同平台/年款若偏移不同，强行刷入可能导致黑屏、卡死或需 U 盘救砖（建议提前准备 FAT32 U 盘官方回滚包）。\n\n是否仍要继续进行二次免责确认并「坚持刷入」？");
+        new AlertDialog.Builder(this)
+                .setTitle("⚠ 警告：车型 / 版本 / 哈希不匹配")
+                .setMessage(reasons.toString())
+                .setPositiveButton("我了解风险，进入最终确认", (d, w) -> confirmAndStartUpgrade(true))
+                .setNeutralButton("FAT32 U盘教程", (d, w) -> showUsbRollbackDialog())
+                .setNegativeButton("取消（推荐）", null)
+                .show();
+    }
+
+    private void startUpgrade(boolean forceOverride) {
+        if (lastZip == null || !lastZip.isFile()) { toast("请先点击第①步生成升级包"); return; }
         Intent i = new Intent(this, UpgradeService.class);
         i.setAction(UpgradeService.ACTION_UPGRADE);
         i.putExtra(UpgradeService.EXTRA_ZIP, lastZip.getAbsolutePath());
         i.putExtra(UpgradeService.EXTRA_MODE, expectedMode);
         i.putExtra(UpgradeService.EXTRA_CONFIRMED, confirmReady);
+        i.putExtra(UpgradeService.EXTRA_FORCE_OVERRIDE, forceOverride);
+        i.putExtra(UpgradeService.EXTRA_ASSET_REV, lastBuiltRev);
         startForegroundService(i);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         tvProgress.setText("正在刷写到仪表，请勿熄火或断电…");
-        setStatus("正在刷写仪表固件…");
+        setStatus(forceOverride ? "⚠ 正在坚持刷入实验固件…" : "正在刷写仪表固件…");
     }
 
-    private void startRollback() {
-        if (!BackupManager.hasValidBackup(this)) { toast("原厂备份未就绪"); return; }
+    private void confirmAndStartRollback() {
+        if (!BackupManager.hasValidBackup(this)) { toast("原厂备份未就绪，请参考 FAT32 U 盘教程"); return; }
         if (!confirmReady) {
             toast("请先勾选第②步手动确认 P 档+手刹");
             return;
         }
+        new AlertDialog.Builder(this)
+                .setTitle("恢复原厂固件确认")
+                .setMessage("即将向仪表写入已校验的原厂备份镜像。\n\n" + AppConfig.FLASH_DISCLAIMER_TEXT)
+                .setPositiveButton("确认恢复原厂", (d, w) -> startRollback())
+                .setNeutralButton("U盘救砖教程", (d, w) -> showUsbRollbackDialog())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startRollback() {
         Intent i = new Intent(this, UpgradeService.class);
         i.setAction(UpgradeService.ACTION_ROLLBACK);
         i.putExtra(UpgradeService.EXTRA_CONFIRMED, confirmReady);
@@ -2451,17 +2890,17 @@ public class MainActivity extends Activity {
         gateContainer.removeAllViews();
         if (r == null) { gateContainer.setVisibility(View.GONE); return; }
         gateContainer.setVisibility(View.VISIBLE);
-        String[] names = {"固件结构", "三重 CRC", "代码边界", "模式匹配", "原厂备份", "车辆安全"};
-        boolean[] ok = {r.structureOk, r.crcOk, r.boundaryOk, r.modeOk, r.backupOk, r.vehicleOk};
-        for (int i = 0; i < 6; i += 2) {
+        String[] names = {"固件结构", "三重 CRC", "代码边界", "模式匹配", "原厂备份", "车辆安全", "车型匹配"};
+        boolean[] ok = {r.structureOk, r.crcOk, r.boundaryOk, r.modeOk, r.backupOk, r.vehicleOk, r.modelOk};
+        for (int i = 0; i < names.length; i += 2) {
             LinearLayout row = row();
-            for (int j = i; j < i + 2; j++) {
+            for (int j = i; j < i + 2 && j < names.length; j++) {
                 boolean pass = ok[j];
                 boolean warn = (j == 5 && r.needVehicleConfirm && !pass);
                 int col = pass ? 0xFF5EE896 : (warn ? 0xFFFFC069 : 0xFFFF7A7A);
                 String st = pass ? "✓ " : (warn ? "⏳ " : "✗ ");
-                TextView cell = tv(st + names[j], 12, col, true);
-                cell.setPadding(dp(8), dp(5), dp(8), dp(5));
+                TextView cell = tv(st + names[j], 11, col, true);
+                cell.setPadding(dp(8), dp(4), dp(8), dp(4));
                 cell.setBackground(rr(0xFF0A1320, 8, 0xFF1E3048, 1));
                 addRow(row, cell, 1f);
             }
@@ -2469,13 +2908,295 @@ public class MainActivity extends Activity {
         }
         if (!r.ok) {
             for (String line : r.lines) {
-                if (line.contains("FAIL") || line.contains("需勾选确认")) {
+                if (line.contains("FAIL") || line.contains("WARN") || line.contains("需勾选确认")) {
                     TextView err = tv(line, 11, line.contains("FAIL") ? 0xFFFF9A9A : 0xFFFFD38C, false);
-                    err.setPadding(dp(6), dp(3), dp(6), dp(1));
+                    err.setPadding(dp(6), dp(2), dp(6), dp(1));
                     gateContainer.addView(err);
                 }
             }
         }
+    }
+
+    // ---------------- New v3.8 helpers: disclaimers, rollback guide, dirty banners, OTA, updates ----------------
+    private void showFirstLaunchDisclaimer() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(6));
+        ScrollView sv = new ScrollView(this);
+        TextView txt = tv(AppConfig.DISCLAIMER_TEXT, 13, 0xFFE6F0FF, false);
+        txt.setLineSpacing(0, 1.32f);
+        sv.addView(txt);
+        box.addView(sv, new LinearLayout.LayoutParams(-1, dp(220)));
+        CheckBox cb = makeCheck("我已阅读并同意以上免责声明，仅限个人学习研究且自行承担一切风险", false, null);
+        addGap(box, cb, 6);
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(AppConfig.DISCLAIMER_TITLE)
+                .setView(box)
+                .setCancelable(false)
+                .setPositiveButton("同意并进入", null)
+                .setNegativeButton("退出", (d, w) -> finish())
+                .create();
+        dlg.show();
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (!cb.isChecked()) {
+                toast("请先勾选同意免责声明");
+                return;
+            }
+            AppConfig.setDisclaimerAccepted(this, true);
+            dlg.dismiss();
+            if (AppConfig.isAutoCheckEnabled(this) && !updateCheckedThisLaunch) {
+                updateCheckedThisLaunch = true;
+                checkForUpdates(true);
+            }
+        });
+    }
+
+    private void showAboutHelpDialog() {
+        ScrollView sv = new ScrollView(this);
+        TextView txt = tv("ClusterPad v" + AppConfig.APP_VERSION + "（内置固件 v" + AppConfig.BUNDLED_FW_VERSION + "）\n"
+                + "更新仓库：" + AppConfig.githubRepo(this) + "\n\n"
+                + "【免责声明】\n" + AppConfig.DISCLAIMER_TEXT + "\n\n"
+                + "【" + AppConfig.USB_ROLLBACK_TITLE + "】\n" + AppConfig.USB_ROLLBACK_GUIDE,
+                12, 0xFFE6F0FF, false);
+        txt.setLineSpacing(0, 1.3f);
+        txt.setPadding(dp(16), dp(12), dp(16), dp(12));
+        sv.addView(txt);
+        new AlertDialog.Builder(this)
+                .setTitle("关于 · 免责声明 · 帮助")
+                .setView(sv)
+                .setPositiveButton("知道了", null)
+                .setNeutralButton("检查更新", (d, w) -> checkForUpdates(false))
+                .show();
+    }
+
+    private void showUsbRollbackDialog() {
+        ScrollView sv = new ScrollView(this);
+        TextView txt = tv(AppConfig.USB_ROLLBACK_GUIDE, 13, 0xFFE6F0FF, false);
+        txt.setLineSpacing(0, 1.32f);
+        txt.setPadding(dp(16), dp(12), dp(16), dp(12));
+        sv.addView(txt);
+        new AlertDialog.Builder(this)
+                .setTitle(AppConfig.USB_ROLLBACK_TITLE)
+                .setView(sv)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    private void invalidateBuiltPackageOnlyUi() {
+        lastZip = null;
+        lastReport = null;
+        if (btnFlash != null) btnFlash.setEnabled(false);
+        if (btnForceFlash != null) btnForceFlash.setVisibility(View.GONE);
+        renderGateSummary(null);
+        if (tvProgress != null) tvProgress.setText("素材已变化，请重新点击第①步生成并体检");
+    }
+
+    private void invalidateBuiltPackage() {
+        AssetOptions.markDirty(this);
+        invalidateBuiltPackageOnlyUi();
+        refreshDirtyBanners();
+    }
+
+    private void onAssetSourceChanged() {
+        refreshAssetSourceChips();
+        invalidateBuiltPackageOnlyUi();
+        refreshDirtyBanners();
+        setStatus("已切换打包策略：" + AssetOptions.summary(this) + "（请重新生成包）");
+    }
+
+    private void refreshAssetSourceChips() {
+        refreshSrcGroup(srcWpBtns, AssetOptions.wpSource(this));
+        refreshSrcGroup(srcIconBtns, AssetOptions.iconSource(this));
+        refreshSrcGroup(srcCarBtns, AssetOptions.carSource(this));
+    }
+
+    private void refreshSrcGroup(Button[] btns, String activeVal) {
+        if (btns == null) return;
+        String[] vals = {AssetOptions.SRC_STOCK, AssetOptions.SRC_BUILTIN, AssetOptions.SRC_CUSTOM};
+        for (int i = 0; i < 3 && i < btns.length; i++) {
+            if (btns[i] == null) continue;
+            boolean act = vals[i].equals(activeVal);
+            btns[i].setBackground(rr(act ? 0xFF2575FC : 0xFF142235, 9,
+                    act ? 0xFF63A8FF : 0xFF283D58, 1));
+            btns[i].setTextColor(act ? 0xFFFFFFFF : 0xFFAAC0DB);
+        }
+    }
+
+    private void refreshDirtyBanners() {
+        boolean dirty = AssetOptions.isDirtySinceFlash(this) || AssetOptions.needsRebuild(this);
+        if (visualDirtyBanner != null) visualDirtyBanner.setVisibility(dirty ? View.VISIBLE : View.GONE);
+        if (flashDirtyBanner != null) flashDirtyBanner.setVisibility(dirty ? View.VISIBLE : View.GONE);
+        if (tabButtons[2] != null) {
+            tabButtons[2].setText(dirty ? "③ 刷写●" : "③ 刷写");
+        }
+    }
+
+    private void refreshVehicleInfoUi() {
+        if (tvVehicleInfo == null) return;
+        VehicleIdentity.Snapshot s = VehicleIdentity.capture(this);
+        tvVehicleInfo.setText(s.compactSummary());
+    }
+
+    private void probeCluster112() {
+        if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可探测"); return; }
+        toast("正在向仪表发送 cmd 112 只读查询…");
+        io.execute(() -> {
+            String host = sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST);
+            int port = sp.getInt(ThemeState.KEY_PORT, Protocol.DEFAULT_PORT);
+            String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP);
+            Protocol.Sender.beginExclusive();
+            try {
+                String[] res = FirmwareUpdater.queryVersion112(host, port, src);
+                VehicleIdentity.save112Response(this, res[0], res[1]);
+                AppLog.log(this, "MODEL", "cmd 112 ascii=" + res[1] + " hex=" + res[0]);
+                ui.post(() -> {
+                    refreshVehicleInfoUi();
+                    toast("仪表 112 读取成功");
+                });
+            } catch (Exception e) {
+                ui.post(() -> toast("探测失败: " + e.getMessage()));
+            } finally {
+                Protocol.Sender.endExclusive();
+            }
+        });
+    }
+
+    private void startPhoneStudioAsync(final boolean notify) {
+        io.execute(() -> {
+            try {
+                LanLogServer.get().start(this);
+                ui.post(this::refreshPhoneStudioUi);
+                if (notify) ui.post(() -> toast("手机控台已开启"));
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (tvPhoneUrl != null) tvPhoneUrl.setText("启动失败: " + e.getMessage());
+                    if (notify) toast("启动手机控台失败: " + e.getMessage());
+                });
+            }
+        });
+    }
+
+    private void refreshPhoneStudioUi() {
+        if (tvPhoneUrl == null) return;
+        boolean run = LanLogServer.get().isRunning();
+        if (btnPhoneToggle != null) btnPhoneToggle.setText(run ? "停止服务" : "开启服务");
+        if (!run) {
+            tvPhoneUrl.setText("手机控台未运行（点右侧「开启服务」）");
+            if (ivPhoneQr != null) ivPhoneQr.setImageDrawable(null);
+            return;
+        }
+        String url = LanLogServer.get().primaryUrl();
+        tvPhoneUrl.setText(url);
+        if (ivPhoneQr != null) {
+            io.execute(() -> {
+                try {
+                    Bitmap qr = LanLogServer.renderQrBitmap(url, dp(190));
+                    ui.post(() -> {
+                        if (ivPhoneQr != null && LanLogServer.get().isRunning()) ivPhoneQr.setImageBitmap(qr);
+                    });
+                } catch (Throwable ignored) {}
+            });
+        }
+        File ota = OtaExtractor.latestExtractZip(this);
+        if (tvOtaStatus != null && ota != null) {
+            tvOtaStatus.setText("最新提取包：" + ota.getName() + " (" + (ota.length() / 1024) + " KB)，可在手机网页直接下载");
+        }
+        if (tvUpdateStatus != null) {
+            tvUpdateStatus.setText("当前版本：v" + AppConfig.APP_VERSION + "（仓库: " + AppConfig.githubRepo(this) + "）");
+        }
+    }
+
+    private void runOtaExtract(final boolean includeOta) {
+        final boolean redact = cbOtaRedact != null && cbOtaRedact.isChecked();
+        if (tvOtaStatus != null) tvOtaStatus.setText(includeOta ? "正在扫描 OTA 缓存目录，请稍候…" : "正在采集车型指纹…");
+        io.execute(() -> {
+            OtaExtractor.ExtractResult r = OtaExtractor.extract(this, includeOta, redact, "",
+                    msg -> ui.post(() -> { if (tvOtaStatus != null) tvOtaStatus.setText(msg); }));
+            ui.post(() -> {
+                if (tvOtaStatus != null) tvOtaStatus.setText(r.message);
+                toast(r.message);
+                refreshPhoneStudioUi();
+            });
+        });
+    }
+
+    private void checkForUpdates(final boolean silent) {
+        if (!silent) toast("正在检查更新（国内镜像 + GitHub）…");
+        if (tvUpdateStatus != null && !silent) tvUpdateStatus.setText("正在检查更新…");
+        io.execute(() -> {
+            UpdateChecker.CheckResult res = UpdateChecker.checkLatest(this);
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (!res.ok) {
+                    if (tvUpdateStatus != null) tvUpdateStatus.setText(res.error);
+                    if (!silent) toast(res.error);
+                    return;
+                }
+                UpdateChecker.ReleaseInfo info = res.release;
+                if (!info.hasUpdate) {
+                    String m = "已是最新版本 (v" + AppConfig.APP_VERSION + ")";
+                    if (tvUpdateStatus != null) tvUpdateStatus.setText(m);
+                    if (!silent) toast(m);
+                    return;
+                }
+                if (tvUpdateStatus != null) tvUpdateStatus.setText("发现新版 " + info.tag + "（点击检查更新下载）");
+                showUpdateAvailableDialog(info);
+            });
+        });
+    }
+
+    private void showUpdateAvailableDialog(final UpdateChecker.ReleaseInfo info) {
+        String body = "发现新版本：" + info.tag + "（当前 v" + AppConfig.APP_VERSION + "）\n"
+                + "来源：" + info.sourceUsed + "\n\n"
+                + (info.notes == null || info.notes.isEmpty() ? "(无更新说明)" : info.notes)
+                + "\n\n将自动校验 SHA-256 与签名一致，优先通过 LocalAdb 静默覆盖安装并重启（失败可回退系统安装器或手机网页下载）。";
+        ScrollView sv = new ScrollView(this);
+        TextView t = tv(body, 12, 0xFFE6F0FF, false);
+        t.setPadding(dp(16), dp(12), dp(16), dp(12));
+        sv.addView(t);
+        new AlertDialog.Builder(this)
+                .setTitle("🎉 发现新版本 " + info.tag)
+                .setView(sv)
+                .setPositiveButton("下载并安装", (d, w) -> downloadAndInstallUpdate(info))
+                .setNeutralButton("复制链接", (d, w) -> {
+                    copyText("clusterpad_release", info.htmlUrl.isEmpty() ? info.apkUrl : info.htmlUrl);
+                    toast("已复制更新链接");
+                })
+                .setNegativeButton("稍后", null)
+                .show();
+    }
+
+    private void downloadAndInstallUpdate(final UpdateChecker.ReleaseInfo info) {
+        toast("开始下载 " + info.apkName + "…");
+        io.execute(() -> {
+            try {
+                File apk = UpdateChecker.downloadAndVerifyApk(this, info,
+                        (pct, msg) -> ui.post(() -> {
+                            if (tvUpdateStatus != null) tvUpdateStatus.setText(pct + "% · " + msg);
+                        }));
+                String adbErr = UpdateChecker.installViaLocalAdb(this, apk);
+                ui.post(() -> {
+                    if (adbErr == null) {
+                        toast("已触发 LocalAdb 自动覆盖安装，App 即将重启！");
+                        setStatus("正在通过 ADB 覆盖安装 " + info.tag + "…");
+                    } else {
+                        AppLog.log(this, "UPDATE", adbErr + "，尝试回退系统安装器");
+                        try {
+                            UpdateChecker.launchSystemInstaller(this, apk);
+                            toast("ADB 不可用，已调起系统安装器（也可在手机控台下载 APK）");
+                        } catch (Exception ex) {
+                            toast("安装调起失败，可在「④ 手机控台」网页下载 APK: " + ex.getMessage());
+                        }
+                    }
+                    refreshPhoneStudioUi();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (tvUpdateStatus != null) tvUpdateStatus.setText("更新失败: " + e.getMessage());
+                    toast("更新失败: " + e.getMessage());
+                });
+            }
+        });
     }
 
     private void refreshBackupStatus() {

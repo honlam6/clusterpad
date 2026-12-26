@@ -238,13 +238,47 @@ public class FirmwarePacker {
         if (night == null) throw new IOException("夜间壁纸为空");
         byte[] nightPng = encodeWallpaper(night, nightDimAlpha, true);
         setAsset(IMG_PREFIX + "Bg_1.png", nightPng);
-        if (hasAsset(IMG_PREFIX + "CustomBg1.png")) setAsset(IMG_PREFIX + "CustomBg1.png", nightPng);
     }
 
     public void replaceWallpapers(Bitmap day, Bitmap night, float nightDimAlpha) throws IOException {
         if (day == null || night == null) throw new IOException("需要同时提供日间与夜间壁纸");
         replaceDayWallpaper(day);
         replaceNightWallpaper(night, nightDimAlpha);
+    }
+
+    /** Restore exact OEM stock wallpapers (Bg_1.png / Bg_2.png) from stock base firmware. */
+    public void restoreStockWallpapers(FirmwarePacker stock) throws IOException {
+        if (stock == null) throw new IOException("原厂底包为空");
+        for (String fn : new String[]{"Bg_1.png", "Bg_2.png"}) {
+            byte[] raw = stock.getAssetBytes(IMG_PREFIX + fn);
+            if (raw != null && hasAsset(IMG_PREFIX + fn)) setAsset(IMG_PREFIX + fn, raw);
+        }
+    }
+
+    /** Restore exact OEM stock drive-mode badges (16 PNGs) from stock base firmware. */
+    public void restoreStockDriveModeIcons(FirmwarePacker stock) throws IOException {
+        if (stock == null) throw new IOException("原厂底包为空");
+        String[] keys = {"ECO", "ECO1", "Std", "Spt"};
+        for (String k : keys) {
+            for (int v = 1; v <= 2; v++) {
+                String n1 = IMG_PREFIX + "DriveModeBg_" + k + "_EV" + v + ".png";
+                String n2 = IMG_PREFIX + "DriveModeBg_" + k + "_HPEV" + v + ".png";
+                byte[] b1 = stock.getAssetBytes(n1);
+                byte[] b2 = stock.getAssetBytes(n2);
+                if (b1 != null && hasAsset(n1)) setAsset(n1, b1);
+                if (b2 != null && hasAsset(n2)) setAsset(n2, b2);
+            }
+        }
+    }
+
+    /** Restore exact OEM stock 30-layer car model from stock base firmware. */
+    public void restoreStockNomCar(FirmwarePacker stock) throws IOException {
+        if (stock == null) throw new IOException("原厂底包为空");
+        for (String fn : NOMCAR_NAMES) {
+            String asset = IMG_PREFIX + fn;
+            byte[] raw = stock.getAssetBytes(asset);
+            if (raw != null && hasAsset(asset)) setAsset(asset, raw);
+        }
     }
 
     private static byte[] encodeDriveBadge(int w, int h, Bitmap icon, String text, boolean light) throws IOException {

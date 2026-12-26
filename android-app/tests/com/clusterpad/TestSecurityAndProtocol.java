@@ -45,6 +45,8 @@ public class TestSecurityAndProtocol {
         testLyricLayoutZeroOverlap();
         testSongTitleTruncation();
         testBoxResamplerAndStreamRect();
+        testSafetyGuardHwidMismatch();
+        testV38Helpers();
         System.out.println("ALL SECURITY & PROTOCOL JVM TESTS PASSED!");
     }
 
@@ -465,5 +467,102 @@ public class TestSecurityAndProtocol {
         check(dstContain[0] == 0 && dstContain[(oh / 2) * ow + (ow / 2)] != 0,
                 "contain mode preserves aspect with symmetric pillarbox");
         System.out.println("[PASS] StreamingController 2x2 box resampler (cover/contain) + explicit-rect streamControl");
+    }
+
+    private static void testSafetyGuardHwidMismatch() throws Exception {
+        File manifestFile = new File("android-app/assets/firmware_manifest.properties");
+        if (!manifestFile.isFile()) manifestFile = new File("assets/firmware_manifest.properties");
+        SafetyGuard.Manifest manifest;
+        try (FileInputStream fis = new FileInputStream(manifestFile)) {
+            manifest = SafetyGuard.Manifest.parse(fis);
+        }
+        File fwDir = new File("firmware");
+        if (!fwDir.isDirectory()) fwDir = new File("../firmware");
+        byte[] stock = java.nio.file.Files.readAllBytes(new File(fwDir, "update_assets.bin").toPath());
+        // Change HWID bytes [16..23] from HV10260P -> HV99999X and recompute UPDF header CRC
+        byte[] fakeHwid = "HV99999X".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(fakeHwid, 0, stock, 16, 8);
+        stock[0x0C] = stock[0x0D] = stock[0x0E] = stock[0x0F] = 0;
+        int newCrc = FirmwarePacker.crcMpeg2(stock, 0, stock.length, 0xFFFFFFFF);
+        stock[0x0C] = (byte) newCrc; stock[0x0D] = (byte) (newCrc >>> 8);
+        stock[0x0E] = (byte) (newCrc >>> 16); stock[0x0F] = (byte) (newCrc >>> 24);
+
+        File mismatched = File.createTempFile("hwid_mismatch_", ".bin");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(mismatched)) { fos.write(stock); }
+            SafetyGuard.Report r = new SafetyGuard.Report();
+            SafetyGuard.inspectFirmwareFile(mismatched, manifest, r);
+            check(r.structureOk && r.crcOk && !r.modelOk && "HV99999X".equals(r.pkgHwid),
+                    "HWID mismatch must keep container valid while setting modelOk=false: " + r.summary());
+            check(SafetyGuard.validateStockUpdateFile(mismatched, manifest) != null,
+                    "HWID-mismatched firmware must fail validateStockUpdateFile");
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            mismatched.delete();
+        }
+        System.out.println("[PASS] SafetyGuard HWID mismatch layered gate");
+    }
+
+    private static void testV38Helpers() {
+        // VehicleIdentity
+        VehicleIdentity.MatchResult mrOk = VehicleIdentity.evaluateModelMatch("E260S", "sgmw_e260s", "HV10260P V1.13", "HV10260P");
+        check(mrOk.severity == VehicleIdentity.Severity.MATCH, "expected MATCH, got " + mrOk.severity);
+        VehicleIdentity.MatchResult mrUnk = VehicleIdentity.evaluateModelMatch("MT6771", "alps", "", "HV10260P");
+        check(mrUnk.severity == VehicleIdentity.Severity.WARN_UNKNOWN, "empty cmd112 must be WARN_UNKNOWN");
+        VehicleIdentity.MatchResult mrBadPkg = VehicleIdentity.evaluateModelMatch("E260S", "sgmw", "HV10260P V1.13", "HV10299Z");
+        check(mrBadPkg.severity == VehicleIdentity.Severity.MISMATCH, "mismatched pkg HWID must be MISMATCH");
+        VehicleIdentity.MatchResult mrBad112 = VehicleIdentity.evaluateModelMatch("E260S", "sgmw", "HV20001A V2.0", "HV10260P");
+        check(mrBad112.severity == VehicleIdentity.Severity.MISMATCH, "mismatched cmd112 HV* must be MISMATCH");
+        VehicleIdentity.MatchResult mrBadHu = VehicleIdentity.evaluateModelMatch("F510C", "sgmw_f510", "HV10260P", "HV10260P");
+        check(mrBadHu.severity == VehicleIdentity.Severity.MISMATCH, "other SGMW model code must be MISMATCH");
+        byte[] sampleRaw = new byte[]{0x00, 'H', 'V', '1', 0x0D, 'O', 'K', (byte) 0xFF};
+        check("HV1 OK".equals(VehicleIdentity.extractPrintableAscii(sampleRaw)), "extractPrintableAscii mismatch");
+        check("004856310d4f4bff".equals(VehicleIdentity.toHex(sampleRaw)), "toHex mismatch");
+
+        // UpdateChecker (pure-Java helpers; skip parseReleaseJson which uses stub org.json on host JVM)
+        check(UpdateChecker.compareVersions("v3.8", "3.7") > 0, "3.8 > 3.7");
+        check(UpdateChecker.compareVersions("3.8.0", "v3.8") == 0, "3.8.0 == v3.8");
+        check(UpdateChecker.compareVersions("3.7.9", "3.8") < 0, "3.7.9 < 3.8");
+        String fakeHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String sums = fakeHash + "  ClusterPad-v3.8-full.apk\n"
+                + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *other.zip\n";
+        check(fakeHash.equals(UpdateChecker.parseSha256Sums(sums, "ClusterPad-v3.8-full.apk")), "parseSha256Sums match");
+        check("".equals(UpdateChecker.parseSha256Sums(sums, "missing.apk")), "parseSha256Sums miss");
+        List<String> cands = UpdateChecker.buildCandidateUrls(
+                "https://github.com/a/b/releases/download/v3.8/x.apk",
+                Arrays.asList("https://ghfast.top", "https://gh-proxy.com/"));
+        check(cands.size() == 3
+                        && cands.get(0).equals("https://ghfast.top/https://github.com/a/b/releases/download/v3.8/x.apk")
+                        && cands.get(1).equals("https://gh-proxy.com/https://github.com/a/b/releases/download/v3.8/x.apk")
+                        && cands.get(2).equals("https://github.com/a/b/releases/download/v3.8/x.apk"),
+                "buildCandidateUrls ordering");
+
+        // OtaExtractor
+        check(OtaExtractor.isInterestingName("/cache/update/instrument.zip"), "instrument.zip interesting");
+        check(OtaExtractor.isInterestingName("/data/ota/49def1b56610b7224544cd183f6e46d5.zip"), "md5 zip interesting");
+        check(OtaExtractor.isInterestingName("/sdcard/update_config.txt"), "update_config.txt interesting");
+        check(!OtaExtractor.isInterestingName("/sdcard/DCIM/photo.jpg"), "photo.jpg not interesting");
+        String redacted = OtaExtractor.redactText("[ro.serialno]: [ABC123456]\nMAC AA:BB:CC:DD:EE:FF VIN LZWADAGA1RB123456");
+        check(!redacted.contains("ABC123456") && !redacted.contains("AA:BB:CC:DD:EE:FF")
+                && !redacted.contains("LZWADAGA1RB123456"), "redactText must mask serial/MAC/VIN: " + redacted);
+
+        // PsmapAidlBridge JSON extraction (must skip callback class name string!)
+        String extracted = PsmapAidlBridge.extractJsonObject(
+                "com.sgmw.navigation.NaviWidgetInfoCallback",
+                "{\"guideInfo\":{\"remainDis\":200}}");
+        check("{\"guideInfo\":{\"remainDis\":200}}".equals(extracted), "extractJsonObject skipped class name");
+        check(PsmapAidlBridge.extractJsonObject("com.sgmw.navigation.NaviWidgetInfoCallback", "plain") == null,
+                "extractJsonObject returns null when no JSON object");
+
+        // AppConfig & AssetOptions
+        check("owner/repo".equals(AppConfig.normalizeRepo("https://github.com/owner/repo.git")), "normalizeRepo URL");
+        check("honlam6/e260s-clusterpad".equals(AppConfig.normalizeRepo("honlam6/e260s-clusterpad")), "normalizeRepo plain");
+        List<String> mirrors = AppConfig.parseMirrors("https://ghfast.top/, , https://gh-proxy.com");
+        check(mirrors.size() == 2, "parseMirrors trims empties");
+        check(AssetOptions.SRC_BUILTIN.equals(AssetOptions.normalizeSource("bogus")), "normalizeSource fallback");
+        check(AssetOptions.SRC_STOCK.equals(AssetOptions.normalizeSource("stock")), "normalizeSource stock");
+        check("原厂".equals(AssetOptions.labelOf(AssetOptions.SRC_STOCK)), "labelOf stock");
+        check("我的自选".equals(AssetOptions.labelOf(AssetOptions.SRC_CUSTOM)), "labelOf custom");
+        System.out.println("[PASS] v3.8 helpers (VehicleIdentity, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions)");
     }
 }

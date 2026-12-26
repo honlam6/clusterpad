@@ -10,6 +10,7 @@ import android.view.Display;
 import android.view.WindowManager;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -410,27 +411,148 @@ public final class StreamingController {
         report(0, 0, 0, "正在启动" + (optPip ? "画中画" : "全屏") + "投屏…");
         launchAdbThread(app, mySession);
         if (launchTarget) {
-            launchTargetAppIfSelected(app);
+            final Context launchCtx = ctx;
+            new Thread(() -> launchTargetAppIfSelected(launchCtx), "clusterpad-launch-target").start();
         }
     }
 
-    /** Launch the user-selected head-unit App ONLY when the user explicitly starts casting. */
+    private static volatile boolean dynWpActive = false;
+    private static volatile String dynWpMode = DynamicWallpaperRenderer.MODE_AURORA;
+
+    public static boolean isDynamicWallpaperRunning() { return running && dynWpActive; }
+    public static String dynamicWallpaperMode() { return dynWpMode; }
+
+    /**
+     * Experimental live dynamic wallpaper over the existing crash-safe v3.7 STRM UDP 10005 channel.
+     * Mutually exclusive with screen casting and automatically yields when flashing starts.
+     */
+    public static synchronized void startDynamicWallpaper(Context ctx, String mode, Stats cb) {
+        if (ctx == null) return;
+        String fwErr = checkFirmwareSafety();
+        if (fwErr != null) {
+            stats = cb;
+            AppLog.log(ctx, "DYNWP", fwErr);
+            report(0, 0, 0, fwErr);
+            return;
+        }
+        if (running) stopInternal(ctx, false);
+        Context app = ctx.getApplicationContext();
+        stats = cb;
+        reloadOptions(app);
+        resetCounters();
+        autoStarted = false;
+        autoSuppressed = true;
+        dynWpActive = true;
+        dynWpMode = mode == null || mode.isEmpty() ? DynamicWallpaperRenderer.MODE_AURORA : mode;
+        running = true;
+        final int mySession = ++session;
+        pushStreamSurfaceConfig(app);
+        AppLog.log(ctx, "DYNWP", "启动实验动态壁纸: " + DynamicWallpaperRenderer.labelOf(dynWpMode));
+        report(0, 0, 0, "实验动态壁纸：" + DynamicWallpaperRenderer.labelOf(dynWpMode));
+        Thread t = new Thread(() -> dynamicWpLoop(app, mySession, dynWpMode), "clusterpad-dyn-wp");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        adbThread = t;
+        t.start();
+    }
+
+    private static void dynamicWpLoop(Context app, int mySession, String mode) {
+        ReverseChannel rev = ReverseChannel.get();
+        int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+        int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+        Bitmap bmp = null;
+        Bitmap dayWp = null, nightWp = null;
+        ByteBuffer rgba = null;
+        try {
+            bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+            rgba = ByteBuffer.allocateDirect(outW * outH * 4);
+            DynamicWallpaperRenderer renderer = new DynamicWallpaperRenderer();
+            if (DynamicWallpaperRenderer.MODE_SLIDESHOW.equals(mode)) {
+                File wd = new File(app.getFilesDir(), "wallpapers");
+                dayWp = ImagePipeline.decodeCanonical(new File(wd, "day.png"));
+                nightWp = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
+            }
+            long startMs = SystemClock.elapsedRealtime();
+            long frameDelayMs = 200L; // ~5 fps smooth ambient motion, very low CPU/bandwidth
+            while (running && dynWpActive && mySession == session) {
+                long t0 = SystemClock.elapsedRealtime();
+                double tSec = (t0 - startMs) / 1000.0;
+                renderer.render(canvas, outW, outH, mode, tSec, dayWp, nightWp);
+                rgba.clear();
+                bmp.copyPixelsToBuffer(rgba);
+                rgba.position(0);
+                encodeAndTransmit(app, rgba, 0, outW, outH, outW * 4, 4, 0f, 0f, 1f, 1f, true, false);
+                long used = SystemClock.elapsedRealtime() - t0;
+                long wait = frameDelayMs - used;
+                if (wait > 5) sleepQuiet(wait);
+            }
+        } catch (Throwable t) {
+            AppLog.log(app, "DYNWP", "实验动态壁纸异常: " + t.getMessage());
+        } finally {
+            if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+            if (dayWp != null && !dayWp.isRecycled()) dayWp.recycle();
+            if (nightWp != null && !nightWp.isRecycled()) nightWp.recycle();
+            if (mySession == session) {
+                dynWpActive = false;
+            }
+        }
+    }
+
+    /**
+     * Launch the user-selected head-unit App ONLY when the user explicitly starts casting
+     * (or switches target while casting). Uses caller context first, then verifies/falls back
+     * via LocalAdb `am start` so Android 9 OEM background restrictions cannot silently block it.
+     */
     public static boolean launchTargetAppIfSelected(Context ctx) {
         if (ctx == null) return false;
         String pkg = targetAppPackage(ctx);
         if (pkg == null || pkg.isEmpty() || pkg.equals(ctx.getPackageName())) return false;
+        String label = targetAppLabel(ctx);
+        String component = "";
+        boolean startedByIntent = false;
         try {
             Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
             if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                if (launch.getComponent() != null) {
+                    component = launch.getComponent().flattenToShortString();
+                }
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
                 ctx.startActivity(launch);
-                AppLog.log(ctx, "MIRROR", "已切换到选定投屏 App: " + targetAppLabel(ctx) + " (" + pkg + ")");
-                return true;
+                startedByIntent = true;
+                AppLog.log(ctx, "MIRROR", "已通过 Intent 启动目标投屏 App: " + label + " (" + pkg + ")");
             }
         } catch (Throwable t) {
-            AppLog.log(ctx, "MIRROR", "启动选定 App 失败(" + pkg + "): " + t.getMessage());
+            AppLog.log(ctx, "MIRROR", "Intent 启动目标 App 失败(" + pkg + "): " + t.getMessage());
         }
-        return false;
+
+        // Wait briefly and verify foreground via LocalAdb; if OEM blocked Intent (or Phone Web triggered it),
+        // launch explicitly via `am start` (with safe component name sanitization).
+        try { Thread.sleep(350); } catch (InterruptedException ignored) {}
+        try {
+            String top = LocalAdb.shell(ctx, "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity' | head -n 2");
+            boolean onTop = top != null && top.contains(pkg);
+            if (!onTop) {
+                String safePkg = pkg.replaceAll("[^a-zA-Z0-9._]", "");
+                String cmd;
+                if (!component.isEmpty()) {
+                    String safeComp = component.replaceAll("[^a-zA-Z0-9._/$]", "");
+                    cmd = "am start -W --activity-reorder-to-front -n " + safeComp;
+                } else {
+                    cmd = "monkey -p " + safePkg + " -c android.intent.category.LAUNCHER 1";
+                }
+                String res = LocalAdb.shell(ctx, cmd);
+                AppLog.log(ctx, "MIRROR", "LocalAdb 兜底拉起目标 App(" + safePkg + "): "
+                        + (res == null ? LocalAdb.getLastDetail() : res.trim().replace('\n', ' ')));
+                if (res != null && !res.contains("Error")) return true;
+            } else {
+                AppLog.log(ctx, "MIRROR", "确认目标 App 已在前台: " + label + " (" + pkg + ")");
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return startedByIntent;
     }
 
     private static void launchAdbThread(Context app, int mySession) {
@@ -545,6 +667,7 @@ public final class StreamingController {
         autoStarted = false;
         boolean wasRunning = running;
         running = false;
+        dynWpActive = false;
         session++;
         invalidateKeyframe();
         if (wasRunning) {

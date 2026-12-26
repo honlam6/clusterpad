@@ -114,9 +114,9 @@ jobs:
           [ -f firmware/udisk_packages/udisk_rollback_V1.13.zip ] && cp firmware/udisk_packages/udisk_rollback_V1.13.zip "dist/udisk_rollback_V1.13.zip"
           if [ -d firmware/udisk_packages/custom/update ]; then
             cp firmware/cluster_ICsystem_final.zip firmware/udisk_packages/custom/update/instrument.zip
-            MD5="$(md5sum firmware/cluster_ICsystem_final.zip | awk '{print $1}')"
-            printf '%s\n' "$MD5" > firmware/udisk_packages/custom/update/instrument.zip.md5
-            printf '%s  instrument.zip\n' "$MD5" > firmware/udisk_packages/custom/update/md5.txt
+            MD5="$(md5sum firmware/cluster_ICsystem_final.zip | awk '{print toupper($1)}')"
+            printf '%s\n' "$MD5" > firmware/udisk_packages/custom/update/md5.txt
+            printf '%s  instrument.zip\n' "$MD5" > firmware/udisk_packages/custom/update/instrument.zip.md5
             (cd firmware/udisk_packages/custom && zip -qr "../../../dist/udisk_custom-${TAG}.zip" update)
           fi
           (cd dist && sha256sum * > SHA256SUMS.txt)

@@ -44,8 +44,8 @@ public class ClusterPreviewView extends View {
     private final DashPathEffect dashSmall = new DashPathEffect(new float[]{6, 4}, 0);
     private Shader bgGradDay, bgGradNight, bottomGradNight, bottomGradDay, nightBandGrad;
 
-    private final Bitmap bgDayDef, bgNightDef, bgPurpleDef, carDef, iconEcoDef, iconStdDef, iconSptDef;
-    private final Bitmap navCardNight, navCardDay, navCardPurple, laneNight, laneDay;
+    private final Bitmap bgDayDef, bgNightDef, carDef, iconEcoDef, iconStdDef, iconSptDef;
+    private final Bitmap navCardNight, navCardDay, laneNight, laneDay;
     private final Bitmap albumDefault, albumFrameNight, albumFrameDay;
     private final Map<String, Bitmap> navIcons = new HashMap<>();
     private final Map<String, Bitmap> modeBadges = new HashMap<>();
@@ -92,18 +92,25 @@ public class ClusterPreviewView extends View {
     public interface DoubleTapListener {
         void onWidgetDoubleTap(int id);
     }
+    public interface PipListener {
+        void onPipRectChanged(int x, int y, int w, int h, boolean finished);
+    }
     private DoubleTapListener doubleTapListener;
+    private PipListener pipListener;
+    private int dragPipMode = 0; // 0=none, 1=move, 2=resize bottom-right corner
+    private int dragPipOrigX, dragPipOrigY, dragPipOrigW, dragPipOrigH;
+    private int dragPipX, dragPipY, dragPipW, dragPipH;
+
     public void setDoubleTapListener(DoubleTapListener l) { doubleTapListener = l; }
+    public void setPipListener(PipListener l) { pipListener = l; }
 
     public ClusterPreviewView(Context ctx) {
         super(ctx);
         bgDayDef = load(ctx, "preview/bg_day.png");
         bgNightDef = load(ctx, "preview/bg_night.png");
-        bgPurpleDef = load(ctx, "preview/bg_purple.png");
         carDef = load(ctx, "preview/car_base.png");
         navCardNight = load(ctx, "preview/nav_card_night.png");
         navCardDay = load(ctx, "preview/nav_card_day.png");
-        navCardPurple = load(ctx, "preview/nav_card_purple.png");
         laneNight = load(ctx, "preview/lane_night.png");
         laneDay = load(ctx, "preview/lane_day.png");
         albumDefault = load(ctx, "preview/album_default.png");
@@ -317,7 +324,7 @@ public class ClusterPreviewView extends View {
         // ---- wallpaper
         boolean day = "day".equals(theme);
         Bitmap bg = day ? (customDay != null ? customDay : bgDayDef)
-                : ("purple".equals(theme) ? bgPurpleDef : (customNight != null ? customNight : bgNightDef));
+                : (customNight != null ? customNight : bgNightDef);
         if (bg != null) drawCover(canvas, bg);
         else {
             p.reset();
@@ -397,7 +404,7 @@ public class ClusterPreviewView extends View {
         // ---- glassmorphic nav card (geometry-driven, switches instantly across 4 presets!)
         if (showNav) {
             int[] cg = absGeom(Protocol.ID_NAV_CARD);
-            Bitmap ncBg = day ? navCardDay : ("purple".equals(theme) ? navCardPurple : navCardNight);
+            Bitmap ncBg = day ? navCardDay : navCardNight;
             if (ncBg != null) {
                 drawBitmapFit(canvas, ncBg, cg);
             } else {
@@ -457,9 +464,11 @@ public class ClusterPreviewView extends View {
             }
         }
 
-        // ---- live PiP casting box preview (reflects exact x, y, w, h, opacity)
-        if (showPipPreview || (StreamingController.isRunning() && StreamingController.pipModeEnabled(getContext()))) {
-            int[] pr = StreamingController.pipRect(getContext());
+        // ---- live PiP casting box preview (reflects exact x, y, w, h, opacity; draggable & resizable!)
+        if (isPipBoxActive()) {
+            int[] pr = dragPipMode != 0
+                    ? new int[]{dragPipX, dragPipY, dragPipW, dragPipH}
+                    : StreamingController.pipRect(getContext());
             int op = StreamingController.pipOpacity(getContext());
             int alphaFill = Math.round(op * 140f / 100f);
             rect.set(pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3]);
@@ -468,13 +477,22 @@ public class ClusterPreviewView extends View {
             canvas.drawRect(rect, p);
             uiPaint.reset();
             uiPaint.setStyle(Paint.Style.STROKE);
-            uiPaint.setStrokeWidth(2.2f);
-            uiPaint.setColor(0xFF4DA3FF);
-            uiPaint.setPathEffect(dashBig);
+            uiPaint.setStrokeWidth(dragPipMode != 0 ? 3.2f : 2.2f);
+            uiPaint.setColor(dragPipMode != 0 ? 0xFF72EEA2 : 0xFF4DA3FF);
+            uiPaint.setPathEffect(dragPipMode != 0 ? null : dashBig);
             canvas.drawRect(rect, uiPaint);
             uiPaint.setPathEffect(null);
-            String pipLabel = "投屏画中画 " + pr[2] + "×" + pr[3] + " (" + op + "%)";
-            drawTextBox(canvas, pipLabel, pr[0], pr[1], pr[2], pr[3], 18, 0xFFE6F2FF, true, Paint.Align.CENTER);
+            // Bottom-right corner resize handle grip
+            float gx = pr[0] + pr[2], gy = pr[1] + pr[3];
+            p.reset();
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xFF4DA3FF);
+            rect.set(gx - 28, gy - 28, gx, gy);
+            canvas.drawRoundRect(rect, 4, 4, p);
+            drawTextBox(canvas, "↘", gx - 28, gy - 28, 28, 28, 18, 0xFFFFFFFF, true, Paint.Align.CENTER);
+            String pipLabel = "投屏画中画 " + pr[2] + "×" + pr[3] + " @(" + pr[0] + "," + pr[1] + ") · " + op + "%";
+            drawTextBox(canvas, pipLabel, pr[0], pr[1], pr[2], Math.max(24, pr[3] - 28), 16, 0xFFE6F2FF, true, Paint.Align.CENTER);
+            drawTextBox(canvas, "拖动框体移动 · 拖右下角 ↘ 调大小", pr[0], pr[1] + pr[3] - 26, Math.max(100, pr[2] - 32), 22, 12, 0xCC9FCCFF, false, Paint.Align.CENTER);
         }
 
         // ---- dynamic spare slots: show a placeholder when customized or selected so they can be dragged
@@ -586,11 +604,34 @@ public class ClusterPreviewView extends View {
         return -1;
     }
 
+    private boolean isPipBoxActive() {
+        return showPipPreview || (StreamingController.isRunning() && StreamingController.pipModeEnabled(getContext()));
+    }
+
     @Override public boolean onTouchEvent(MotionEvent ev) {
         float cx = toClusterX(ev.getX());
         float cy = toClusterY(ev.getY());
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
+                if (isPipBoxActive()) {
+                    int[] pr = StreamingController.pipRect(getContext());
+                    boolean onGrip = cx >= pr[0] + pr[2] - 42 && cx <= pr[0] + pr[2] + 18
+                            && cy >= pr[1] + pr[3] - 42 && cy <= pr[1] + pr[3] + 18;
+                    boolean insidePip = cx >= pr[0] && cx <= pr[0] + pr[2]
+                            && cy >= pr[1] && cy <= pr[1] + pr[3];
+                    if (onGrip || insidePip) {
+                        dragPipMode = onGrip ? 2 : 1;
+                        dragStartCx = cx;
+                        dragStartCy = cy;
+                        dragPipOrigX = pr[0]; dragPipOrigY = pr[1];
+                        dragPipOrigW = pr[2]; dragPipOrigH = pr[3];
+                        dragPipX = pr[0]; dragPipY = pr[1];
+                        dragPipW = pr[2]; dragPipH = pr[3];
+                        selectedId = -1;
+                        invalidate();
+                        return true;
+                    }
+                }
                 int id = hitTest(cx, cy);
                 if (id < 0) return false;
                 selectedId = id;
@@ -607,6 +648,24 @@ public class ClusterPreviewView extends View {
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
+                if (dragPipMode != 0) {
+                    int dx = Math.round(cx - dragStartCx);
+                    int dy = Math.round(cy - dragStartCy);
+                    if (dragPipMode == 1) {
+                        dragPipX = Math.max(0, Math.min(W - dragPipOrigW, dragPipOrigX + dx));
+                        dragPipY = Math.max(0, Math.min(H - dragPipOrigH, dragPipOrigY + dy));
+                    } else {
+                        int maxW = Math.min(960, W - dragPipOrigX);
+                        int maxH = Math.min(440, H - dragPipOrigY);
+                        dragPipW = Math.max(220, Math.min(maxW, dragPipOrigW + dx));
+                        dragPipH = Math.max(140, Math.min(maxH, dragPipOrigH + dy));
+                    }
+                    invalidate();
+                    if (pipListener != null) {
+                        pipListener.onPipRectChanged(dragPipX, dragPipY, dragPipW, dragPipH, false);
+                    }
+                    return true;
+                }
                 if (!dragging) return false;
                 float dx = cx - dragStartCx;
                 float dy = cy - dragStartCy;
@@ -626,6 +685,13 @@ public class ClusterPreviewView extends View {
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                if (dragPipMode != 0) {
+                    int fx = dragPipX, fy = dragPipY, fw = dragPipW, fh = dragPipH;
+                    dragPipMode = 0;
+                    if (pipListener != null) pipListener.onPipRectChanged(fx, fy, fw, fh, true);
+                    invalidate();
+                    return true;
+                }
                 if (!dragging) return false;
                 boolean moved = dragMoved;
                 int id = dragId, fx = dragX, fy = dragY;

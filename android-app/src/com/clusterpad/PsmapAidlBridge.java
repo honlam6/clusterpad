@@ -14,6 +14,9 @@ import android.os.SystemClock;
 
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Official AIDL client for the built-in Wuling navigation app (com.sgmw.psmap).
  * Binds to exported com.sgmw.navigation.NavigationAidlService (no permissions required,
@@ -65,6 +68,32 @@ public class PsmapAidlBridge {
         return sb.toString();
     }
 
+    /** Pure-Java helper (host-testable): find the first JSON object string among parcel strings. */
+    public static String extractJsonObject(String... candidates) {
+        if (candidates == null) return null;
+        for (String c : candidates) {
+            if (c == null) continue;
+            String t = c.trim();
+            if (t.startsWith("{") && t.endsWith("}")) return t;
+        }
+        return null;
+    }
+
+    private static String[] readRemainingStrings(Parcel data, int maxCount) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < maxCount && data.dataAvail() >= 4; i++) {
+            int pos = data.dataPosition();
+            try {
+                String s = data.readString();
+                if (s != null && !s.isEmpty()) out.add(s);
+            } catch (Throwable ignored) {
+                data.setDataPosition(pos);
+                break;
+            }
+        }
+        return out.toArray(new String[0]);
+    }
+
     private final Binder widgetCallback = new Binder() {
         @Override
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
@@ -75,21 +104,36 @@ public class PsmapAidlBridge {
             try {
                 switch (code) {
                     case CB_ON_TBT_INFO: {
-                        data.readString(); // consume interface descriptor (tolerate ROM descriptor changes)
-                        String json = data.readString();
+                        // Android writeInterfaceToken prepends int32 strictModePolicy (and sometimes header)
+                        // before the interface descriptor String16, which previously caused readString() to
+                        // land on DESC_WIDGET_CB instead of the JSON payload.
+                        String[] strs = readRemainingStrings(data, 4);
+                        String json = extractJsonObject(strs);
+                        if (json == null) {
+                            // Fallback: try skipping leading int32 strictModePolicy explicitly
+                            data.setDataPosition(0);
+                            if (data.dataAvail() >= 4) {
+                                data.readInt();
+                                json = extractJsonObject(readRemainingStrings(data, 4));
+                            }
+                        }
                         if (reply != null) reply.writeNoException();
-                        lastCallbackAt = SystemClock.elapsedRealtime();
-                        handleTbtJson(json);
+                        if (json != null) {
+                            lastCallbackAt = SystemClock.elapsedRealtime();
+                            handleTbtJson(json);
+                        } else if (strs.length > 0) {
+                            lastUnknown = "tbt-no-json:" + strs[0];
+                        }
                         return true;
                     }
                     case CB_ON_START_NAVI: {
-                        data.readString();
+                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
                         if (reply != null) reply.writeNoException();
                         AppLog.log(ctx, "PSMAP", "onWidgetStartNavi");
                         return true;
                     }
                     case CB_ON_STOP_NAVI: {
-                        data.readString();
+                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
                         if (reply != null) reply.writeNoException();
                         AppLog.log(ctx, "PSMAP", "onWidgetStopNavi -> 清除 psmap 导航源");
                         NavController.clearSource(ctx, NavController.SRC_PSMAP, "onWidgetStopNavi");
@@ -97,20 +141,23 @@ public class PsmapAidlBridge {
                     }
                     default: {
                         if (code >= FIRST_CALL_TRANSACTION && code <= 20) {
-                            String desc = null, payload = null;
-                            try { desc = data.readString(); } catch (Throwable ignored) {}
-                            try { payload = data.readString(); } catch (Throwable ignored) {}
-                            if (reply != null) reply.writeNoException();
-                            String p = (payload != null && payload.trim().startsWith("{")) ? payload
-                                    : ((desc != null && desc.trim().startsWith("{")) ? desc : (payload != null ? payload : desc));
-                            // Only treat unknown codes as TBT if they explicitly carry structured TBT keys
-                            if (p != null && p.trim().startsWith("{")
-                                    && (p.contains("distanceNextRoad") || p.contains("routeRemainDis") || p.contains("maneuverIcon"))) {
-                                lastCallbackAt = SystemClock.elapsedRealtime();
-                                handleTbtJson(p.trim());
+                            String[] strs = readRemainingStrings(data, 4);
+                            String p = extractJsonObject(strs);
+                            if (p == null) {
+                                data.setDataPosition(0);
+                                if (data.dataAvail() >= 4) {
+                                    data.readInt();
+                                    p = extractJsonObject(readRemainingStrings(data, 4));
+                                }
                             }
-                            if (p != null && !p.isEmpty()) {
-                                lastUnknown = "code=" + code + " " + (p.length() > 60 ? p.substring(0, 60) + "…" : p);
+                            if (reply != null) reply.writeNoException();
+                            if (p != null && (p.contains("distanceNextRoad") || p.contains("routeRemainDis") || p.contains("maneuverIcon"))) {
+                                lastCallbackAt = SystemClock.elapsedRealtime();
+                                handleTbtJson(p);
+                            }
+                            String label = p != null ? p : (strs.length > 0 ? strs[strs.length - 1] : "");
+                            if (!label.isEmpty() && !label.equals(DESC_WIDGET_CB)) {
+                                lastUnknown = "code=" + code + " " + (label.length() > 60 ? label.substring(0, 60) + "…" : label);
                             } else {
                                 lastUnknown = "code=" + code;
                             }

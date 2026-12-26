@@ -954,7 +954,7 @@ public class NavController {
         ReverseChannel rev = ReverseChannel.get();
         sb.append("反向通道: ").append(rev.isActive() ? "在线" : "离线")
           .append(" · 仪表固件: ").append(rev.firmwareVersionLabel())
-          .append(rev.supportsGeometryFix() ? " (支持拖动/自动排版)" : " (旧固件: 字号自动限幅, 请刷 v3.6)")
+          .append(rev.supportsGeometryFix() ? " (支持拖动/自动排版)" : " (旧固件: 字号自动限幅, 请升级内置 v" + AppConfig.BUNDLED_FW_VERSION + ")")
           .append('\n');
         return sb.toString();
     }

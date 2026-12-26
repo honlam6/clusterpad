@@ -196,9 +196,42 @@ public class FirmwareUpdater {
         return sb.toString();
     }
 
+    private volatile String last112Hex = "";
+    private volatile String last112Ascii = "";
+
+    public String getLast112Hex() { return last112Hex; }
+    public String getLast112Ascii() { return last112Ascii; }
+
+    private void record112(List<byte[]> words) {
+        if (words == null || words.isEmpty()) return;
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        for (byte[] w : words) {
+            if (w != null) bos.write(w, 0, w.length);
+        }
+        byte[] all = bos.toByteArray();
+        // Strip HEAD(4) + TAIL(4) if present for cleaner payload representation
+        byte[] body = all.length > 8 ? Arrays.copyOfRange(all, 4, all.length - 4) : all;
+        last112Hex = VehicleIdentity.toHex(body);
+        last112Ascii = VehicleIdentity.extractPrintableAscii(body);
+    }
+
+    /** Standalone read-only cmd 112 probe to inspect cluster hardware/version string safely. */
+    public static String[] queryVersion112(String host, int port, String srcIp) throws IOException {
+        FirmwareUpdater probe = new FirmwareUpdater(host, port, srcIp, null);
+        try {
+            probe.connect();
+            List<byte[]> words = probe.exchange(112, 1, 0, null, 4000);
+            probe.record112(words);
+            return new String[]{probe.last112Hex, probe.last112Ascii};
+        } finally {
+            probe.close();
+        }
+    }
+
     private int handshake(byte[] hdr, int size) throws IOException {
-        exchange(112, 1, 0, null, 60000);
-        log("112 版本查询 OK");
+        List<byte[]> verWords = exchange(112, 1, 0, null, 60000);
+        record112(verWords);
+        log("112 版本查询 OK" + (last112Ascii.isEmpty() ? "" : " (" + last112Ascii + ")"));
         exchange(113, 1, hdr.length, hdr, 60000);
         int offset = 0;
         if (lastWords != null && lastWords.size() >= 2) {

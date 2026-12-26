@@ -115,7 +115,7 @@ public final class ImagePipeline {
     }
 
     // ------------------------------------------------------------ format / decode
-    /** Sniff image type from magic bytes; returns PNG/JPEG/WEBP/GIF/BMP or null. */
+    /** Sniff image type from magic bytes; returns PNG/JPEG/WEBP/GIF/BMP or null (or HEIC for clear error). */
     public static String detectFormat(File f) {
         if (f == null || !f.isFile()) return null;
         byte[] b = new byte[16];
@@ -132,6 +132,24 @@ public final class ImagePipeline {
         if (n >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return "GIF";
         if (n >= 2 && b[0] == 'B' && b[1] == 'M') return "BMP";
         return null;
+    }
+
+    public static boolean isHeicFormat(File f) {
+        if (f == null || !f.isFile()) return false;
+        byte[] b = new byte[16];
+        int n;
+        try (InputStream in = new FileInputStream(f)) {
+            n = in.read(b);
+        } catch (Exception e) {
+            return false;
+        }
+        if (n >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
+            String brand = new String(b, 8, 4, java.nio.charset.StandardCharsets.US_ASCII).toLowerCase(java.util.Locale.US);
+            return brand.equals("heic") || brand.equals("heix") || brand.equals("hevc")
+                    || brand.equals("hevx") || brand.equals("heim") || brand.equals("mif1")
+                    || brand.equals("msf1");
+        }
+        return false;
     }
 
     public static int[] imageSize(File f) throws IOException {
@@ -152,7 +170,12 @@ public final class ImagePipeline {
     public static Bitmap decodeOriented(File f, int maxDim) throws IOException {
         if (f == null || !f.isFile()) throw new IOException("文件不存在");
         String fmt = detectFormat(f);
-        if (fmt == null) throw new IOException("不支持的图片格式（支持 PNG/JPG/WebP/GIF/BMP）");
+        if (fmt == null) {
+            if (isHeicFormat(f)) {
+                throw new IOException("检测到 iPhone HEIC/HEIF 格式，车机暂不支持；请在手机相册截图或改为 JPG/PNG 后再上传");
+            }
+            throw new IOException("不支持的图片格式（支持 PNG/JPG/WebP/GIF/BMP）");
+        }
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(f.getAbsolutePath(), bounds);

@@ -34,6 +34,8 @@ public class UpgradeService extends Service {
     public static final String EXTRA_ZIP = "zip";
     public static final String EXTRA_MODE = "mode";
     public static final String EXTRA_CONFIRMED = "confirmed";
+    public static final String EXTRA_FORCE_OVERRIDE = "force_override";
+    public static final String EXTRA_ASSET_REV = "asset_rev";
     public static final String KEY_LAST_RESULT = "last_upgrade_result";
 
     public interface Listener {
@@ -111,6 +113,8 @@ public class UpgradeService extends Service {
         final String zipPath = intent.getStringExtra(EXTRA_ZIP);
         final String mode = intent.getStringExtra(EXTRA_MODE);
         final boolean confirmed = intent.getBooleanExtra(EXTRA_CONFIRMED, false);
+        final boolean forceOverride = intent.getBooleanExtra(EXTRA_FORCE_OVERRIDE, false);
+        final int assetRev = intent.getIntExtra(EXTRA_ASSET_REV, -1);
         foreground(0, "初始化安全校验…");
         if (running) {
             AppLog.log(this, "UPGRADE", "忽略并发请求: 已有升级任务正在执行");
@@ -123,7 +127,7 @@ public class UpgradeService extends Service {
         running = true;
         active = true;
         acquireWakeLock();
-        new Thread(() -> runTask(action, zipPath, mode, confirmed), "clusterpad-upgrade").start();
+        new Thread(() -> runTask(action, zipPath, mode, confirmed, forceOverride, assetRev), "clusterpad-upgrade").start();
         return START_NOT_STICKY;
     }
 
@@ -197,7 +201,8 @@ public class UpgradeService extends Service {
         return staged;
     }
 
-    private void runTask(String action, String zipPath, String mode, boolean confirmed) {
+    private void runTask(String action, String zipPath, String mode,
+                         boolean confirmed, boolean forceOverride, int assetRev) {
         boolean ok = false;
         String resultMsg = "升级失败";
         File stagedZip = null;
@@ -207,7 +212,7 @@ public class UpgradeService extends Service {
                     : new File(zipPath == null ? "" : zipPath);
             String expectMode = ACTION_ROLLBACK.equals(action) ? "assets-only" : (mode == null ? "auto" : mode);
             AppLog.log(this, "UPGRADE", "开始任务 action=" + action + " src=" + srcZip.getAbsolutePath()
-                    + " expectMode=" + expectMode + " confirmed=" + confirmed);
+                    + " expectMode=" + expectMode + " confirmed=" + confirmed + " forceOverride=" + forceOverride);
 
             if (ACTION_ROLLBACK.equals(action) && !BackupManager.hasValidBackup(this)) {
                 throw new IOException("原厂备份不存在或 SHA-256 校验失败");
@@ -219,14 +224,17 @@ public class UpgradeService extends Service {
             final String stagedSha = BackupManager.sha256(stagedZip);
             AppLog.log(this, "UPGRADE", "私有暂存 zip SHA-256=" + stagedSha + " size=" + stagedZip.length());
 
-            emitLog("执行刷前六重安全校验…");
-            SafetyGuard.Report report = SafetyGuard.inspect(this, stagedZip, expectMode, confirmed);
+            emitLog("执行刷前安全校验…");
+            SafetyGuard.Report report = SafetyGuard.inspect(this, stagedZip, expectMode, confirmed, forceOverride);
             for (String line : report.lines) {
                 AppLog.log(this, "SAFETY", line);
                 emitLog(line);
             }
             if (!report.ok) {
                 throw new IOException("安全校验未通过，已拒绝刷写");
+            }
+            if (report.forceOverrideApplied) {
+                emitLog("⚠ 用户已二次确认「坚持刷入」，继续传输（若失败请用 FAT32 U 盘官方回滚）");
             }
 
             // Stop live map/video streaming BEFORE FOTA so UDP 10005 & capture threads are silent
@@ -263,6 +271,12 @@ public class UpgradeService extends Service {
             });
             activeUpdater = updater;
             updater.upgrade(stagedZip);
+            if (!updater.getLast112Hex().isEmpty()) {
+                VehicleIdentity.save112Response(this, updater.getLast112Hex(), updater.getLast112Ascii());
+            }
+            if (assetRev >= 0 && !ACTION_ROLLBACK.equals(action)) {
+                AssetOptions.markFlashed(this, assetRev);
+            }
             ok = true;
             resultMsg = "仪表已确认固件安装完成！";
             emitLog(resultMsg);
