@@ -12,6 +12,7 @@
  *   9. Subtype 23 Live 96x96 Album Cover Art -> 'ALBM'
  *  10. Multi-threaded TSan stress test: concurrent TCP album art + UDP video + cp_ui_tick
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,7 @@ typedef struct {
 
 typedef struct {
     uint32_t w, h, line_len, fmt;
+    uint16_t flags;
     uint8_t *data;
 } mock_bm_host_t;
 
@@ -92,8 +94,13 @@ void host_image_mgr_add(void *m, const char *name, void *bm) {
     (void)m; (void)bm;
     strncpy(g_last_bm_name, name, sizeof(g_last_bm_name) - 1);
 }
-void host_bitmap_mark_dirty(void *bm) {
-    (void)bm;
+void host_bitmap_mark_dirty(void *bmp) {
+    /* Enforce OEM nvgUpdateImage (0x2007d28c) contract: hardcoded VG_sABGR_8888 (193) -> fmt=1, stride=w*4! */
+    mock_bm_host_t *bm = (mock_bm_host_t *)bmp;
+    assert(bm != NULL);
+    assert(bm->fmt == 1U);
+    assert(bm->line_len == bm->w * 4U);
+    bm->flags |= 8U;
     g_dirty_marks++;
 }
 void *host_malloc(uint32_t sz) { return malloc(sz); }
@@ -291,14 +298,15 @@ int main(int argc, char **argv) {
     cp_handle_udp_packet(st, u0, 14 + 12);
     cp_ui_tick();
     assert(g_last_bm != NULL && strcmp(g_last_bm_name, "STRM") == 0);
-    uint16_t *px = (uint16_t *)g_last_bm->data;
-    assert(px[20 * CP_PIP_W + 10] == 0xF800);
-    assert(px[21 * CP_PIP_W + 12] == 0x07E0);
-    assert(px[21 * CP_PIP_W + 13] == 0x001F);
+    assert(g_last_bm->fmt == CP_BITMAP_FMT_RGBA8888 && g_last_bm->line_len == CP_PIP_W * 4U);
+    uint32_t *px = (uint32_t *)g_last_bm->data;
+    assert(px[20 * CP_PIP_W + 10] == 0xFF0000FFU); /* R=255, G=0, B=0, A=255 */
+    assert(px[21 * CP_PIP_W + 12] == 0xFF00FF00U); /* G=255 */
+    assert(px[21 * CP_PIP_W + 13] == 0xFFFF0000U); /* B=255 */
     assert(cp_load_acq(&st->vid_ack_pending) == 1U);
     assert(cp_load_acq(&st->vid_ack_word) == 7U); /* fid=7, status=0 (OK) */
     cp_store_rel(&st->vid_ack_pending, 0U);
-    printf("[PASS] 4. UDP out-of-order + Tile-Delta RLE-16 + Video ACK (fid=7)\n");
+    printf("[PASS] 4. UDP out-of-order + Tile-Delta RLE-16 -> RGBA8888 + Video ACK (fid=7)\n");
 
     /* 5. Regression P1-4b #1: Stale packet (fid=8) arriving mid-frame (fid=9) MUST NOT kill fid=9! */
     uint32_t head_before = st->vid_head;
@@ -363,16 +371,16 @@ int main(int argc, char **argv) {
     cp_handle_udp_packet(st, judp, 14 + jlen + 4);
     cp_ui_tick();
     assert(cp_load_acq(&st->vid_ack_word) == 13U);
-    uint16_t p_tl = px[8 * CP_PIP_W + 8];
-    uint16_t p_tr = px[8 * CP_PIP_W + 48];
-    uint16_t p_bl = px[48 * CP_PIP_W + 8];
-    int r_tl = (p_tl >> 11) & 31, g_tl = (p_tl >> 5) & 63, b_tl = p_tl & 31;
-    int r_tr = (p_tr >> 11) & 31, g_tr = (p_tr >> 5) & 63, b_tr = p_tr & 31;
-    int r_bl = (p_bl >> 11) & 31, g_bl = (p_bl >> 5) & 63, b_bl = p_bl & 31;
-    assert(r_tl > 24 && g_tl < 8 && b_tl < 8);
-    assert(g_tr > 48 && r_tr < 8 && b_tr < 8);
-    assert(b_bl > 24 && r_bl < 8 && g_bl < 8);
-    printf("[PASS] 8. Embedded Baseline JPEG + CRC32 verified pixel-accurate & UBSan clean\n");
+    uint32_t p_tl = px[8 * CP_PIP_W + 8];
+    uint32_t p_tr = px[8 * CP_PIP_W + 48];
+    uint32_t p_bl = px[48 * CP_PIP_W + 8];
+    int r_tl = p_tl & 0xFF, g_tl = (p_tl >> 8) & 0xFF, b_tl = (p_tl >> 16) & 0xFF;
+    int r_tr = p_tr & 0xFF, g_tr = (p_tr >> 8) & 0xFF, b_tr = (p_tr >> 16) & 0xFF;
+    int r_bl = p_bl & 0xFF, g_bl = (p_bl >> 8) & 0xFF, b_bl = (p_bl >> 16) & 0xFF;
+    assert((p_tl >> 24) == 0xFF && r_tl > 190 && g_tl < 50 && b_tl < 50);
+    assert((p_tr >> 24) == 0xFF && g_tr > 180 && r_tr < 50 && b_tr < 50);
+    assert((p_bl >> 24) == 0xFF && b_bl > 190 && r_bl < 50 && g_bl < 50);
+    printf("[PASS] 8. Embedded Baseline JPEG -> RGBA8888 + CRC32 verified pixel-accurate & UBSan clean\n");
 
     /* 9. Subtype 23 Live Album Cover Art -> 'ALBM' via 2-slot SPSC */
     st->tcp_rx_fill = 0;

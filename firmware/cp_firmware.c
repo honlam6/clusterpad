@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500303U /* 'CP' + v3.3 (Hardened JPEG, SPSC album/video, UDP ACK+CRC32) */
+#define CP_FW_VER           0x43500304U /* 'CP' + v3.4 (RGBA8888 GPU fix + Hardened JPEG + SPSC + UDP ACK/CRC32) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -61,6 +61,7 @@
 #define CP_PIP_W            480
 #define CP_PIP_H            320
 
+#define CP_BITMAP_FMT_RGBA8888 1U       /* Matches OEM nvgUpdateImage hardcoded VG_sABGR_8888 (193) */
 #define CP_STREAM_FMT_RAW   5U
 #define CP_STREAM_FMT_TILE  6U
 #define CP_STREAM_FMT_JPEG  7U
@@ -556,8 +557,18 @@ static void ui_apply_geom(void *w, const uint8_t *p8) {
     }
 }
 
+static inline uint32_t cp_rgb565_to_rgba8888(uint16_t p) {
+    uint32_t r = (uint32_t)((p >> 11) & 0x1FU);
+    uint32_t g = (uint32_t)((p >> 5) & 0x3FU);
+    uint32_t b = (uint32_t)(p & 0x1FU);
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+    return 0xFF000000U | (b << 16) | (g << 8) | r;
+}
+
 /* =====================================================================
- * Tile-Delta RLE-16 RGB565 Decoder (fmt = 6)
+ * Tile-Delta RLE-16 RGB565 Decoder (fmt = 6) -> RGBA8888 GPU bitmap
  * Header: [u16 frame_w][u16 frame_h][u16 tile_count]
  * Tile:   [u16 tx][u16 ty][u16 tw][u16 th][u16 payload_bytes][rle16 stream...]
  * RLE-16 stream tokens:
@@ -567,7 +578,7 @@ static void ui_apply_geom(void *w, const uint8_t *p8) {
  * Sub-millisecond on ARMv7; lossless crisp map text & incremental dirty tiles!
  * ===================================================================== */
 static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
-                                uint16_t *dst, uint32_t dst_w, uint32_t dst_h) {
+                                uint32_t *dst, uint32_t dst_w, uint32_t dst_h) {
     if (len < 6U) return -1;
     uint32_t tile_cnt = rd_le16(src + 4);
     uint32_t pos = 6U;
@@ -594,7 +605,7 @@ static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
             if (tag & 0x80U) {
                 uint32_t run = (uint32_t)(tag & 0x7FU) + 1U;
                 if (p + 2U > end) break;
-                uint16_t pix = rd_le16(p);
+                uint32_t pix = cp_rgb565_to_rgba8888(rd_le16(p));
                 p += 2U;
                 while (run-- && written < total_px) {
                     if (tx + lx < dst_w && ty + ly < dst_h) {
@@ -607,7 +618,7 @@ static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
                 uint32_t lit = (uint32_t)tag + 1U;
                 if (p + lit * 2U > end) break;
                 while (lit-- && written < total_px) {
-                    uint16_t pix = rd_le16(p);
+                    uint32_t pix = cp_rgb565_to_rgba8888(rd_le16(p));
                     p += 2U;
                     if (tx + lx < dst_w && ty + ly < dst_h) {
                         dst[(ty + ly) * dst_w + (tx + lx)] = pix;
@@ -623,13 +634,13 @@ static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
 }
 
 /*
- * CRITICAL Vivante OpenGL GPU texture refresh fix (verified in app.asm @ 0x2008379c & 0x200aa530):
- *  - image_manager_add() copies the 68-byte bitmap_t into its internal cache node.
- *  - After the first render, Vivante OpenGL sets BITMAP_FLAG_TEXTURE (0x04) on that cached node,
- *    and ONLY calls nvgUpdateImage() (glTexSubImage2D @ 0x2007d248) if BITMAP_FLAG_CHANGED (0x08)
- *    is set at [cached_entry + 12]!
- *  - We locate the live cached entry by bm->buffer (+0x14) using OEM darray_find (0x20113f48) and
- *    OR bit 3 (0x08) directly, preserving specific/specific_destroy with zero GPU texture leaks!
+ * CRITICAL Vivante OpenVG GPU texture refresh fix (verified in app.asm @ 0x2008379c & 0x2007d248):
+ *  - OEM nvgUpdateImage (0x2007d248) HARDCODES vg_fmt = 193 (VG_sABGR_8888, 4 BPP) at 0x2007d28c!
+ *  - Passing an RGB565 (2 BPP) bitmap with BITMAP_FLAG_CHANGED (0x08) causes vgImageSubData to
+ *    read 2x past the allocated heap buffer and hang Vivante GPU / FreeRTOS!
+ *  - Therefore ALBM and STRM bitmaps MUST be created with CP_BITMAP_FMT_RGBA8888 (fmt=1, line_length=w*4),
+ *    which maps to VG_sABGR_8888 (193) on BOTH initial creation (0x200837fc) and dirty upload (0x2007d28c).
+ *  - Also saves & restores mgr->compare (+0x10) so OEM image_manager lookups are never corrupted.
  */
 static void ui_mark_bitmap_dirty(void *bm) {
     if (!bm) return;
@@ -641,8 +652,10 @@ static void ui_mark_bitmap_dirty(void *bm) {
     uint8_t key[96];
     cp_memset(key, 0, sizeof(key));
     *(void **)(key + 0x14) = *(void **)((uint8_t *)bm + 0x14);
+    uint32_t saved_cmp = *(uint32_t *)((uint8_t *)mgr + 0x10);
     *(uint32_t *)((uint8_t *)mgr + 0x10) = CP_CMP_BY_BUF;
     void *entry = OEM_DARRAY_FIND(mgr, key);
+    *(uint32_t *)((uint8_t *)mgr + 0x10) = saved_cmp;
     if (entry) {
         *(uint16_t *)((uint8_t *)entry + 12) |= 8U; /* BITMAP_FLAG_CHANGED */
     }
@@ -651,21 +664,21 @@ static void ui_mark_bitmap_dirty(void *bm) {
 }
 
 static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *out_h) {
-    /* Always share ONE single 480x320 RGB565 GPU texture (307 KB) for BOTH PiP and Fullscreen!
-     * AWTK GPU draw_type="scale" scales it smoothly to 480x320 or 1280x480 with zero extra heap. */
+    /* Always share ONE single 480x320 RGBA8888 GPU texture (614 KB, exact match for OEM nvgUpdateImage!)
+     * for BOTH PiP and Fullscreen. AWTK GPU draw_type="scale" scales it smoothly with zero extra heap. */
     if (!st->stream_bm_pip) {
 #ifdef HOST_TEST
-        void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
+        void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 4U, CP_BITMAP_FMT_RGBA8888);
         void *mgr = host_image_mgr_get();
         if (bm && mgr) host_image_mgr_add(mgr, "STRM", bm);
 #else
-        void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 2U, CP_STREAM_FMT_RAW);
+        void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 4U, CP_BITMAP_FMT_RGBA8888);
         void *mgr = OEM_MGR_GET();
         if (bm && mgr) OEM_MGR_ADD(mgr, "STRM", bm);
 #endif
         if (bm) {
             uint8_t *px = cp_bm_pixels(bm);
-            if (px) cp_memset(px, 0, CP_PIP_W * CP_PIP_H * 2U);
+            if (px) cp_memset(px, 0, CP_PIP_W * CP_PIP_H * 4U);
             st->stream_bm_pip = bm;
         }
     }
@@ -691,16 +704,20 @@ static void ui_process_video(cp_state_t *st, uint8_t fmt, uint16_t fid, const ui
 
     int ok = -1;
     if (fmt == CP_STREAM_FMT_RAW) {
-        uint32_t copy_n = len - 4U;
-        uint32_t max_b = bw * bh * 2U;
-        if (copy_n > max_b) copy_n = max_b;
-        cp_memcpy(pixels, payload + 4U, copy_n);
+        uint32_t npx = (len - 4U) >> 1;
+        uint32_t max_px = bw * bh;
+        if (npx > max_px) npx = max_px;
+        uint32_t *dst32 = (uint32_t *)pixels;
+        const uint8_t *src = payload + 4U;
+        for (uint32_t i = 0; i < npx; i++) {
+            dst32[i] = cp_rgb565_to_rgba8888(rd_le16(src + (i << 1)));
+        }
         ok = 0;
     } else if (fmt == CP_STREAM_FMT_TILE) {
-        ok = cp_decode_tile_rle16(payload, len, (uint16_t *)pixels, bw, bh);
+        ok = cp_decode_tile_rle16(payload, len, (uint32_t *)pixels, bw, bh);
     } else if (fmt == CP_STREAM_FMT_JPEG) {
-        ok = jdec_decode_rgb565(&st->jdec, payload + 4U, len - 4U,
-                                (uint16_t *)pixels, bw, bh);
+        ok = jdec_decode_rgba8888(&st->jdec, payload + 4U, len - 4U,
+                                  (uint32_t *)pixels, bw, bh);
     }
     if (ok == 0) {
         ui_mark_bitmap_dirty(bm);
@@ -926,22 +943,26 @@ static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_
     if (len < 6U) return;
     if (!st->album_bm) {
 #ifdef HOST_TEST
-        void *bm = host_bitmap_create_ex(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 2U, CP_STREAM_FMT_RAW);
+        void *bm = host_bitmap_create_ex(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 4U, CP_BITMAP_FMT_RGBA8888);
         void *mgr = host_image_mgr_get();
         if (bm && mgr) host_image_mgr_add(mgr, "ALBM", bm);
 #else
-        void *bm = OEM_BM_CREATE(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 2U, CP_STREAM_FMT_RAW);
+        void *bm = OEM_BM_CREATE(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 4U, CP_BITMAP_FMT_RGBA8888);
         void *mgr = OEM_MGR_GET();
         if (bm && mgr) OEM_MGR_ADD(mgr, "ALBM", bm);
 #endif
-        st->album_bm = bm;
+        if (bm) {
+            uint8_t *px = cp_bm_pixels(bm);
+            if (px) cp_memset(px, 0, CP_ALBUM_W * CP_ALBUM_H * 4U);
+            st->album_bm = bm;
+        }
     }
     if (!st->album_bm) return;
     uint8_t *pixels = cp_bm_pixels(st->album_bm);
     if (!pixels) return;
-    /* Payload: [u16 w][u16 h][Baseline JPEG bytes] */
-    if (jdec_decode_rgb565(&st->jdec, payload + 4U, len - 4U,
-                           (uint16_t *)pixels, CP_ALBUM_W, CP_ALBUM_H) == 0) {
+    /* Payload: [u16 w][u16 h][Baseline JPEG bytes] -> RGBA8888 */
+    if (jdec_decode_rgba8888(&st->jdec, payload + 4U, len - 4U,
+                             (uint32_t *)pixels, CP_ALBUM_W, CP_ALBUM_H) == 0) {
         ui_mark_bitmap_dirty(st->album_bm);
         void *aw = ui_find_widget(st, 28U);
         if (aw) {

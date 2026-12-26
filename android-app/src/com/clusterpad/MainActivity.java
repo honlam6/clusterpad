@@ -62,7 +62,7 @@ import java.util.concurrent.Executors;
  *  Header "⚙ 高级" button holds all engineering / network / diagnostic / raw options out of sight.
  */
 public class MainActivity extends Activity {
-    private static final int BUNDLE_BASE_VER = 33;
+    private static final int BUNDLE_BASE_VER = 34;
 
     private static final int REQ_DAY = 2001, REQ_NIGHT = 2002, REQ_SINGLE = 2003,
             REQ_ICON_ECO = 2004, REQ_ICON_STD = 2005, REQ_ICON_SPT = 2006,
@@ -456,7 +456,7 @@ public class MainActivity extends Activity {
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.addView(tv("ClusterPad", 22, 0xFFF2F7FF, true));
-        brand.addView(tv("v3.3 · 仪表盘控制中心", 12, 0xFF839AB8, false));
+        brand.addView(tv("v3.4 · 仪表盘控制中心", 12, 0xFF839AB8, false));
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         tvConnPill = tv("● 等待仪表连入", 12, 0xFFFFC069, true);
@@ -1570,7 +1570,7 @@ public class MainActivity extends Activity {
                 if (tvBaseMode != null) {
                     tvBaseMode.setText(baseStock
                             ? "当前底包：纯资源安全包（仅替换壁纸/图标/车模）"
-                            : "当前底包：内置 v3.3 完整动态包（安全JPEG·可靠UDP·导航/歌词/封面/地图）");
+                            : "当前底包：内置 v3.4 完整动态包（RGBA8888防死机·安全JPEG·可靠UDP·导航/歌词/封面/地图）");
                 }
                 preview.setNightDim(nightDim);
                 preview.setCustomWallpapers(d, n);

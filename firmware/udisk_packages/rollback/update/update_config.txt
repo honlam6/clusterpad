@@ -1,0 +1,22 @@
+{
+  "ecus": [
+    {
+      "ecuName": "ICSystem",
+      "sourceVersion": "*",
+      "targetVersion": "V1.13",
+      "index": 1,
+      "retry": 1,
+      "errorContinue": false,
+      "erorContinue": false,
+      "upgradeFile": "instrument.zip",
+      "rollbackFile": "",
+      "timeNeeded": "15"
+    }
+  ],
+  "model": [
+    "*"
+  ],
+  "partNumber": [
+    "*"
+  ]
+}

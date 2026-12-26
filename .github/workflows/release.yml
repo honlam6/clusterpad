@@ -110,6 +110,14 @@ jobs:
           cp firmware/cluster_ICsystem_final.zip "dist/firmware-full-${TAG}.zip"
           cp firmware/cluster_ICsystem_recovery.zip "dist/firmware-recovery-${TAG}.zip"
           cp firmware/cluster_ICsystem_assets.zip "dist/firmware-assets-${TAG}.zip"
+          [ -f firmware/udisk_packages/udisk_rollback_V1.13.zip ] && cp firmware/udisk_packages/udisk_rollback_V1.13.zip "dist/udisk_rollback_V1.13.zip"
+          if [ -d firmware/udisk_packages/custom/update ]; then
+            cp firmware/cluster_ICsystem_final.zip firmware/udisk_packages/custom/update/instrument.zip
+            MD5="$(md5sum firmware/cluster_ICsystem_final.zip | awk '{print $1}')"
+            printf '%s\n' "$MD5" > firmware/udisk_packages/custom/update/instrument.zip.md5
+            printf '%s  instrument.zip\n' "$MD5" > firmware/udisk_packages/custom/update/md5.txt
+            (cd firmware/udisk_packages/custom && zip -qr "../../../dist/udisk_custom-${TAG}.zip" update)
+          fi
           (cd dist && sha256sum * > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then

@@ -206,12 +206,12 @@ public final class ReverseChannel {
         return major >= 3;
     }
 
-    /** v3.3+ supports UDP CRC32 verification + subtype 24 Video ACK/NACK feedback. */
+    /** v3.4+ supports UDP CRC32 verification + subtype 24 Video ACK/NACK feedback. */
     public boolean supportsVideoAck() {
         int v = fwVersion;
         if (v <= 0) return false;
         int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
-        return major > 3 || (major == 3 && minor >= 3);
+        return major > 3 || (major == 3 && minor >= 4);
     }
 
     // ------------------------------------------------------------ health / ack accessors
@@ -654,7 +654,7 @@ public final class ReverseChannel {
                         if (full != fwVersion) {
                             fwVersion = full;
                             String cap = supportsVideoAck()
-                                    ? " (v3.3 C引擎·安全JPEG·可靠UDP+ACK·双缓冲封面)"
+                                    ? " (v3.4 C引擎·RGBA8888防卡死·安全JPEG·可靠UDP+ACK)"
                                     : supportsV3()
                                     ? " (v3.x C引擎·主线程安全·原子批处理·UDP视频)"
                                     : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
