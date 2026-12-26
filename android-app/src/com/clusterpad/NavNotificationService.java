@@ -935,11 +935,12 @@ public class NavNotificationService extends NotificationListenerService {
     private static boolean isNavNotification(StatusBarNotification sbn) {
         if (sbn == null) return false;
         String pkg = sbn.getPackageName();
-        if (pkg != null) {
-            if (NAV_PKGS.contains(pkg)) return true;
-            String low = pkg.toLowerCase(Locale.ROOT);
-            if (low.contains("autonavi") || low.contains("amap") || low.contains("psmap") || low.contains("naviauto")) return true;
+        if (pkg == null || "android".equals(pkg) || "com.android.systemui".equals(pkg) || "com.clusterpad".equals(pkg)) {
+            return false;
         }
+        if (NAV_PKGS.contains(pkg)) return true;
+        String low = pkg.toLowerCase(Locale.ROOT);
+        if (low.contains("autonavi") || low.contains("amap") || low.contains("psmap") || low.contains("naviauto")) return true;
         Notification n = sbn.getNotification();
         return n != null && Notification.CATEGORY_NAVIGATION.equals(n.category);
     }
@@ -978,7 +979,7 @@ public class NavNotificationService extends NotificationListenerService {
             }
         }
         String msg = sb.toString().trim();
-        if (msg.length() < 2) return;
+        if (NavController.isIgnoredStatusNotification(msg)) return;
         NavController.applyNotification(this, msg);
     }
 
@@ -1034,7 +1035,7 @@ public class NavNotificationService extends NotificationListenerService {
 
     /** Re-push current song title/artist/album artwork (called on reconnect or toggle change). */
     public static void replayMediaMeta(Context ctx) {
-        if (ctx == null || !ReverseChannel.get().supportsV3()) return;
+        if (ctx == null || !ReverseChannel.get().supportsVideoAck()) return;
         boolean show = UiStyle.showAlbum(ctx) && !lastSongTitle.isEmpty();
         ThemeState.Profile prof = ThemeState.forName(ThemeState.effectiveTheme(ctx));
         Protocol.Sender sender = Protocol.fromPrefs(ctx);
@@ -1232,7 +1233,7 @@ public class NavNotificationService extends NotificationListenerService {
     private void deliverAlbumJpeg(byte[] wrapped, String title) {
         lastAlbumWrappedJpeg = wrapped;
         int h = java.util.Arrays.hashCode(wrapped);
-        if (!ReverseChannel.get().supportsV3()) return;
+        if (!ReverseChannel.get().supportsVideoAck()) return;
         lastAlbumHash = h;
         Protocol.fromPrefs(getApplicationContext()).sendForce(Protocol.albumArt(wrapped));
         slog("已推送实时专辑封面 (" + wrapped.length + " B): " + title);

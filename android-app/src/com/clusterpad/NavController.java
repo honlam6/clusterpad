@@ -708,10 +708,35 @@ public class NavController {
     }
 
     // ------------------------------------------------------------ tier 5: notification
+    public static boolean isIgnoredStatusNotification(String msg) {
+        if (msg == null) return true;
+        String s = msg.trim();
+        if (s.length() < 2) return true;
+        if (s.contains("正在运行") || s.contains("点按即可了解详情") || s.contains("停止应用")
+                || s.contains("后台运行") || s.contains("正在后台") || s.contains("定位服务")
+                || s.contains("轻触即可") || s.contains("点击查看") || s.contains("已暂停")
+                || s.contains("正在定位") || s.contains("正在加载")) {
+            return true;
+        }
+        return false;
+    }
+
     public static void applyNotification(Context ctx, String msg) {
         if (msg == null) return;
         msg = msg.replace('\n', ' ').replaceAll("\\s+", " ").trim();
-        if (msg.length() < 2) return;
+        if (isIgnoredStatusNotification(msg)) return;
+        String turnDist = "";
+        Matcher dm = DIST_PATTERN.matcher(msg);
+        if (dm.find()) turnDist = dm.group(1).replaceAll("\\s+", "");
+        String remain = "";
+        Matcher em = ETA_PATTERN.matcher(msg);
+        if (em.find()) remain = "剩" + em.group(1).replaceAll("\\s+", "") + "·" + em.group(2).replaceAll("\\s+", "");
+        boolean hasManeuverWord = msg.contains("左转") || msg.contains("右转") || msg.contains("掉头")
+                || msg.contains("直行") || msg.contains("前方") || msg.contains("靠左") || msg.contains("靠右")
+                || msg.contains("进入") || msg.contains("出口") || msg.contains("环岛") || msg.contains("到达")
+                || msg.contains("高架") || msg.contains("辅路") || msg.contains("目的地");
+        if (turnDist.isEmpty() && remain.isEmpty() && !hasManeuverWord) return;
+
         long now = SystemClock.elapsedRealtime();
         if (now - lastStructuredNavAt < 5000) return;
         if (msg.equals(lastNotification) && cardVisible) {
@@ -727,12 +752,6 @@ public class NavController {
         if (!show) return;
 
         String icon = inferIconFromText(msg);
-        String turnDist = "";
-        Matcher dm = DIST_PATTERN.matcher(msg);
-        if (dm.find()) turnDist = dm.group(1).replaceAll("\\s+", "");
-        String remain = "";
-        Matcher em = ETA_PATTERN.matcher(msg);
-        if (em.find()) remain = "剩" + em.group(1).replaceAll("\\s+", "") + "·" + em.group(2).replaceAll("\\s+", "");
         String road = msg;
         if (!turnDist.isEmpty()) {
             road = road.replaceFirst("(?:前方)?\\s*" + Pattern.quote(turnDist) + "\\s*(?:后)?", "").trim();
@@ -894,27 +913,9 @@ public class NavController {
         return best == null ? "NavTurn_Straight" : best;
     }
 
-    private static volatile long lastAmapProbeAt = 0;
-
-    /** Prompt Amap Auto (com.autonavi.amapauto) to emit guide info via standard RECV broadcast. */
+    /** Disabled: never send wake-up broadcasts or BIND_AUTO_CREATE probes to Amap Auto. */
     public static void probeAmapAuto(Context ctx) {
-        if (ctx == null || cardVisible) return;
-        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
-        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastAmapProbeAt < 20_000L) return;
-        lastAmapProbeAt = now;
-        try {
-            AmapJsonAidlBridge.get().requestGuideSnapshot();
-            Intent req = new Intent("AUTONAVI_STANDARD_BROADCAST_RECV");
-            req.putExtra("KEY_TYPE", 10064);
-            req.putExtra("SOURCE_APP", "ClusterPad");
-            req.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-            ctx.sendBroadcast(req);
-            Intent direct = new Intent(req);
-            direct.setPackage("com.autonavi.amapauto");
-            ctx.sendBroadcast(direct);
-        } catch (Throwable ignored) {}
+        // Intentionally passive: listen to broadcasts / psmap / accessibility / notifications only.
     }
 
     /** Push a sample nav card through the real broadcast parser to verify display & layout. */
@@ -947,13 +948,13 @@ public class NavController {
         sb.append("最近通知: ").append(lastNotification.isEmpty() ? "(无)" : lastNotification).append('\n');
         sb.append("最近解析: ").append(lastLogKey.isEmpty() ? "(无)" : lastLogKey).append('\n');
         sb.append("psmap AIDL: ").append(PsmapAidlBridge.statusLine()).append('\n');
-        sb.append("高德 AIDL: ").append(AmapJsonAidlBridge.statusLine()).append('\n');
+        sb.append("高德 AIDL: 已停用（仅被动监听，不自动拉起高德）\n");
         sb.append("无障碍: ").append(NavAccessibilityService.statusLine()).append('\n');
         sb.append("通知监听: ").append(NavNotificationService.isListenerConnected() ? "已连接" : "未连接").append('\n');
         ReverseChannel rev = ReverseChannel.get();
         sb.append("反向通道: ").append(rev.isActive() ? "在线" : "离线")
           .append(" · 仪表固件: ").append(rev.firmwareVersionLabel())
-          .append(rev.supportsGeometryFix() ? " (支持拖动/自动排版)" : " (旧固件: 字号自动限幅, 请刷 v2.16)")
+          .append(rev.supportsGeometryFix() ? " (支持拖动/自动排版)" : " (旧固件: 字号自动限幅, 请刷 v3.4)")
           .append('\n');
         return sb.toString();
     }

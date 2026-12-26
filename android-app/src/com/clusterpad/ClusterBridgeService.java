@@ -179,7 +179,6 @@ public class ClusterBridgeService extends Service {
 
                 syncDate(sender, false);
                 NavController.checkTimeout(ClusterBridgeService.this);
-                NavController.probeAmapAuto(ClusterBridgeService.this);
                 DynInfo.tick(ClusterBridgeService.this);
                 checkNotificationListener();
             } catch (Throwable t) {
@@ -211,7 +210,6 @@ public class ClusterBridgeService extends Service {
         }
         psmapBridge = new PsmapAidlBridge(this);
         psmapBridge.start();
-        AmapJsonAidlBridge.get().start(this);
         PermissionAutoGrant.ensure(this);
         ReverseChannel.get().ensureStarted(this);
         if (!listenersAttached) {
@@ -249,7 +247,6 @@ public class ClusterBridgeService extends Service {
             psmapBridge.stop();
             psmapBridge = null;
         }
-        AmapJsonAidlBridge.get().stop();
         if (registered) {
             try { unregisterReceiver(amapReceiver); } catch (Exception ignored) {}
             registered = false;

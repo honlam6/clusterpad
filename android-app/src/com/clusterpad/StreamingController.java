@@ -123,21 +123,38 @@ public final class StreamingController {
     private static volatile boolean optFlatten = true;
     private static volatile boolean optSwapRb = false;
     private static volatile boolean optPip = true;
-    private static volatile int optFps = 15;
+    private static volatile int optFps = 10;
     private static volatile float optRx = 0f, optRy = 0f, optRw = 1f, optRh = 1f;
 
     private StreamingController() {}
 
     public static boolean isRunning() { return running; }
 
+    /**
+     * Prevents crashing clusters still running v3.0..v3.3 firmware (which had the Vivante
+     * RGB565 vs VG_sABGR_8888 4-BPP GPU texture upload hang bug). Returns null if safe.
+     */
+    public static String checkFirmwareSafety() {
+        ReverseChannel rev = ReverseChannel.get();
+        int v = rev.getFirmwareVersion();
+        if (rev.isActive() && v > 0) {
+            int major = (v >> 16) & 0xFFFF;
+            int minor = v & 0xFFFF;
+            if (major == 3 && minor < 4) {
+                return "当前仪表固件为 " + rev.firmwareVersionLabel()
+                        + "，存在投屏 GPU 重启缺陷，请先到「③ 刷写仪表」升级到 v3.4 后再投屏";
+            }
+        }
+        return null;
+    }
+
     public static String modeLabel() {
         if (!running) return "未运行";
         String ch;
-        if ("amap".equals(mode)) ch = "高德原生地图";
-        else if ("projection".equals(mode)) ch = "录屏投屏";
+        if ("projection".equals(mode)) ch = "录屏投屏";
         else ch = "免授权截图";
         String shape = optPip ? "画中画" : "全景";
-        String proto = ReverseChannel.get().supportsV3() ? "UDP极速" : "兼容TCP";
+        String proto = ReverseChannel.get().supportsV3() ? "UDP分片" : "兼容TCP";
         return ch + "·" + shape + "(" + proto + ")";
     }
 
@@ -154,7 +171,7 @@ public final class StreamingController {
         optFlatten = p.getBoolean(KEY_FLATTEN, true);
         optSwapRb = p.getBoolean(KEY_SWAP_RB, false);
         optPip = p.getBoolean(KEY_PIP_MODE, true);
-        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 15), 1, 30);
+        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 10), 1, 20);
         float[] region = parseRegion(p.getString(KEY_REGION, null));
         optRx = region[0]; optRy = region[1]; optRw = region[2]; optRh = region[3];
     }
@@ -196,7 +213,7 @@ public final class StreamingController {
     }
 
     public static void setFps(Context ctx, int fps) {
-        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 1, 30)).apply();
+        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 1, 20)).apply();
         reloadOptions(ctx);
     }
 
@@ -256,70 +273,26 @@ public final class StreamingController {
     }
 
     /**
-     * One-tap smart map streaming: tries Amap Auto's native offscreen 480x320 mini-map Surface
-     * first (clean, button-free, works even when Amap is in background), and falls back seamlessly
-     * to su/LocalAdb screencap if Amap native Surface is unavailable.
+     * One-tap passive screen casting: never binds or injects Surfaces into Amap Auto.
+     * Directly uses passive su/LocalAdb screencap over UDP 1360B chunks + 32x32 tiles.
      */
     public static void startAutoMap(Context ctx, Stats cb) {
-        startAutoMap(ctx, cb, false);
+        startAdb(ctx, cb, false);
     }
 
     private static synchronized void startAutoMap(Context ctx, Stats cb, boolean auto) {
-        if (ctx == null) return;
-        if (running) stopInternal(ctx, false);
-        final Context app = ctx.getApplicationContext();
-        stats = cb;
-        reloadOptions(app);
-        resetCounters();
-        autoStarted = auto;
-        if (!auto) autoSuppressed = false;
-        running = true;
-        mode = "amap";
-        final int mySession = ++session;
-        try {
-            Protocol.fromPrefs(app).send(Protocol.streamControl(optPip ? 1 : 2));
-        } catch (Throwable ignored) {}
-        report(0, 0, 0, "正在连接高德原生地图…");
-
-        amapClient = new AmapMapSurfaceClient(app, new AmapMapSurfaceClient.FrameCallback() {
-            @Override public void onFrame(Image img) {
-                if (mySession != session || !running || !"amap".equals(mode)) return;
-                try {
-                    Image.Plane p = img.getPlanes()[0];
-                    if (p == null || p.getPixelStride() != 4) { dropped++; return; }
-                    // Amap native Surface is already a clean 480x320 map: use full area without crop!
-                    encodeAndTransmit(app, p.getBuffer(), 0, img.getWidth(), img.getHeight(),
-                            p.getRowStride(), 4, 0f, 0f, 1f, 1f, true, optSwapRb);
-                } catch (Throwable t) {
-                    dropped++;
-                }
-            }
-
-            @Override public void onStatus(String msg) {
-                if (mySession == session && running && "amap".equals(mode)) {
-                    report(0, sent, dropped, msg);
-                }
-            }
-
-            @Override public void onUnavailable(String reason) {
-                synchronized (StreamingController.class) {
-                    if (mySession != session || !running || !"amap".equals(mode)) return;
-                    AppLog.log(app, "MIRROR", reason + " -> 自动切换免授权截图");
-                    AmapMapSurfaceClient c = amapClient;
-                    amapClient = null;
-                    if (c != null) try { c.stop(); } catch (Throwable ignored) {}
-                    mode = "adb";
-                    synchronized (ENCODE_LOCK) { hasPrevFrame = false; keyframeCounter = 0; }
-                    report(0, sent, dropped, "已自动切换通用地图通道…");
-                    launchAdbThread(app, mySession);
-                }
-            }
-        });
-        amapClient.start(optFps);
+        startAdb(ctx, cb, auto);
     }
 
     public static synchronized void startProjection(Activity act, int resultCode, Intent data, Stats cb) {
         if (act == null) return;
+        String fwErr = checkFirmwareSafety();
+        if (fwErr != null) {
+            stats = cb;
+            AppLog.log(act, "MIRROR", fwErr);
+            report(0, 0, 0, fwErr);
+            return;
+        }
         if (running) stopInternal(act, false);
         stats = cb;
         reloadOptions(act);
@@ -375,7 +348,7 @@ public final class StreamingController {
                     if (img != null) try { img.close(); } catch (Throwable ignored) {}
                 }
             }, captureHandler);
-            report(0, 0, 0, "极速录屏中… (" + (optPip ? "画中画" : "全景") + ")");
+            report(0, 0, 0, "分片录屏中… (" + (optPip ? "画中画" : "全景") + ")");
         } catch (Throwable t) {
             cleanupResources();
             running = false;
@@ -390,6 +363,13 @@ public final class StreamingController {
 
     private static synchronized void startAdb(Context ctx, Stats cb, boolean auto) {
         if (ctx == null) return;
+        String fwErr = checkFirmwareSafety();
+        if (fwErr != null) {
+            stats = cb;
+            AppLog.log(ctx, "MIRROR", fwErr);
+            report(0, 0, 0, fwErr);
+            return;
+        }
         if (running) stopInternal(ctx, false);
         Context app = ctx.getApplicationContext();
         stats = cb;
@@ -630,12 +610,12 @@ public final class StreamingController {
                 workBuf.clear();
                 workBmp.copyPixelsFromBuffer(workBuf);
                 JPEG_BOS.reset();
-                int q = optPip ? 76 : 72;
+                int q = optPip ? 68 : 64;
                 workBmp.compress(Bitmap.CompressFormat.JPEG, q, JPEG_BOS);
                 int jlen = JPEG_BOS.size();
                 if (jlen + 8 > VideoEncoderV3.MAX_SLOT_BYTES) {
                     JPEG_BOS.reset();
-                    workBmp.compress(Bitmap.CompressFormat.JPEG, 52, JPEG_BOS);
+                    workBmp.compress(Bitmap.CompressFormat.JPEG, 48, JPEG_BOS);
                     jlen = JPEG_BOS.size();
                 }
                 if (jlen > 0 && jlen + 8 <= VideoEncoderV3.MAX_SLOT_BYTES) {

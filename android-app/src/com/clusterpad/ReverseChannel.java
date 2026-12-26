@@ -103,31 +103,15 @@ public final class ReverseChannel {
         SharedPreferences sp = appCtx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
         preferReverse = sp.getBoolean("prefer_reverse", false);
         allowedIp = sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST).trim();
-        String srcIp = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP).trim();
         int port = sp.getInt("rev_port", DEFAULT_PORT);
         if (port < 1024 || port > 65535) port = DEFAULT_PORT;
-        if (started && server != null && !server.isClosed() && listenPort == port && srcIp.equals(boundIp)) return;
+        if (started && server != null && !server.isClosed() && listenPort == port) return;
         if (started) stopLocked();
 
         listenPort = port;
-        String actualBind = "0.0.0.0";
         try {
-            ServerSocket ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            if (!srcIp.isEmpty()) {
-                try {
-                    ss.bind(new InetSocketAddress(srcIp, port));
-                    actualBind = srcIp;
-                } catch (IOException bindErr) {
-                    AppLog.log(appCtx, "REV", "绑定指定网卡 " + srcIp + ":" + port + " 失败(" + bindErr.getMessage()
-                            + ")，回退至 0.0.0.0:" + port + " (严格白名单生效)");
-                    ss.bind(new InetSocketAddress(port));
-                }
-            } else {
-                ss.bind(new InetSocketAddress(port));
-            }
-            server = ss;
-            boundIp = srcIp;
+            server = openServerSocket(port);
+            boundIp = "0.0.0.0";
         } catch (IOException e) {
             AppLog.log(appCtx, "REV", "反向通道监听失败 port=" + port + ": " + e.getMessage());
             return;
@@ -142,7 +126,14 @@ public final class ReverseChannel {
         Thread watchdog = new Thread(this::watchdogLoop, "clusterpad-rev-watchdog");
         watchdog.setDaemon(true);
         watchdog.start();
-        AppLog.log(appCtx, "REV", "反向通道已监听 " + actualBind + ":" + port + " (严格允许来源: " + allowedIp + ")");
+        AppLog.log(appCtx, "REV", "反向通道已监听 0.0.0.0:" + port + " (严格允许来源: " + allowedIp + ")");
+    }
+
+    private static ServerSocket openServerSocket(int port) throws IOException {
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new InetSocketAddress(port));
+        return ss;
     }
 
     public synchronized void updateAllowedHost(String host) {
@@ -311,17 +302,43 @@ public final class ReverseChannel {
     // ------------------------------------------------------------ threads
 
     private void acceptLoop() {
+        int errStreak = 0;
         while (started) {
             ServerSocket ss = server;
-            if (ss == null || ss.isClosed()) break;
+            if (ss == null || ss.isClosed()) {
+                if (!started) break;
+                try {
+                    synchronized (this) {
+                        if (!started) break;
+                        ss = openServerSocket(listenPort);
+                        server = ss;
+                    }
+                    errStreak = 0;
+                    AppLog.log(appCtx, "REV", "反向通道监听已自动重建 0.0.0.0:" + listenPort);
+                } catch (IOException rebindErr) {
+                    if (errStreak == 0 || errStreak % 10 == 0) {
+                        AppLog.log(appCtx, "REV", "重建监听失败: " + rebindErr.getMessage());
+                    }
+                    errStreak++;
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
+                    continue;
+                }
+            }
             Socket s;
             try {
                 s = ss.accept();
+                errStreak = 0;
             } catch (IOException e) {
-                if (started) {
-                    AppLog.log(appCtx, "REV", "accept 失败: " + e.getMessage());
-                    try { Thread.sleep(500); } catch (InterruptedException ie) { return; }
+                if (!started) break;
+                if (errStreak == 0 || errStreak % 10 == 0) {
+                    AppLog.log(appCtx, "REV", "accept 异常(" + e.getMessage() + ")，重建监听端口");
                 }
+                errStreak++;
+                synchronized (this) {
+                    if (server == ss) server = null;
+                }
+                try { ss.close(); } catch (Exception ignored) {}
+                try { Thread.sleep(1000); } catch (InterruptedException ie) { return; }
                 continue;
             }
             if (!isPeerAllowed(s.getInetAddress())) {

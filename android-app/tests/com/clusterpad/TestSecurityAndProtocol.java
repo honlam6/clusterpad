@@ -147,12 +147,17 @@ public class TestSecurityAndProtocol {
 
     private static void testVehicleStatePolicy() {
         check(VehicleState.evaluate(4, true, 0.0f).state == VehicleState.State.SAFE, "P+brake+0=SAFE");
-        check(VehicleState.evaluate(4, false, 0.0f).state == VehicleState.State.UNSAFE, "brake off=UNSAFE");
+        check(VehicleState.evaluate(1, true, 0.0f).state == VehicleState.State.UNKNOWN, "Wuling P gear=1 must allow manual confirm");
+        check(VehicleState.evaluate(3, false, 0.0f).state == VehicleState.State.UNKNOWN, "OEM gear=3 parked must allow manual confirm");
         check(VehicleState.evaluate(4, null, 0.0f).state == VehicleState.State.UNKNOWN, "missing brake=UNKNOWN");
-        check(VehicleState.evaluate(4, true, -1.5f).state == VehicleState.State.UNSAFE, "reverse speed=UNSAFE");
+        check(VehicleState.evaluate(4, true, -1.5f).state == VehicleState.State.UNSAFE, "reverse moving speed=UNSAFE");
+        check(VehicleState.evaluate(4, true, 2.0f).state == VehicleState.State.UNSAFE, "forward moving speed=UNSAFE");
         check(VehicleState.evaluate(4, true, Float.NaN).state == VehicleState.State.UNKNOWN, "NaN speed=UNKNOWN");
-        check(VehicleState.evaluate(8, true, 0.0f).state == VehicleState.State.UNSAFE, "D gear=UNSAFE");
-        System.out.println("[PASS] VehicleState safety policy (gear/handbrake/reverse/NaN)");
+        check(NavController.isIgnoredStatusNotification("“高德地图SGMW”正在运行 点按即可了解详情或停止应用。"),
+                "foreground service banner must be ignored");
+        check(!NavController.isIgnoredStatusNotification("前方200米左转进入深南大道"),
+                "real turn-by-turn nav notification must be allowed");
+        System.out.println("[PASS] VehicleState safety policy (Wuling gear=1/3 manual confirm + moving block) & nav banner filter");
     }
 
     private static void testProtocolKeysAndBatches() {

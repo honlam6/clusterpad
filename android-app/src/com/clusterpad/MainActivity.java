@@ -456,7 +456,7 @@ public class MainActivity extends Activity {
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.addView(tv("ClusterPad", 22, 0xFFF2F7FF, true));
-        brand.addView(tv("v3.4 · 仪表盘控制中心", 12, 0xFF839AB8, false));
+        brand.addView(tv("v3.5 · 仪表盘控制中心", 12, 0xFF839AB8, false));
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         tvConnPill = tv("● 等待仪表连入", 12, 0xFFFFC069, true);
@@ -635,18 +635,24 @@ public class MainActivity extends Activity {
         cNav.addView(cbAmap);
 
         LinearLayout rMap = row();
-        btnMapToggle = makeBtn("开启实时地图", true, false, () -> {
+        btnMapToggle = makeBtn("开启车机投屏", true, false, () -> {
             if (UpgradeService.isRunning()) {
                 toast("正在刷写固件，请等待刷写完成后再开启投屏");
                 return;
             }
             if (StreamingController.isRunning()) {
                 StreamingController.stop(this);
-                setStatus("已停止实时地图/投屏");
+                setStatus("已停止投屏");
             } else {
+                String fwErr = StreamingController.checkFirmwareSafety();
+                if (fwErr != null) {
+                    toast(fwErr);
+                    setStatus(fwErr);
+                    return;
+                }
                 StreamingController.startAutoMap(this,
                         (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                setStatus("正在开启实时地图…");
+                setStatus("正在开启分片投屏…");
             }
             updateMapUi();
         });
@@ -663,20 +669,24 @@ public class MainActivity extends Activity {
         LinearLayout rScreen = row();
         addRow(rScreen, chipBtn("投屏任意车机页(免授权)", () -> {
             if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可投屏"); return; }
+            String fwErr = StreamingController.checkFirmwareSafety();
+            if (fwErr != null) { toast(fwErr); setStatus(fwErr); return; }
             StreamingController.startAdb(this,
                     (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
             updateMapUi();
-            setStatus("正在截取车机屏幕投屏到仪表…");
+            setStatus("正在截取车机屏幕分片投屏到仪表…");
         }), 0.44f);
         addRow(rScreen, chipBtn("系统录屏投屏", () -> {
             if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可投屏"); return; }
+            String fwErr = StreamingController.checkFirmwareSafety();
+            if (fwErr != null) { toast(fwErr); setStatus(fwErr); return; }
             mirrorPending = true;
             startActivityForResult(StreamingController.consentIntent(this), REQ_MIRROR);
         }), 0.30f);
         addRow(rScreen, chipBtn("框选截屏区", this::pickMirrorRegion), 0.26f);
         addGap(cNav, rScreen, 4);
 
-        tvMapStatus = hint("实时地图/投屏：未开启（支持高德原生地图或任意车机页面投屏）");
+        tvMapStatus = hint("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.4 固件）");
         addGap(cNav, tvMapStatus, 4);
 
         LinearLayout rNavSub = row();
@@ -930,14 +940,14 @@ public class MainActivity extends Activity {
         guide.setBackground(rr(0xFF102847, 14, 0xFF3378E8, 1));
         guide.setPadding(dp(12), dp(10), dp(12), dp(10));
         guide.addView(tv("3 步安全刷写到仪表", 16, 0xFFFFFFFF, true));
-        TextView gStep = tv("① 点击「生成定制升级包并体检」\n② 挂 P 档拉手刹，勾选下方确认并等待 5 秒\n③ 全部绿灯后，点「开始刷写到仪表」", 13, 0xFFD6E6FF, false);
+        TextView gStep = tv("① 点击「生成定制升级包并体检」\n② 挂 P 档拉手刹，手动勾选下方确认\n③ 全部绿灯后，点「开始刷写到仪表」", 13, 0xFFD6E6FF, false);
         gStep.setLineSpacing(0, 1.35f);
         gStep.setPadding(0, dp(4), 0, 0);
         guide.addView(gStep);
         addGap(l, guide, 8);
 
         LinearLayout cStep = card(null);
-        tvBaseMode = tv("当前底包：内置 v3.2 完整动态包（含导航/歌词/地图）", 12, 0xFF8CA4C2, false);
+        tvBaseMode = tv("当前底包：内置 v3.4 完整动态包（含导航/歌词/投屏修复）", 12, 0xFF8CA4C2, false);
         addGap(cStep, tvBaseMode, 8);
 
         btnBuild = makeBtn("① 生成定制升级包并体检", true, false, this::buildCustomPackage);
@@ -949,15 +959,16 @@ public class MainActivity extends Activity {
         gateContainer.setVisibility(View.GONE);
         addGap(cStep, gateContainer, 6);
 
-        cbConfirm = makeCheck("② 已挂 P 档并拉紧手刹（勾选后等 5 秒）", false, (v, checked) -> {
+        cbConfirm = makeCheck("② 手动确认：已挂 P 档并拉紧手刹", false, (v, checked) -> {
+            confirmGen++;
+            confirmCountdown = 0;
+            confirmReady = checked;
             if (!checked) {
-                confirmGen++;
-                confirmReady = false;
-                confirmCountdown = 0;
                 tvConfirm.setText("");
                 if (btnFlash != null) btnFlash.setEnabled(false);
             } else {
-                startConfirmCountdown();
+                tvConfirm.setText("✓ 已手动确认 P 档 + 手刹");
+                recheckLastPackage();
             }
         });
         cStep.addView(cbConfirm);
@@ -1068,7 +1079,7 @@ public class MainActivity extends Activity {
         LinearLayout rFps = row();
         TextView tvFps = tv("帧率 " + StreamingController.fps(this) + "fps", 13, 0xFFDCE9F8, false);
         SeekBar sbFps = new SeekBar(this);
-        sbFps.setMax(29);
+        sbFps.setMax(19);
         sbFps.setProgress(Math.max(0, StreamingController.fps(this) - 1));
         sbFps.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) { tvFps.setText("帧率 " + (p + 1) + "fps"); }
@@ -1243,7 +1254,7 @@ public class MainActivity extends Activity {
         boolean on = StreamingController.isRunning();
         boolean pip = StreamingController.pipModeEnabled(this);
         if (btnMapToggle != null) {
-            btnMapToggle.setText(on ? "停止实时地图" : "开启实时地图");
+            btnMapToggle.setText(on ? "停止投屏" : "开启车机投屏");
             btnMapToggle.setBackground(on
                     ? btnState(0xFF3A1B20, 0xFF55222A, 11, 0xFF8A3B44)
                     : btnState(0xFF2575FC, 0xFF1A5BD1, 11, 0xFF63A8FF));
@@ -1253,7 +1264,7 @@ public class MainActivity extends Activity {
             btnMapShape.setText(pip ? "样式：画中画" : "样式：全景");
         }
         if (tvMapStatus != null && !on) {
-            tvMapStatus.setText("实时地图：未开启（优先直连高德原生地图，免授权）");
+            tvMapStatus.setText("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.4 固件）");
         }
     }
 
@@ -2083,9 +2094,9 @@ public class MainActivity extends Activity {
                     tvProgress.setText(report.ok
                             ? "✓ 6 项体检全部通过！请点击第③步开始刷写"
                             : (report.needVehicleConfirm && !confirmed
-                                    ? "体检基本通过，请勾选第②步 P 档确认并等待 5 秒"
-                                    : "体检未通过，请在「⚙ 高级 → 查看日志」排查"));
-                    setStatus(report.ok ? "升级包已通过 6 项安全体检" : "等待第②步安全确认");
+                                    ? "体检基本通过，请勾选第②步手动确认 P 档+手刹"
+                                    : "体检未通过，请查看上方提示"));
+                    setStatus(report.ok ? "升级包已通过 6 项安全体检" : "等待第②步手动确认");
                 });
             } catch (Exception e) {
                 ui.post(() -> {
@@ -2100,27 +2111,6 @@ public class MainActivity extends Activity {
                 if (spt != null) spt.recycle();
                 building = false;
                 ui.post(() -> btnBuild.setEnabled(true));
-            }
-        });
-    }
-
-    private void startConfirmCountdown() {
-        confirmReady = false;
-        confirmCountdown = 5;
-        final int gen = ++confirmGen;
-        tvConfirm.setText("安全倒计时 5 秒…");
-        ui.post(new Runnable() {
-            @Override public void run() {
-                if (gen != confirmGen || !cbConfirm.isChecked()) return;
-                if (confirmCountdown > 1) {
-                    confirmCountdown--;
-                    tvConfirm.setText("安全倒计时 " + confirmCountdown + " 秒…");
-                    ui.postDelayed(this, 1000);
-                } else {
-                    confirmReady = true;
-                    tvConfirm.setText("✓ 已确认 P 档 + 手刹");
-                    recheckLastPackage();
-                }
             }
         });
     }
@@ -2167,7 +2157,7 @@ public class MainActivity extends Activity {
     private void startRollback() {
         if (!BackupManager.hasValidBackup(this)) { toast("原厂备份未就绪"); return; }
         if (!confirmReady) {
-            toast("请先勾选第②步 P 档+手刹确认并等 5 秒");
+            toast("请先勾选第②步手动确认 P 档+手刹");
             return;
         }
         Intent i = new Intent(this, UpgradeService.class);
@@ -2199,6 +2189,15 @@ public class MainActivity extends Activity {
                 addRow(row, cell, 1f);
             }
             gateContainer.addView(row);
+        }
+        if (!r.ok) {
+            for (String line : r.lines) {
+                if (line.contains("FAIL") || line.contains("需勾选确认")) {
+                    TextView err = tv(line, 11, line.contains("FAIL") ? 0xFFFF9A9A : 0xFFFFD38C, false);
+                    err.setPadding(dp(6), dp(3), dp(6), dp(1));
+                    gateContainer.addView(err);
+                }
+            }
         }
     }
 

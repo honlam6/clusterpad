@@ -77,6 +77,9 @@ public final class UdpVideoSender {
                     DP.setData(PKT_BUF, 0, VideoEncoderV3.UDP_HDR_BYTES + len);
                     sock.send(DP);
                     off += len;
+                    if (((c + 1) & 3) == 0 && c + 1 < totalChunks) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(300_000L);
+                    }
                 }
                 return fid;
             } catch (Throwable t) {

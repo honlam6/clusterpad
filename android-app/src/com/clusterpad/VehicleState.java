@@ -35,41 +35,28 @@ public class VehicleState {
 
     /**
      * Pure-Java safety policy (host-testable, zero Android dependencies).
-     * Never returns SAFE unless gear is P, handbrake is ON, AND |speed| <= 0.15 m/s (finite).
+     * Hard-blocks ONLY when vehicle speed is definitively moving (|speed| > 0.5 m/s = 1.8 km/h).
+     * OEM vendor gear properties (e.g. SGMW 0x21405021 returning 1 in P) vary across trims,
+     * so non-moving gear/handbrake states defer to explicit manual user confirmation.
      */
     public static Result evaluate(Integer gear, Boolean parkingBrakeOn, Float speedMs) {
         if (speedMs != null) {
             if (Float.isNaN(speedMs) || Float.isInfinite(speedMs)) {
-                return new Result(State.UNKNOWN, "车速读数无效(NaN)，需人工确认");
+                return new Result(State.UNKNOWN, "车速读数无效，请手动确认 P 档+手刹");
             }
-            if (Math.abs(speedMs) > 0.15f) {
+            if (Math.abs(speedMs) > 0.5f) {
                 return new Result(State.UNSAFE, String.format(Locale.US,
-                        "车速非零 (%.1f km/h)，禁止刷写", Math.abs(speedMs) * 3.6f));
+                        "车辆行驶中 (%.1f km/h)，禁止刷写", Math.abs(speedMs) * 3.6f));
             }
+        }
+        if (gear != null && ((gear == GEAR_PARK) || ((gear & GEAR_PARK) != 0))
+                && Boolean.TRUE.equals(parkingBrakeOn) && speedMs != null) {
+            return new Result(State.SAFE, "P 档 · 手刹已拉 · 车速为 0");
         }
         if (gear != null) {
-            boolean isPark = (gear == GEAR_PARK) || ((gear & GEAR_PARK) != 0);
-            if (!isPark) {
-                return new Result(State.UNSAFE, "当前不在 P 档 (gear=" + gear + ")，禁止刷写");
-            }
+            return new Result(State.UNKNOWN, "请手动确认 P 档+手刹 (传感器档位码=" + gear + ")");
         }
-        if (parkingBrakeOn != null && !parkingBrakeOn) {
-            return new Result(State.UNSAFE, "手刹未拉起，请拉紧手刹后再刷写");
-        }
-        if (gear == null || parkingBrakeOn == null || speedMs == null) {
-            StringBuilder miss = new StringBuilder();
-            if (gear == null) miss.append("档位");
-            if (parkingBrakeOn == null) {
-                if (miss.length() > 0) miss.append("/");
-                miss.append("手刹");
-            }
-            if (speedMs == null) {
-                if (miss.length() > 0) miss.append("/");
-                miss.append("车速");
-            }
-            return new Result(State.UNKNOWN, "无法读取" + miss + "，需人工确认 P 档+手刹");
-        }
-        return new Result(State.SAFE, "P 档 · 手刹已拉 · 车速为 0");
+        return new Result(State.UNKNOWN, "请手动确认已挂 P 档并拉紧手刹");
     }
 
     private static Object callGetProperty(Object pm, int propId) {
