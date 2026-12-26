@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500304U /* 'CP' + v3.4 (RGBA8888 GPU fix + Hardened JPEG + SPSC + UDP ACK/CRC32) */
+#define CP_FW_VER           0x43500306U /* 'CP' + v3.6 (graphic_buffer_t lock/unlock fix + RGBA8888 + UDP ACK/CRC32) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -78,10 +78,11 @@ extern void  host_widget_set_style(void *w, const char *key, const char *val);
 extern void  host_image_set(void *w, const char *name);
 extern void  host_widget_invalidate(void *w);
 extern void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
-extern uint8_t *host_bitmap_get_pixels(void *bm);
+extern uint8_t *host_bitmap_lock_write(void *bm);
+extern void  host_bitmap_unlock(void *bm);
 extern void *host_image_mgr_get(void);
 extern void  host_image_mgr_add(void *m, const char *name, void *bm);
-extern void  host_bitmap_mark_dirty(void *bm);
+extern void  host_bitmap_mark_dirty(void *bm, const char *name);
 extern void *host_malloc(uint32_t sz);
 extern void  host_free(void *p);
 #define BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
@@ -91,8 +92,11 @@ static inline uint32_t cp_load_acq(const volatile uint32_t *p) {
 static inline void cp_store_rel(volatile uint32_t *p, uint32_t v) {
     __atomic_store_n((uint32_t *)p, v, __ATOMIC_RELEASE);
 }
-static inline uint8_t *cp_bm_pixels(void *bm) {
-    return host_bitmap_get_pixels(bm);
+static inline uint8_t *cp_bm_lock_write(void *bm) {
+    return host_bitmap_lock_write(bm);
+}
+static inline void cp_bm_unlock(void *bm) {
+    host_bitmap_unlock(bm);
 }
 #else
 
@@ -105,6 +109,8 @@ typedef int   (*fn_w_setstyle_t)(void *w, const char *key, const char *val);
 typedef int   (*fn_img_set_t)(void *w, const char *name);
 typedef int   (*fn_w_inval_t)(void *w);
 typedef void *(*fn_bm_create_t)(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
+typedef uint8_t *(*fn_bm_lock_w_t)(void *bm);
+typedef int   (*fn_bm_unlock_t)(void *bm);
 typedef void *(*fn_mgr_get_t)(void);
 typedef int   (*fn_mgr_add_t)(void *mgr, const char *name, void *bm);
 typedef void *(*fn_darray_find_t)(void *darray, void *ctx);
@@ -135,6 +141,8 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_IMG_SET     ((fn_img_set_t)0x201b429cU)
 #define OEM_W_INVAL     ((fn_w_inval_t)0x20157358U)
 #define OEM_BM_CREATE   ((fn_bm_create_t)0x200a48ccU)
+#define OEM_BM_LOCK_W   ((fn_bm_lock_w_t)0x200a4b20U) /* Verified in app.asm: bitmap_lock_buffer_for_write */
+#define OEM_BM_UNLOCK   ((fn_bm_unlock_t)0x200a4ba4U) /* Verified in app.asm: bitmap_unlock_buffer */
 #define OEM_MGR_GET     ((fn_mgr_get_t)0x200aa0e8U)
 #define OEM_MGR_ADD     ((fn_mgr_add_t)0x200aa2ccU)
 #define OEM_DARRAY_FIND ((fn_darray_find_t)0x20113f48U)
@@ -165,8 +173,16 @@ static inline void cp_store_rel(volatile uint32_t *p, uint32_t v) {
     BARRIER();
     *p = v;
 }
-static inline uint8_t *cp_bm_pixels(void *bm) {
-    return *(uint8_t **)((uint8_t *)bm + 0x14);
+/*
+ * CRITICAL: [bm + 0x14] is a 20-byte graphic_buffer_t* struct (vt@0, data@4, data_head@8),
+ * NOT a raw pixel pointer! Always acquire/release the 64B-aligned pixel buffer through OEM
+ * bitmap_lock_buffer_for_write (0x200a4b20) / bitmap_unlock_buffer (0x200a4ba4).
+ */
+static inline uint8_t *cp_bm_lock_write(void *bm) {
+    return bm ? OEM_BM_LOCK_W(bm) : (uint8_t *)0;
+}
+static inline void cp_bm_unlock(void *bm) {
+    if (bm) OEM_BM_UNLOCK(bm);
 }
 #endif
 
@@ -642,10 +658,10 @@ static int cp_decode_tile_rle16(const uint8_t *src, uint32_t len,
  *    which maps to VG_sABGR_8888 (193) on BOTH initial creation (0x200837fc) and dirty upload (0x2007d28c).
  *  - Also saves & restores mgr->compare (+0x10) so OEM image_manager lookups are never corrupted.
  */
-static void ui_mark_bitmap_dirty(void *bm) {
+static void ui_mark_bitmap_dirty(void *bm, const char *name) {
     if (!bm) return;
 #ifdef HOST_TEST
-    host_bitmap_mark_dirty(bm);
+    host_bitmap_mark_dirty(bm, name);
 #else
     void *mgr = OEM_MGR_GET();
     if (!mgr) return;
@@ -658,6 +674,10 @@ static void ui_mark_bitmap_dirty(void *bm) {
     *(uint32_t *)((uint8_t *)mgr + 0x10) = saved_cmp;
     if (entry) {
         *(uint16_t *)((uint8_t *)entry + 12) |= 8U; /* BITMAP_FLAG_CHANGED */
+    } else if (name) {
+        /* If image_manager ever evicted our entry, re-register our persistent bitmap cleanly */
+        *(uint8_t *)((uint8_t *)bm + 0x2c) = 0U; /* should_free_data = 0 */
+        OEM_MGR_ADD(mgr, name, bm);
     }
     *(uint16_t *)((uint8_t *)bm + 12) |= 8U;
 #endif
@@ -665,7 +685,8 @@ static void ui_mark_bitmap_dirty(void *bm) {
 
 static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *out_h) {
     /* Always share ONE single 480x320 RGBA8888 GPU texture (614 KB, exact match for OEM nvgUpdateImage!)
-     * for BOTH PiP and Fullscreen. AWTK GPU draw_type="scale" scales it smoothly with zero extra heap. */
+     * for BOTH PiP and Fullscreen. AWTK GPU draw_type="scale" scales it smoothly with zero extra heap.
+     * Note: graphic_buffer_default_create (0x20113754) already zeros the aligned pixel buffer on creation! */
     if (!st->stream_bm_pip) {
 #ifdef HOST_TEST
         void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 4U, CP_BITMAP_FMT_RGBA8888);
@@ -673,12 +694,14 @@ static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *
         if (bm && mgr) host_image_mgr_add(mgr, "STRM", bm);
 #else
         void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 4U, CP_BITMAP_FMT_RGBA8888);
-        void *mgr = OEM_MGR_GET();
-        if (bm && mgr) OEM_MGR_ADD(mgr, "STRM", bm);
+        if (bm) {
+            /* Mark should_free_data=0 so image_manager eviction can never double-free our persistent buffer */
+            *(uint8_t *)((uint8_t *)bm + 0x2c) = 0U;
+            void *mgr = OEM_MGR_GET();
+            if (mgr) OEM_MGR_ADD(mgr, "STRM", bm);
+        }
 #endif
         if (bm) {
-            uint8_t *px = cp_bm_pixels(bm);
-            if (px) cp_memset(px, 0, CP_PIP_W * CP_PIP_H * 4U);
             st->stream_bm_pip = bm;
         }
     }
@@ -699,7 +722,7 @@ static void ui_process_video(cp_state_t *st, uint8_t fmt, uint16_t fid, const ui
     void *bm = ui_ensure_stream_bitmap(st, &bw, &bh);
     if (!bm) return;
 
-    uint8_t *pixels = cp_bm_pixels(bm);
+    uint8_t *pixels = cp_bm_lock_write(bm);
     if (!pixels) return;
 
     int ok = -1;
@@ -719,8 +742,10 @@ static void ui_process_video(cp_state_t *st, uint8_t fmt, uint16_t fid, const ui
         ok = jdec_decode_rgba8888(&st->jdec, payload + 4U, len - 4U,
                                   (uint32_t *)pixels, bw, bh);
     }
+    cp_bm_unlock(bm);
+
     if (ok == 0) {
-        ui_mark_bitmap_dirty(bm);
+        ui_mark_bitmap_dirty(bm, "STRM");
         void *sw = ui_find_widget(st, 24U);
         if (sw) {
             ui_set_img(sw, "STRM");
@@ -948,22 +973,25 @@ static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_
         if (bm && mgr) host_image_mgr_add(mgr, "ALBM", bm);
 #else
         void *bm = OEM_BM_CREATE(CP_ALBUM_W, CP_ALBUM_H, CP_ALBUM_W * 4U, CP_BITMAP_FMT_RGBA8888);
-        void *mgr = OEM_MGR_GET();
-        if (bm && mgr) OEM_MGR_ADD(mgr, "ALBM", bm);
+        if (bm) {
+            *(uint8_t *)((uint8_t *)bm + 0x2c) = 0U; /* should_free_data = 0 */
+            void *mgr = OEM_MGR_GET();
+            if (mgr) OEM_MGR_ADD(mgr, "ALBM", bm);
+        }
 #endif
         if (bm) {
-            uint8_t *px = cp_bm_pixels(bm);
-            if (px) cp_memset(px, 0, CP_ALBUM_W * CP_ALBUM_H * 4U);
             st->album_bm = bm;
         }
     }
     if (!st->album_bm) return;
-    uint8_t *pixels = cp_bm_pixels(st->album_bm);
+    uint8_t *pixels = cp_bm_lock_write(st->album_bm);
     if (!pixels) return;
     /* Payload: [u16 w][u16 h][Baseline JPEG bytes] -> RGBA8888 */
-    if (jdec_decode_rgba8888(&st->jdec, payload + 4U, len - 4U,
-                             (uint32_t *)pixels, CP_ALBUM_W, CP_ALBUM_H) == 0) {
-        ui_mark_bitmap_dirty(st->album_bm);
+    int dec_ok = jdec_decode_rgba8888(&st->jdec, payload + 4U, len - 4U,
+                                      (uint32_t *)pixels, CP_ALBUM_W, CP_ALBUM_H);
+    cp_bm_unlock(st->album_bm);
+    if (dec_ok == 0) {
+        ui_mark_bitmap_dirty(st->album_bm, "ALBM");
         void *aw = ui_find_widget(st, 28U);
         if (aw) {
             ui_set_img(aw, "ALBM");

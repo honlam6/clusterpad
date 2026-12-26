@@ -31,10 +31,20 @@ typedef struct {
     int inval_count;
 } mock_widget_t;
 
+#define MOCK_GB_VT_CANARY 0x202777F8U
+
+typedef struct {
+    uint32_t vt_canary;
+    uint8_t *data;
+    uint32_t w, h;
+} mock_gb_t;
+
 typedef struct {
     uint32_t w, h, line_len, fmt;
     uint16_t flags;
-    uint8_t *data;
+    int lock_depth;
+    mock_gb_t *buffer;
+    uint8_t *data; /* convenience alias for assertions */
 } mock_bm_host_t;
 
 static mock_widget_t g_widgets[32];
@@ -79,14 +89,32 @@ void host_widget_invalidate(void *wp) {
 
 void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt) {
     mock_bm_host_t *bm = (mock_bm_host_t *)calloc(1, sizeof(mock_bm_host_t));
+    mock_gb_t *gb = (mock_gb_t *)calloc(1, sizeof(mock_gb_t));
+    gb->vt_canary = MOCK_GB_VT_CANARY;
+    gb->w = w; gb->h = h;
+    gb->data = (uint8_t *)calloc(1, (size_t)line_len * h);
     bm->w = w; bm->h = h; bm->line_len = line_len; bm->fmt = fmt;
-    bm->data = (uint8_t *)calloc(1, (size_t)line_len * h);
+    bm->buffer = gb;
+    bm->data = gb->data;
     g_last_bm = bm;
     return bm;
 }
 
-uint8_t *host_bitmap_get_pixels(void *bm) {
-    return bm ? ((mock_bm_host_t *)bm)->data : NULL;
+uint8_t *host_bitmap_lock_write(void *bmp) {
+    mock_bm_host_t *bm = (mock_bm_host_t *)bmp;
+    assert(bm != NULL && bm->buffer != NULL);
+    assert(bm->buffer->vt_canary == MOCK_GB_VT_CANARY);
+    assert(bm->lock_depth == 0);
+    bm->lock_depth++;
+    return bm->buffer->data;
+}
+
+void host_bitmap_unlock(void *bmp) {
+    mock_bm_host_t *bm = (mock_bm_host_t *)bmp;
+    assert(bm != NULL && bm->buffer != NULL);
+    assert(bm->buffer->vt_canary == MOCK_GB_VT_CANARY);
+    assert(bm->lock_depth == 1);
+    bm->lock_depth--;
 }
 
 void *host_image_mgr_get(void) { return (void *)0x1234; }
@@ -94,10 +122,12 @@ void host_image_mgr_add(void *m, const char *name, void *bm) {
     (void)m; (void)bm;
     strncpy(g_last_bm_name, name, sizeof(g_last_bm_name) - 1);
 }
-void host_bitmap_mark_dirty(void *bmp) {
-    /* Enforce OEM nvgUpdateImage (0x2007d28c) contract: hardcoded VG_sABGR_8888 (193) -> fmt=1, stride=w*4! */
+void host_bitmap_mark_dirty(void *bmp, const char *name) {
+    /* Enforce OEM nvgUpdateImage (0x2007d28c) & graphic_buffer_t (0x2011364c) contract! */
     mock_bm_host_t *bm = (mock_bm_host_t *)bmp;
-    assert(bm != NULL);
+    assert(bm != NULL && bm->buffer != NULL && name != NULL);
+    assert(bm->buffer->vt_canary == MOCK_GB_VT_CANARY);
+    assert(bm->lock_depth == 0);
     assert(bm->fmt == 1U);
     assert(bm->line_len == bm->w * 4U);
     bm->flags |= 8U;
@@ -425,8 +455,14 @@ int main(int argc, char **argv) {
         if (st->vid_slot[i]) free(st->vid_slot[i]);
         if (st->album_slot[i]) free(st->album_slot[i]);
     }
-    if (st->stream_bm_pip) { free(((mock_bm_host_t *)st->stream_bm_pip)->data); free(st->stream_bm_pip); }
-    if (st->album_bm) { free(((mock_bm_host_t *)st->album_bm)->data); free(st->album_bm); }
+    if (st->stream_bm_pip) {
+        mock_bm_host_t *b = (mock_bm_host_t *)st->stream_bm_pip;
+        free(b->data); free(b->buffer); free(b);
+    }
+    if (st->album_bm) {
+        mock_bm_host_t *b = (mock_bm_host_t *)st->album_bm;
+        free(b->data); free(b->buffer); free(b);
+    }
     free(st->tcp_rx);
     free(st);
     printf("ALL FIRMWARE HOST TESTS PASSED!\n");

@@ -264,7 +264,7 @@ public final class LanLogServer {
         ReverseChannel rev = ReverseChannel.get();
         Protocol.Sender sender = Protocol.fromPrefs(ctx);
         sb.append("========================================\n");
-        sb.append("ClusterPad v3.5 诊断报告  ").append(now).append("\n");
+        sb.append("ClusterPad v3.6 诊断报告  ").append(now).append("\n");
         sb.append("========================================\n");
         sb.append("仪表通道: ").append(rev.isActive() ? "在线 (" + rev.endpoint() + ")" : "离线")
                 .append(" | 固件: ").append(rev.firmwareVersionLabel())
@@ -328,7 +328,7 @@ public final class LanLogServer {
                 + "#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#2575fc;color:#fff;"
                 + "padding:9px 18px;border-radius:20px;font-size:13px;display:none;box-shadow:0 4px 16px rgba(0,0,0,.5);}"
                 + "</style></head><body>"
-                + "<h1>ClusterPad v3.5 局域网排查台</h1>"
+                + "<h1>ClusterPad v3.6 局域网排查台</h1>"
                 + "<div class='sub'>手机与车机同 Wi-Fi / 热点即可实时查看、一键复制或导出日志发给开发者排查。</div>"
                 + "<div class='bar'>"
                 + "<button class='pri' onclick='copyAll()'>📋 一键复制完整排查包</button>"

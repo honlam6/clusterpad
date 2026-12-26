@@ -131,8 +131,9 @@ public final class StreamingController {
     public static boolean isRunning() { return running; }
 
     /**
-     * Prevents crashing clusters still running v3.0..v3.3 firmware (which had the Vivante
-     * RGB565 vs VG_sABGR_8888 4-BPP GPU texture upload hang bug). Returns null if safe.
+     * Prevents crashing clusters running v3.0..v3.5 firmware (v3.0..v3.2 had Vivante RGB565 GPU hang,
+     * v3.0..v3.5 wrote pixels directly into graphic_buffer_t struct instead of lock_for_write).
+     * Returns null if safe (>= v3.6 or legacy non-v3).
      */
     public static String checkFirmwareSafety() {
         ReverseChannel rev = ReverseChannel.get();
@@ -140,9 +141,9 @@ public final class StreamingController {
         if (rev.isActive() && v > 0) {
             int major = (v >> 16) & 0xFFFF;
             int minor = v & 0xFFFF;
-            if (major == 3 && minor < 4) {
+            if (major == 3 && minor < 6) {
                 return "当前仪表固件为 " + rev.firmwareVersionLabel()
-                        + "，存在投屏 GPU 重启缺陷，请先到「③ 刷写仪表」升级到 v3.4 后再投屏";
+                        + "，存在显存崩溃缺陷，请先到「③ 刷写仪表」升级到 v3.6 后再投屏";
             }
         }
         return null;

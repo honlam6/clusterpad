@@ -1035,7 +1035,7 @@ public class NavNotificationService extends NotificationListenerService {
 
     /** Re-push current song title/artist/album artwork (called on reconnect or toggle change). */
     public static void replayMediaMeta(Context ctx) {
-        if (ctx == null || !ReverseChannel.get().supportsVideoAck()) return;
+        if (ctx == null || !ReverseChannel.get().supportsSafeBitmap()) return;
         boolean show = UiStyle.showAlbum(ctx) && !lastSongTitle.isEmpty();
         ThemeState.Profile prof = ThemeState.forName(ThemeState.effectiveTheme(ctx));
         Protocol.Sender sender = Protocol.fromPrefs(ctx);
@@ -1233,7 +1233,7 @@ public class NavNotificationService extends NotificationListenerService {
     private void deliverAlbumJpeg(byte[] wrapped, String title) {
         lastAlbumWrappedJpeg = wrapped;
         int h = java.util.Arrays.hashCode(wrapped);
-        if (!ReverseChannel.get().supportsVideoAck()) return;
+        if (!ReverseChannel.get().supportsSafeBitmap()) return;
         lastAlbumHash = h;
         Protocol.fromPrefs(getApplicationContext()).sendForce(Protocol.albumArt(wrapped));
         slog("已推送实时专辑封面 (" + wrapped.length + " B): " + title);

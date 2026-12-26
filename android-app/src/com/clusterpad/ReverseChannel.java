@@ -205,6 +205,14 @@ public final class ReverseChannel {
         return major > 3 || (major == 3 && minor >= 4);
     }
 
+    /** v3.6+ fixes graphic_buffer_t lock/unlock + RGBA8888 for crash-free STRM & ALBM rendering. */
+    public boolean supportsSafeBitmap() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return major > 3 || (major == 3 && minor >= 6);
+    }
+
     // ------------------------------------------------------------ health / ack accessors
     public long getFramesDropped() { return framesDropped.get(); }
     public long getHeartbeatCount() { return heartbeats.get(); }
@@ -670,10 +678,12 @@ public final class ReverseChannel {
                         int full = (major << 16) | minor;
                         if (full != fwVersion) {
                             fwVersion = full;
-                            String cap = supportsVideoAck()
-                                    ? " (v3.4 C引擎·RGBA8888防卡死·安全JPEG·可靠UDP+ACK)"
+                            String cap = supportsSafeBitmap()
+                                    ? " (v3.6 C引擎·graphic_buffer安全锁·RGBA8888·可靠UDP+ACK)"
+                                    : supportsVideoAck()
+                                    ? " (v3.4旧版·请升级v3.6修复投屏显存崩溃)"
                                     : supportsV3()
-                                    ? " (v3.x C引擎·主线程安全·原子批处理·UDP视频)"
+                                    ? " (v3.x旧版·请升级v3.6修复投屏显存崩溃)"
                                     : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
                             AppLog.log(appCtx, "REV", "仪表固件版本: " + firmwareVersionLabel() + cap);
                         }

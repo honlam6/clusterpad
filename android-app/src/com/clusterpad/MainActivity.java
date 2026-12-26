@@ -62,7 +62,7 @@ import java.util.concurrent.Executors;
  *  Header "⚙ 高级" button holds all engineering / network / diagnostic / raw options out of sight.
  */
 public class MainActivity extends Activity {
-    private static final int BUNDLE_BASE_VER = 34;
+    private static final int BUNDLE_BASE_VER = 36;
 
     private static final int REQ_DAY = 2001, REQ_NIGHT = 2002, REQ_SINGLE = 2003,
             REQ_ICON_ECO = 2004, REQ_ICON_STD = 2005, REQ_ICON_SPT = 2006,
@@ -456,7 +456,7 @@ public class MainActivity extends Activity {
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.addView(tv("ClusterPad", 22, 0xFFF2F7FF, true));
-        brand.addView(tv("v3.5 · 仪表盘控制中心", 12, 0xFF839AB8, false));
+        brand.addView(tv("v3.6 · 仪表盘控制中心", 12, 0xFF839AB8, false));
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         tvConnPill = tv("● 等待仪表连入", 12, 0xFFFFC069, true);
@@ -686,7 +686,7 @@ public class MainActivity extends Activity {
         addRow(rScreen, chipBtn("框选截屏区", this::pickMirrorRegion), 0.26f);
         addGap(cNav, rScreen, 4);
 
-        tvMapStatus = hint("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.4 固件）");
+        tvMapStatus = hint("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.6 固件）");
         addGap(cNav, tvMapStatus, 4);
 
         LinearLayout rNavSub = row();
@@ -947,7 +947,7 @@ public class MainActivity extends Activity {
         addGap(l, guide, 8);
 
         LinearLayout cStep = card(null);
-        tvBaseMode = tv("当前底包：内置 v3.4 完整动态包（含导航/歌词/投屏修复）", 12, 0xFF8CA4C2, false);
+        tvBaseMode = tv("当前底包：内置 v3.6 完整动态包（含导航/歌词/投屏修复）", 12, 0xFF8CA4C2, false);
         addGap(cStep, tvBaseMode, 8);
 
         btnBuild = makeBtn("① 生成定制升级包并体检", true, false, this::buildCustomPackage);
@@ -1264,7 +1264,7 @@ public class MainActivity extends Activity {
             btnMapShape.setText(pip ? "样式：画中画" : "样式：全景");
         }
         if (tvMapStatus != null && !on) {
-            tvMapStatus.setText("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.4 固件）");
+            tvMapStatus.setText("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.6 固件）");
         }
     }
 
@@ -1581,7 +1581,7 @@ public class MainActivity extends Activity {
                 if (tvBaseMode != null) {
                     tvBaseMode.setText(baseStock
                             ? "当前底包：纯资源安全包（仅替换壁纸/图标/车模）"
-                            : "当前底包：内置 v3.4 完整动态包（RGBA8888防死机·安全JPEG·可靠UDP·导航/歌词/封面/地图）");
+                            : "当前底包：内置 v3.6 完整动态包（RGBA8888防死机·安全JPEG·可靠UDP·导航/歌词/封面/地图）");
                 }
                 preview.setNightDim(nightDim);
                 preview.setCustomWallpapers(d, n);

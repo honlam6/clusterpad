@@ -97,7 +97,9 @@
 | image_base_set_image | 0x201b429c |
 | widget_invalidate | 0x20157358 |
 | invalidate 内部 | 0x20157260（rect_init 用 [w+8]/[w+0xc] 证明 w/h 布局） |
-| bitmap_create_ex | 0x200a48cc | (w,h,line_length,fmt)；RGB565=fmt 5（bpp 表：1-4=32bit，5/6=2，7/8=3）；**数据指针 @bm+0x14** |
+| bitmap_create_ex | 0x200a48cc | (w,h,line_length,fmt)；RGBA8888=fmt 1（bpp 表：1-4=32bit，5/6=2，7/8=3）；**重要坑点：`[bm+0x14]` 是 20B 的 `graphic_buffer_t*`（vt@0/data@4/data_head@8），绝不是像素指针！必须走 `0x200a4b20` lock / `0x200a4ba4` unlock 获取 64B 对齐像素缓冲区** |
+| bitmap_lock_buffer_for_write | 0x200a4b20 | `(bm)` 校验 `bm->buffer` 并返回 `gb->data` 像素指针 |
+| bitmap_unlock_buffer | 0x200a4ba4 | `(bm)` 解锁 `bm->buffer` |
 | image_manager() | 0x200aa0e8 | manager 指针存 RAM 0x22080014 |
 | image_manager_set | 0x200aa0f4 | |
 | image_manager_add | 0x200aa2cc | 拷贝 bitmap 结构体但共享数据指针 → 原地改像素即生效 |
