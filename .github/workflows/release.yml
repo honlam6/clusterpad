@@ -68,8 +68,9 @@ jobs:
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          BT="$(ls -d "$SDK"/build-tools/35.* "$SDK"/build-tools/34.* "$SDK"/build-tools/33.* 2>/dev/null | sort -V | tail -n 1)"
-          AJ="$(ls "$SDK"/platforms/android-34/android.jar "$SDK"/platforms/android-33/android.jar "$SDK"/platforms/android-35/android.jar 2>/dev/null | head -n 1)"
+          BT="$(find "$SDK/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          AJ="$(find "$SDK/platforms" -maxdepth 2 -name android.jar | sort -V | tail -n 1)"
+          echo "SDK=$SDK BT=$BT AJ=$AJ"
           test -n "$BT" && test -n "$AJ"
           IS_RELEASE=false
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] || [ -n "${{ inputs.tag }}" ]; then
