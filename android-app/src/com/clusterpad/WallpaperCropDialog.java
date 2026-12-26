@@ -179,13 +179,29 @@ public final class WallpaperCropDialog {
 
     public static void show(Context ctx, Bitmap src, ImagePipeline.CropSpec initial,
                             String title, OnCrop cb) throws Exception {
+        show(ctx, src, ImagePipeline.WALLPAPER_W, ImagePipeline.WALLPAPER_H, initial, title,
+                "默认自动居中铺满 1280×480；拖动图片移动，双指或滑块缩放（1.0×–4.0×），确认后生成 8-bit RGBA PNG。", cb);
+    }
+
+    public static void show(Context ctx, Bitmap src, int targetW, int targetH,
+                            ImagePipeline.CropSpec initial, String title, String hintText,
+                            OnCrop cb) throws Exception {
         if (ctx == null || src == null || src.isRecycled()) throw new Exception("裁剪源图无效");
+        if (ctx instanceof android.app.Activity) {
+            android.app.Activity a = (android.app.Activity) ctx;
+            if (a.isFinishing() || a.isDestroyed()) {
+                if (!src.isRecycled()) src.recycle();
+                return;
+            }
+        }
+        final int tw = Math.max(16, targetW);
+        final int th = Math.max(16, targetH);
         final ImagePipeline.CropSpec spec = initial == null ? new ImagePipeline.CropSpec() : initial;
         spec.clamp();
         final DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         final float density = dm.density;
 
-        final CropView view = new CropView(ctx, src, ImagePipeline.WALLPAPER_W, ImagePipeline.WALLPAPER_H, spec);
+        final CropView view = new CropView(ctx, src, tw, th, spec);
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(12 * density);
@@ -209,7 +225,7 @@ public final class WallpaperCropDialog {
         final TextView hint = new TextView(ctx);
         hint.setTextColor(0xFF8FA6C0);
         hint.setTextSize(12);
-        hint.setText("默认自动居中铺满 1280×480；拖动图片移动，双指或滑块缩放（1.0×–4.0×），确认后生成 8-bit RGBA PNG。");
+        hint.setText(hintText == null ? "拖动画面移动，双指或滑块缩放（1.0×–4.0×）。" : hintText);
         box.addView(hint, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 

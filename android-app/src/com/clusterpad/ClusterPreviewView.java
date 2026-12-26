@@ -148,6 +148,8 @@ public class ClusterPreviewView extends View {
     public void setShowNav(boolean b) { if (showNav != b) { showNav = b; invalidate(); } }
     public void setShowLyric(boolean b) { if (showLyric != b) { showLyric = b; invalidate(); } }
     public void setShowDate(boolean b) { if (showDate != b) { showDate = b; invalidate(); } }
+    private boolean showPipPreview = false;
+    public void setShowPipPreview(boolean b) { if (showPipPreview != b) { showPipPreview = b; invalidate(); } }
     public void setCustomWallpapers(Bitmap day, Bitmap night) {
         if (customDay != day || customNight != night) { customDay = day; customNight = night; invalidate(); }
     }
@@ -425,9 +427,8 @@ public class ClusterPreviewView extends View {
         if (showLyric) {
             boolean leftAlign = UiStyle.PRESET_FUSION_PRO.equals(preset);
             Paint.Align lyrAlign = leftAlign ? Paint.Align.LEFT : Paint.Align.CENTER;
-            boolean showAlb = UiStyle.showAlbum(getContext()) && !UiStyle.PRESET_LYRIC_CINEMA.equals(preset);
-            if (showAlb && (UiStyle.PRESET_SKY_BALANCED.equals(preset)
-                    || UiStyle.PRESET_FUSION_PRO.equals(preset))) {
+            boolean showAlb = UiStyle.showAlbum(getContext());
+            if (showAlb) {
                 int[] ag = absGeom(Protocol.ID_ALBUM_ART);
                 Bitmap art = NavNotificationService.lastAlbumArtBitmap();
                 drawBitmapFit(canvas, art != null ? art : albumDefault, ag);
@@ -435,7 +436,9 @@ public class ClusterPreviewView extends View {
                 String st = NavNotificationService.lastSongTitle();
                 String sa = NavNotificationService.lastSongArtist();
                 if (st == null || st.isEmpty()) st = "星晴 / Sunny Day";
+                else st = NavNotificationService.formatDisplayTitle(st);
                 if (sa == null || sa.isEmpty()) sa = "专辑封面 · 实时同步";
+                else sa = NavNotificationService.formatDisplayArtist(sa);
                 drawWidgetText(canvas, st, absGeom(Protocol.ID_SONG_TITLE), leftAlign ? 23 : 22, prof.lyricCurInt, true, Paint.Align.LEFT);
                 drawWidgetText(canvas, sa, absGeom(Protocol.ID_SONG_ARTIST), leftAlign ? 17 : 16, prof.lyricOthInt, false, Paint.Align.LEFT);
             }
@@ -452,6 +455,26 @@ public class ClusterPreviewView extends View {
             if (lyricLines >= 5) {
                 drawWidgetText(canvas, ls[4], absGeom(Protocol.ID_LYRIC5), farF, prof.lyricOthInt, false, lyrAlign);
             }
+        }
+
+        // ---- live PiP casting box preview (reflects exact x, y, w, h, opacity)
+        if (showPipPreview || (StreamingController.isRunning() && StreamingController.pipModeEnabled(getContext()))) {
+            int[] pr = StreamingController.pipRect(getContext());
+            int op = StreamingController.pipOpacity(getContext());
+            int alphaFill = Math.round(op * 140f / 100f);
+            rect.set(pr[0], pr[1], pr[0] + pr[2], pr[1] + pr[3]);
+            p.reset();
+            p.setColor(Color.argb(alphaFill, 20, 42, 74));
+            canvas.drawRect(rect, p);
+            uiPaint.reset();
+            uiPaint.setStyle(Paint.Style.STROKE);
+            uiPaint.setStrokeWidth(2.2f);
+            uiPaint.setColor(0xFF4DA3FF);
+            uiPaint.setPathEffect(dashBig);
+            canvas.drawRect(rect, uiPaint);
+            uiPaint.setPathEffect(null);
+            String pipLabel = "投屏画中画 " + pr[2] + "×" + pr[3] + " (" + op + "%)";
+            drawTextBox(canvas, pipLabel, pr[0], pr[1], pr[2], pr[3], 18, 0xFFE6F2FF, true, Paint.Align.CENTER);
         }
 
         // ---- dynamic spare slots: show a placeholder when customized or selected so they can be dragged

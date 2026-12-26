@@ -19,6 +19,8 @@ public final class VideoEncoderV3 {
 
     public static final int PIP_W = 480;
     public static final int PIP_H = 320;
+    public static final int HD_W  = 640;
+    public static final int HD_H  = 352;
     public static final int FULL_W = 800;
     public static final int FULL_H = 300;
 

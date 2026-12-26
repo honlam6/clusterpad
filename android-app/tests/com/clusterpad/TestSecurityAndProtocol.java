@@ -42,6 +42,9 @@ public class TestSecurityAndProtocol {
         testFirmwareUpdaterMockServer();
         testQrCodeEncoder();
         testSsrfFilter();
+        testLyricLayoutZeroOverlap();
+        testSongTitleTruncation();
+        testBoxResamplerAndStreamRect();
         System.out.println("ALL SECURITY & PROTOCOL JVM TESTS PASSED!");
     }
 
@@ -369,5 +372,98 @@ public class TestSecurityAndProtocol {
         check(!LyricProviders.isAllowedCoverUrl("https://10.0.0.1/a.jpg"), "private 10.x rejected");
         check(LyricProviders.isAllowedCoverUrl("https://p1.music.126.net/cover.jpg"), "HTTPS CDN allowed");
         System.out.println("[PASS] LyricProviders cover URL SSRF guard");
+    }
+
+    private static void testLyricLayoutZeroOverlap() {
+        String[] presets = {UiStyle.PRESET_SKY_BALANCED, UiStyle.PRESET_FUSION_PRO, UiStyle.PRESET_LYRIC_CINEMA};
+        int checked = 0;
+        for (String p : presets) {
+            for (boolean album : new boolean[]{true, false}) {
+                for (boolean five : new boolean[]{false, true}) {
+                    for (int cur = 18; cur <= 44; cur += 2) {
+                        int side = Math.max(14, Math.min(24, Math.round(cur * 0.63f)));
+                        int far = Math.max(12, Math.min(18, Math.round(cur * 0.48f)));
+                        int[] box = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_LYRIC_BOX);
+                        int[] alb = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_ALBUM_ART);
+                        int[] tit = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_SONG_TITLE);
+                        int[] art = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_SONG_ARTIST);
+                        int[] l4 = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_LYRIC4);
+                        int[] l1 = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_LYRIC1);
+                        int[] l2 = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_LYRIC2);
+                        int[] l3 = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_LYRIC3);
+                        int[] l5 = UiStyle.computeLyricLayout(p, album, cur, side, far, five, null, Protocol.ID_LYRIC5);
+                        if (album) {
+                            int headerEnd = Math.max(alb[1] + alb[3], art[1] + art[3]);
+                            int topLyric = five ? l4[1] : l1[1];
+                            check(topLyric >= headerEnd,
+                                    "album header overlaps lyric in " + p + " font=" + cur + " five=" + five
+                                            + " headerEnd=" + headerEnd + " topLyric=" + topLyric);
+                            check(tit[1] + tit[3] <= art[1] + 2, "title overlaps artist in " + p);
+                        }
+                        if (five) {
+                            check(l4[1] + l4[3] <= l1[1], "l4 overlaps l1 in " + p);
+                            check(l3[1] + l3[3] <= l5[1], "l3 overlaps l5 in " + p);
+                            check(l5[1] + l5[3] <= box[3], "l5 exceeds boxH in " + p);
+                        } else {
+                            check(l3[1] + l3[3] <= box[3], "l3 exceeds boxH in " + p);
+                        }
+                        check(l1[1] + l1[3] <= l2[1], "l1 overlaps l2 in " + p);
+                        check(l2[1] + l2[3] <= l3[1], "l2 overlaps l3 in " + p);
+                        checked++;
+                    }
+                }
+            }
+        }
+        System.out.println("[PASS] UiStyle lyric layout zero-overlap verified across " + checked + " combinations");
+    }
+
+    private static void testSongTitleTruncation() {
+        String s1 = NavNotificationService.formatDisplayTitle("Without You(DZ&PS￥.P)[Prod.Breezy]");
+        check(!s1.contains("Prod.Breezy") && s1.length() <= 24, "stripped prod tag & bounded: " + s1);
+        String s2 = NavNotificationService.formatDisplayTitle("江浙沪JiangZheHood (江浙HOOD) - KIV/THOME/艾志恒Asen/DIGI GHETTO");
+        check(s2.endsWith("…") && s2.length() <= 18, "long CJK+EN title truncated cleanly: " + s2);
+        String a1 = NavNotificationService.formatDisplayArtist("KIV/THOME/艾志恒Asen/DIGI GHETTO/Mula Sakee");
+        check(a1.endsWith("…") && a1.length() <= 22, "long artist truncated cleanly: " + a1);
+        String shortOk = NavNotificationService.formatDisplayTitle("七里香");
+        check("七里香".equals(shortOk), "short title untouched: " + shortOk);
+        System.out.println("[PASS] NavNotificationService long title/artist truncation (" + s1 + " | " + s2 + ")");
+    }
+
+    private static void testBoxResamplerAndStreamRect() {
+        // 1. Explicit-rect streamControl (9-byte payload)
+        byte[] f = Protocol.streamControl(1, 368, 108, 544, 300);
+        check(f.length == 20 + 9, "streamControl rect length");
+        check(f[8] == 21 && f[16] == 1, "streamControl subtype & mode");
+        int rx = (f[17] & 0xFF) | ((f[18] & 0xFF) << 8);
+        int ry = (f[19] & 0xFF) | ((f[20] & 0xFF) << 8);
+        int rw = (f[21] & 0xFF) | ((f[22] & 0xFF) << 8);
+        int rh = (f[23] & 0xFF) | ((f[24] & 0xFF) << 8);
+        check(rx == 368 && ry == 108 && rw == 544 && rh == 300, "streamControl rect coords");
+        check(Protocol.Sender.frameKey(f) == Protocol.Sender.frameKey(Protocol.streamControl(0)),
+                "streamControl rect coalesces with mode-only frameKey");
+
+        // 2. 2x2 Box resampling & cover/contain aspect preservation (16:9 src -> 8:3 fullscreen)
+        int sw = 160, sh = 90;
+        byte[] rgba = new byte[sw * sh * 4];
+        for (int i = 0; i < sw * sh; i++) {
+            rgba[i * 4]     = (byte) 0xFF; // R=255
+            rgba[i * 4 + 1] = (byte) 0x80; // G=128
+            rgba[i * 4 + 2] = (byte) 0x00; // B=0
+            rgba[i * 4 + 3] = (byte) 0xFF;
+        }
+        int ow = 64, oh = 36;
+        short[] dstCover = new short[ow * oh];
+        StreamingController.resampleBoxRgb565(java.nio.ByteBuffer.wrap(rgba), 0, sw, sh, sw * 4, 4,
+                0f, 0f, 1f, 1f, 1280, 480, true, false, false, dstCover, ow, oh);
+        // Cover fills every pixel with non-zero orange (no black bars!)
+        check(dstCover[0] != 0 && dstCover[ow * oh - 1] != 0, "cover mode fills edge-to-edge without black bars");
+
+        short[] dstContain = new short[ow * oh];
+        StreamingController.resampleBoxRgb565(java.nio.ByteBuffer.wrap(rgba), 0, sw, sh, sw * 4, 4,
+                0f, 0f, 1f, 1f, 1280, 480, false, false, false, dstContain, ow, oh);
+        // Contain 16:9 inside 8:3 -> pillarboxed left/right, center filled!
+        check(dstContain[0] == 0 && dstContain[(oh / 2) * ow + (ow / 2)] != 0,
+                "contain mode preserves aspect with symmetric pillarbox");
+        System.out.println("[PASS] StreamingController 2x2 box resampler (cover/contain) + explicit-rect streamControl");
     }
 }

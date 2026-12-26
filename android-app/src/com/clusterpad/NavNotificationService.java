@@ -99,7 +99,7 @@ public class NavNotificationService extends NotificationListenerService {
     private volatile boolean lrcLoading = false;
     private volatile long lastStateCallbackAt = 0;
     private volatile long lastStateUpdateTime = -1;
-    private volatile boolean styleDirty = true;
+    private static volatile boolean styleDirty = true;
 
     private String lastShownKey = "";
     private long pauseSince = 0;
@@ -505,11 +505,12 @@ public class NavNotificationService extends NotificationListenerService {
         // Video mode or no verified LRC -> clean single-line "▶ Title"
         LrcData data = lrc;
         if (isVideoMode || data.lines.length == 0) {
+            String shortTitle = formatDisplayTitle(curTitle);
             String line;
             if (isVideoMode) {
-                line = curTitle.isEmpty() ? "" : ("▶ " + curTitle);
+                line = shortTitle.isEmpty() ? "" : ("▶ " + shortTitle);
             } else {
-                line = !metaLyric.isEmpty() ? metaLyric : (curTitle.isEmpty() ? "" : ("▶ " + curTitle));
+                line = !metaLyric.isEmpty() ? metaLyric : (shortTitle.isEmpty() ? "" : ("▶ " + shortTitle));
             }
             if (line.isEmpty()) return;
             String sig = "||" + line + "||";
@@ -1033,6 +1034,58 @@ public class NavNotificationService extends NotificationListenerService {
     public static String lastSongTitle() { return lastSongTitle; }
     public static String lastSongArtist() { return lastSongArtist; }
 
+    /** Truncate long song titles/artists to a clean fixed display width with ellipsis so centered layouts stay tidy. */
+    public static String truncateDisplay(String s, double maxUnits) {
+        if (s == null) return "";
+        String clean = s.trim().replaceAll("\\s+", " ");
+        if (clean.isEmpty()) return "";
+        if (textUnits(clean) <= maxUnits) return clean;
+        double limit = Math.max(2.0, maxUnits - 1.0);
+        StringBuilder sb = new StringBuilder();
+        double u = 0;
+        for (int i = 0; i < clean.length(); i++) {
+            char c = clean.charAt(i);
+            double w = unitOf(c);
+            if (u + w > limit) break;
+            sb.append(c);
+            u += w;
+        }
+        return sb.toString().trim() + "…";
+    }
+
+    /** Clean noisy brackets/prod tags when title is long and clamp to clean display width (~11 CJK / ~20 ASCII). */
+    public static String formatDisplayTitle(String title) {
+        if (title == null) return "";
+        String t = title.trim();
+        if (textUnits(t) > 11.5) {
+            String stripped = t.replaceAll("\\s*[\\[(【（](?:Prod\\.|feat\\.|ft\\.|Live|live|伴奏|纯音乐|DJ|Remix|remix)[^\\])】）]*[\\])】）]", "").trim();
+            if (!stripped.isEmpty()) t = stripped;
+        }
+        return truncateDisplay(t, 11.5);
+    }
+
+    /** Clamp long multi-artist lists (e.g. A/B/C/D) cleanly with ellipsis (~11.5 CJK / ~20 ASCII). */
+    public static String formatDisplayArtist(String artist) {
+        if (artist == null) return "";
+        return truncateDisplay(artist.trim(), 11.5);
+    }
+
+    /** Immediately refresh all lyric + song title/artist colors when Day/Night theme flips. */
+    public static void onThemeChanged(Context ctx) {
+        if (ctx == null) return;
+        styleDirty = true;
+        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
+        Protocol.Sender s = Protocol.fromPrefs(ctx);
+        java.util.List<byte[]> f = new java.util.ArrayList<>(8);
+        f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
+        s.sendAllForce(f);
+        replayMediaMeta(ctx);
+    }
+
     /** Re-push current song title/artist/album artwork (called on reconnect or toggle change). */
     public static void replayMediaMeta(Context ctx) {
         if (ctx == null || !ReverseChannel.get().supportsSafeBitmap()) return;
@@ -1047,8 +1100,8 @@ public class NavNotificationService extends NotificationListenerService {
         if (show) {
             f.add(Protocol.setColor(Protocol.ID_SONG_TITLE, prof.lyricCur));
             f.add(Protocol.setColor(Protocol.ID_SONG_ARTIST, prof.lyricOth));
-            f.add(Protocol.setText(Protocol.ID_SONG_TITLE, lastSongTitle));
-            f.add(Protocol.setText(Protocol.ID_SONG_ARTIST, lastSongArtist));
+            f.add(Protocol.setText(Protocol.ID_SONG_TITLE, formatDisplayTitle(lastSongTitle)));
+            f.add(Protocol.setText(Protocol.ID_SONG_ARTIST, formatDisplayArtist(lastSongArtist)));
             f.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, prof.albumFrame));
             byte[] wrapped = lastAlbumWrappedJpeg;
             if (wrapped != null) {
@@ -1084,8 +1137,8 @@ public class NavNotificationService extends NotificationListenerService {
             if (show) {
                 metaFrames.add(Protocol.setColor(Protocol.ID_SONG_TITLE, prof.lyricCur));
                 metaFrames.add(Protocol.setColor(Protocol.ID_SONG_ARTIST, prof.lyricOth));
-                metaFrames.add(Protocol.setText(Protocol.ID_SONG_TITLE, lastSongTitle));
-                metaFrames.add(Protocol.setText(Protocol.ID_SONG_ARTIST, lastSongArtist));
+                metaFrames.add(Protocol.setText(Protocol.ID_SONG_TITLE, formatDisplayTitle(lastSongTitle)));
+                metaFrames.add(Protocol.setText(Protocol.ID_SONG_ARTIST, formatDisplayArtist(lastSongArtist)));
                 metaFrames.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, prof.albumFrame));
             }
             sender.sendAllForce(metaFrames);

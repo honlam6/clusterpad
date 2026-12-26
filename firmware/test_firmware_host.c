@@ -27,6 +27,7 @@ typedef struct {
     char img[32];
     char last_style_k[32];
     char last_style_v[32];
+    uint8_t opacity;
     int visible;
     int inval_count;
 } mock_widget_t;
@@ -52,6 +53,7 @@ static int g_nwidgets = 0;
 static mock_bm_host_t *g_last_bm = NULL;
 static char g_last_bm_name[32] = "";
 static int g_dirty_marks = 0;
+static uint32_t g_mock_oem_theme = 2U; /* 2=Day, 1=Night */
 
 void *host_find_widget(const char *name) {
     for (int i = 0; i < g_nwidgets; i++) {
@@ -59,6 +61,7 @@ void *host_find_widget(const char *name) {
     }
     mock_widget_t *w = &g_widgets[g_nwidgets++];
     memset(w, 0, sizeof(*w));
+    w->opacity = 255;
     strncpy(w->name, name, sizeof(w->name) - 1);
     return w;
 }
@@ -70,6 +73,14 @@ void host_widget_set_text(void *wp, const char *utf8) {
 
 void host_widget_set_visible(void *wp, int vis) {
     ((mock_widget_t *)wp)->visible = vis;
+}
+
+void host_widget_set_opacity(void *wp, uint8_t opacity) {
+    ((mock_widget_t *)wp)->opacity = opacity;
+}
+
+uint32_t host_read_oem_theme(void) {
+    return g_mock_oem_theme;
 }
 
 void host_widget_set_style(void *wp, const char *key, const char *val) {
@@ -285,11 +296,16 @@ int main(int argc, char **argv) {
     cp_ui_tick();
     mock_widget_t *w_turn = (mock_widget_t *)host_find_widget("custom_nav_turn");
     assert(strcmp(w_turn->text, "250m") == 0);
-    assert(strcmp(w_turn->last_style_k, "opacity") == 0 && strcmp(w_turn->last_style_v, "200") == 0);
+    assert(w_turn->opacity == 200);
     assert(w_turn->inval_count == 1);
-    printf("[PASS] 2. TCP framing + Atomic Batch Commit coalesced invalidate (inval=%d)\n", w_turn->inval_count);
+    assert(cp_load_acq(&st->oem_theme_val) == 2U && cp_load_acq(&st->oem_theme_pending) == 1U);
+    cp_store_rel(&st->oem_theme_pending, 0U);
+    g_mock_oem_theme = 1U;
+    cp_ui_tick();
+    assert(cp_load_acq(&st->oem_theme_val) == 1U && cp_load_acq(&st->oem_theme_pending) == 1U);
+    printf("[PASS] 2. TCP framing + Atomic Batch Commit + real opacity + OEM Day/Night sync\n");
 
-    /* 3. Verify UDP dropped while stream_mode == 0, then enable PiP mode 1 */
+    /* 3. Verify UDP dropped while stream_mode == 0, then enable Borderless PiP mode 1 */
     uint8_t dummy_pkt[32];
     make_udp_pkt(dummy_pkt, 1, 0, 1, CP_STREAM_FMT_JPEG, 0, 0, (const uint8_t *)"\0\0\0\0", 4);
     cp_handle_udp_packet(st, dummy_pkt, 18);
@@ -301,13 +317,13 @@ int main(int argc, char **argv) {
     mock_widget_t *w_strm = (mock_widget_t *)host_find_widget("custom_stream");
     mock_widget_t *w_mask = (mock_widget_t *)host_find_widget("custom_map_mask");
     assert(w_strm->visible == 1 && w_strm->x == CP_PIP_X && w_strm->y == CP_PIP_Y && w_strm->w == CP_PIP_W && w_strm->h == CP_PIP_H);
-    assert(w_mask->visible == 1);
-    printf("[PASS] 3. Stream PiP Fusion geometry + stream_mode gating\n");
+    assert(w_mask->visible == 0); /* Borderless: no black vignette mask! */
+    printf("[PASS] 3. Stream Borderless PiP geometry + stream_mode gating\n");
 
     /* 4. Test UDP out-of-order reassembly + Tile-Delta RLE-16 decode + Video ACK */
     uint8_t tile_frame[64];
-    tile_frame[0] = (uint8_t)(CP_PIP_W & 0xFF); tile_frame[1] = (uint8_t)(CP_PIP_W >> 8);
-    tile_frame[2] = (uint8_t)(CP_PIP_H & 0xFF); tile_frame[3] = (uint8_t)(CP_PIP_H >> 8);
+    tile_frame[0] = (uint8_t)(CP_STRM_BM_W & 0xFF); tile_frame[1] = (uint8_t)(CP_STRM_BM_W >> 8);
+    tile_frame[2] = (uint8_t)(CP_STRM_BM_H & 0xFF); tile_frame[3] = (uint8_t)(CP_STRM_BM_H >> 8);
     tile_frame[4] = 1; tile_frame[5] = 0;
     uint32_t tp = 6;
     tile_frame[tp++] = 10; tile_frame[tp++] = 0;
@@ -328,15 +344,15 @@ int main(int argc, char **argv) {
     cp_handle_udp_packet(st, u0, 14 + 12);
     cp_ui_tick();
     assert(g_last_bm != NULL && strcmp(g_last_bm_name, "STRM") == 0);
-    assert(g_last_bm->fmt == CP_BITMAP_FMT_RGBA8888 && g_last_bm->line_len == CP_PIP_W * 4U);
+    assert(g_last_bm->fmt == CP_BITMAP_FMT_RGBA8888 && g_last_bm->line_len == CP_STRM_BM_W * 4U);
     uint32_t *px = (uint32_t *)g_last_bm->data;
-    assert(px[20 * CP_PIP_W + 10] == 0xFF0000FFU); /* R=255, G=0, B=0, A=255 */
-    assert(px[21 * CP_PIP_W + 12] == 0xFF00FF00U); /* G=255 */
-    assert(px[21 * CP_PIP_W + 13] == 0xFFFF0000U); /* B=255 */
+    assert(px[20 * CP_STRM_BM_W + 10] == 0xFF0000FFU); /* R=255, G=0, B=0, A=255 */
+    assert(px[21 * CP_STRM_BM_W + 12] == 0xFF00FF00U); /* G=255 */
+    assert(px[21 * CP_STRM_BM_W + 13] == 0xFFFF0000U); /* B=255 */
     assert(cp_load_acq(&st->vid_ack_pending) == 1U);
     assert(cp_load_acq(&st->vid_ack_word) == 7U); /* fid=7, status=0 (OK) */
     cp_store_rel(&st->vid_ack_pending, 0U);
-    printf("[PASS] 4. UDP out-of-order + Tile-Delta RLE-16 -> RGBA8888 + Video ACK (fid=7)\n");
+    printf("[PASS] 4. UDP out-of-order + Tile-Delta RLE-16 -> 640x352 RGBA8888 + Video ACK (fid=7)\n");
 
     /* 5. Regression P1-4b #1: Stale packet (fid=8) arriving mid-frame (fid=9) MUST NOT kill fid=9! */
     uint32_t head_before = st->vid_head;
@@ -401,9 +417,9 @@ int main(int argc, char **argv) {
     cp_handle_udp_packet(st, judp, 14 + jlen + 4);
     cp_ui_tick();
     assert(cp_load_acq(&st->vid_ack_word) == 13U);
-    uint32_t p_tl = px[8 * CP_PIP_W + 8];
-    uint32_t p_tr = px[8 * CP_PIP_W + 48];
-    uint32_t p_bl = px[48 * CP_PIP_W + 8];
+    uint32_t p_tl = px[8 * CP_STRM_BM_W + 8];
+    uint32_t p_tr = px[8 * CP_STRM_BM_W + 48];
+    uint32_t p_bl = px[48 * CP_STRM_BM_W + 8];
     int r_tl = p_tl & 0xFF, g_tl = (p_tl >> 8) & 0xFF, b_tl = (p_tl >> 16) & 0xFF;
     int r_tr = p_tr & 0xFF, g_tr = (p_tr >> 8) & 0xFF, b_tr = (p_tr >> 16) & 0xFF;
     int r_bl = p_bl & 0xFF, g_bl = (p_bl >> 8) & 0xFF, b_bl = (p_bl >> 16) & 0xFF;
@@ -428,8 +444,8 @@ int main(int argc, char **argv) {
         fseek(f, 0, SEEK_END); long fl = ftell(f); fseek(f, 0, SEEK_SET);
         assert(fl > 0 && fl + 4 <= CP_VID_SLOT_SIZE);
         uint8_t *jb = (uint8_t *)malloc((size_t)fl + 4);
-        jb[0] = (uint8_t)(CP_PIP_W & 0xFF); jb[1] = (uint8_t)(CP_PIP_W >> 8);
-        jb[2] = (uint8_t)(CP_PIP_H & 0xFF); jb[3] = (uint8_t)(CP_PIP_H >> 8);
+        jb[0] = (uint8_t)(CP_STRM_BM_W & 0xFF); jb[1] = (uint8_t)(CP_STRM_BM_W >> 8);
+        jb[2] = (uint8_t)(CP_STRM_BM_H & 0xFF); jb[3] = (uint8_t)(CP_STRM_BM_H >> 8);
         assert(fread(jb + 4, 1, (size_t)fl, f) == (size_t)fl);
         fclose(f);
         cp_publish_video(st, CP_STREAM_FMT_JPEG, 0, 99, jb, (uint32_t)fl + 4);

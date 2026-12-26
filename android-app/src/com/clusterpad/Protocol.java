@@ -133,9 +133,20 @@ public class Protocol {
         return frame(15, new byte[]{(byte) id, (byte) v});
     }
 
-    /** subtype 21: stream control (0=off, 1=Center PiP Fusion, 2=Fullscreen). */
+    /** subtype 21: stream control (0=off, 1=Borderless PiP, 2=Fullscreen). */
     public static byte[] streamControl(int mode) {
         return frame(21, new byte[]{(byte) mode});
+    }
+
+    /** subtype 21 with explicit rect: [u8 mode][i16 x][i16 y][i16 w][i16 h]. */
+    public static byte[] streamControl(int mode, int x, int y, int w, int h) {
+        ByteBuffer p = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) mode);
+        p.putShort((short) x);
+        p.putShort((short) y);
+        p.putShort((short) w);
+        p.putShort((short) h);
+        return frame(21, p.array());
     }
 
     /** subtype 23 (v3.1+): live 96x96 album cover art [u16 w][u16 h][Baseline JPEG bytes]. */

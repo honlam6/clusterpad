@@ -130,37 +130,135 @@ public final class LocalAdb {
         return cipher.doFinal(payload);
     }
 
+    /**
+     * Persistent authenticated ADB loopback session: eliminates per-frame TCP handshake
+     * and 2048-bit RSA signature overhead during live screen casting.
+     */
+    public static final class Session {
+        private Socket socket;
+        private OutputStream out;
+        private DataInputStream in;
+        private int nextLocalId = 1;
+        private int activePort = -1;
+
+        public synchronized int shellBinaryInto(Context ctx, String command, byte[] dst) {
+            if (ctx == null || command == null || dst == null) return -1;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (socket == null || socket.isClosed()) {
+                    if (!connect(ctx.getApplicationContext())) return -1;
+                }
+                try {
+                    int localId = nextLocalId++;
+                    if (nextLocalId > 0x70000000) nextLocalId = 1;
+                    socket.setSoTimeout(12000);
+                    send(out, CMD_OPEN, localId, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
+                    int pos = 0;
+                    int remoteId = 0;
+                    while (true) {
+                        Packet p = read(in);
+                        if (p == null) {
+                            close();
+                            break;
+                        }
+                        if (p.arg1 != localId && p.cmd != CMD_CNXN) continue;
+                        if (p.cmd == CMD_CLSE) {
+                            try { send(out, CMD_CLSE, localId, remoteId, new byte[0]); } catch (Throwable ignored) {}
+                            if (pos > 0) {
+                                lastDetail = "127.0.0.1:" + activePort + " OK(长连接)";
+                                return pos;
+                            }
+                            break;
+                        } else if (p.cmd == CMD_WRTE) {
+                            if (pos + p.data.length > dst.length) {
+                                close();
+                                throw new IOException("ADB 输出超过缓冲区: " + dst.length);
+                            }
+                            System.arraycopy(p.data, 0, dst, pos, p.data.length);
+                            pos += p.data.length;
+                            send(out, CMD_OKAY, localId, p.arg0, new byte[0]);
+                        } else if (p.cmd == CMD_OKAY) {
+                            remoteId = p.arg0;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    close();
+                }
+            }
+            return -1;
+        }
+
+        private boolean connect(Context app) {
+            close();
+            for (int port : candidatePorts()) {
+                Socket s = new Socket();
+                try {
+                    s.setTcpNoDelay(true);
+                    s.connect(new InetSocketAddress("127.0.0.1", port), 1500);
+                    s.setSoTimeout(6000);
+                    OutputStream os = s.getOutputStream();
+                    DataInputStream is = new DataInputStream(s.getInputStream());
+                    if (authenticate(app, s, os, is)) {
+                        socket = s;
+                        out = os;
+                        in = is;
+                        activePort = port;
+                        nextLocalId = 1;
+                        return true;
+                    }
+                    try { s.close(); } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    try { s.close(); } catch (Throwable ignored2) {}
+                }
+            }
+            lastDetail = "127.0.0.1:adbd 不可用/超时";
+            return false;
+        }
+
+        public synchronized void close() {
+            Socket s = socket;
+            socket = null;
+            out = null;
+            in = null;
+            activePort = -1;
+            if (s != null) try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean authenticate(Context ctx, Socket socket, OutputStream out, DataInputStream in) throws Exception {
+        send(out, CMD_CNXN, 0x01000000, 262144, "host::\0".getBytes(StandardCharsets.UTF_8));
+        boolean signed = false;
+        Pair<RSAPrivateKey, RSAPublicKey> keys = null;
+        while (true) {
+            Packet p = read(in);
+            if (p == null) return false;
+            if (p.cmd == CMD_AUTH) {
+                if (p.arg0 != 1) return false;
+                if (keys == null) keys = loadOrCreateKeys(ctx);
+                if (!signed) {
+                    send(out, CMD_AUTH, AUTH_SIGNATURE, 0, signAdbToken(keys.first, p.data));
+                    signed = true;
+                } else {
+                    String pub = adbPublicKey(keys.second) + " clusterpad@headunit\0";
+                    send(out, CMD_AUTH, AUTH_RSAPUBLICKEY, 0, pub.getBytes(StandardCharsets.UTF_8));
+                    socket.setSoTimeout(15000);
+                }
+            } else if (p.cmd == CMD_CNXN) {
+                return true;
+            } else {
+                return false;
+            }
+        }
+    }
+
     private static int shellOnPortInto(Context ctx, int port, String command, byte[] dst) throws Exception {
         Socket socket = new Socket();
         try {
+            socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress("127.0.0.1", port), 1500);
             socket.setSoTimeout(6000);
             OutputStream out = socket.getOutputStream();
             DataInputStream in = new DataInputStream(socket.getInputStream());
-            send(out, CMD_CNXN, 0x01000000, 262144, "host::\0".getBytes(StandardCharsets.UTF_8));
-            boolean connected = false;
-            boolean signed = false;
-            Pair<RSAPrivateKey, RSAPublicKey> keys = null;
-            while (!connected) {
-                Packet p = read(in);
-                if (p == null) return -1;
-                if (p.cmd == CMD_AUTH) {
-                    if (p.arg0 != 1) return -1;
-                    if (keys == null) keys = loadOrCreateKeys(ctx);
-                    if (!signed) {
-                        send(out, CMD_AUTH, AUTH_SIGNATURE, 0, signAdbToken(keys.first, p.data));
-                        signed = true;
-                    } else {
-                        String pub = adbPublicKey(keys.second) + " clusterpad@headunit\0";
-                        send(out, CMD_AUTH, AUTH_RSAPUBLICKEY, 0, pub.getBytes(StandardCharsets.UTF_8));
-                        socket.setSoTimeout(15000);
-                    }
-                } else if (p.cmd == CMD_CNXN) {
-                    connected = true;
-                } else {
-                    return -1;
-                }
-            }
+            if (!authenticate(ctx, socket, out, in)) return -1;
             socket.setSoTimeout(15000);
             send(out, CMD_OPEN, 1, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
             int pos = 0;
@@ -188,34 +286,12 @@ public final class LocalAdb {
     private static byte[] shellOnPort(Context ctx, int port, String command, int maxBytes) throws Exception {
         Socket socket = new Socket();
         try {
+            socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress("127.0.0.1", port), 1500);
             socket.setSoTimeout(6000);
             OutputStream out = socket.getOutputStream();
             DataInputStream in = new DataInputStream(socket.getInputStream());
-            send(out, CMD_CNXN, 0x01000000, 262144, "host::\0".getBytes(StandardCharsets.UTF_8));
-            boolean connected = false;
-            boolean signed = false;
-            Pair<RSAPrivateKey, RSAPublicKey> keys = null;
-            while (!connected) {
-                Packet p = read(in);
-                if (p == null) return null;
-                if (p.cmd == CMD_AUTH) {
-                    if (p.arg0 != 1) return null;
-                    if (keys == null) keys = loadOrCreateKeys(ctx);
-                    if (!signed) {
-                        send(out, CMD_AUTH, AUTH_SIGNATURE, 0, signAdbToken(keys.first, p.data));
-                        signed = true;
-                    } else {
-                        String pub = adbPublicKey(keys.second) + " clusterpad@headunit\0";
-                        send(out, CMD_AUTH, AUTH_RSAPUBLICKEY, 0, pub.getBytes(StandardCharsets.UTF_8));
-                        socket.setSoTimeout(15000);
-                    }
-                } else if (p.cmd == CMD_CNXN) {
-                    connected = true;
-                } else {
-                    return null;
-                }
-            }
+            if (!authenticate(ctx, socket, out, in)) return null;
             socket.setSoTimeout(15000);
             send(out, CMD_OPEN, 1, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
             ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(maxBytes, 65536));
@@ -246,21 +322,26 @@ public final class LocalAdb {
         Pair(A a, B b) { first = a; second = b; }
     }
 
+    private static Pair<RSAPrivateKey, RSAPublicKey> cachedKeys;
+
     private static synchronized Pair<RSAPrivateKey, RSAPublicKey> loadOrCreateKeys(Context ctx) throws Exception {
+        if (cachedKeys != null) return cachedKeys;
         File privF = new File(ctx.getFilesDir(), "adb_key.pkcs8");
         File pubF = new File(ctx.getFilesDir(), "adb_key.x509");
         if (privF.isFile() && pubF.isFile() && privF.length() > 100 && pubF.length() > 100) {
             KeyFactory kf = KeyFactory.getInstance("RSA");
             PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(readAll(privF)));
             PublicKey pub = kf.generatePublic(new X509EncodedKeySpec(readAll(pubF)));
-            return new Pair<>((RSAPrivateKey) priv, (RSAPublicKey) pub);
+            cachedKeys = new Pair<>((RSAPrivateKey) priv, (RSAPublicKey) pub);
+            return cachedKeys;
         }
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
         KeyPair kp = gen.generateKeyPair();
         writeAll(privF, kp.getPrivate().getEncoded());
         writeAll(pubF, kp.getPublic().getEncoded());
-        return new Pair<>((RSAPrivateKey) kp.getPrivate(), (RSAPublicKey) kp.getPublic());
+        cachedKeys = new Pair<>((RSAPrivateKey) kp.getPrivate(), (RSAPublicKey) kp.getPublic());
+        return cachedKeys;
     }
 
     private static byte[] readAll(File f) throws IOException {

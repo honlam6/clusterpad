@@ -112,17 +112,17 @@ public class ThemeState {
     }
 
     public static boolean systemNight(Context ctx) {
-        try {
-            int ui = ctx.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-            if (ui == android.content.res.Configuration.UI_MODE_NIGHT_YES) return true;
-        } catch (Throwable ignored) {}
-        try {
-            android.app.UiModeManager umm = (android.app.UiModeManager) ctx.getSystemService(Context.UI_MODE_SERVICE);
-            if (umm != null && umm.getNightMode() == android.app.UiModeManager.MODE_NIGHT_YES) return true;
-        } catch (Throwable ignored) {}
+        // 1. Authoritative source: live OEM cluster hardware Day/Night state (v3.7+ subtype 25)!
+        //    Matches the exact byte (0x2207dfe0 & 0x3F) that drives OEM Bg_1/Bg_2 and OEM text color!
+        int oem = ReverseChannel.get().getOemTheme();
+        if (oem == 1) return true;  // Night (Bg_1 / white text)
+        if (oem == 2) return false; // Day   (Bg_2 / black text)
+
+        // 2. Fallback when cluster is offline or < v3.7: check car head-unit settings / UiMode
         try {
             android.content.ContentResolver cr = ctx.getContentResolver();
-            String[] keys = {"night_mode", "day_night_mode", "sgmw_day_night", "car_day_night_mode"};
+            String[] keys = {"night_mode", "day_night_mode", "sgmw_day_night", "car_day_night_mode",
+                    "ui_night_mode", "sgmw_theme_mode"};
             for (String k : keys) {
                 int v = android.provider.Settings.System.getInt(cr, k, -1);
                 if (v == 1) return true;
@@ -131,6 +131,18 @@ public class ThemeState {
                 if (vg == 1) return true;
                 if (vg == 0) return false;
             }
+        } catch (Throwable ignored) {}
+        try {
+            android.app.UiModeManager umm = (android.app.UiModeManager) ctx.getSystemService(Context.UI_MODE_SERVICE);
+            if (umm != null) {
+                int nm = umm.getNightMode();
+                if (nm == android.app.UiModeManager.MODE_NIGHT_YES) return true;
+                if (nm == android.app.UiModeManager.MODE_NIGHT_NO) return false;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            int ui = ctx.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            if (ui == android.content.res.Configuration.UI_MODE_NIGHT_YES) return true;
         } catch (Throwable ignored) {}
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         return hour < 6 || hour >= 18;

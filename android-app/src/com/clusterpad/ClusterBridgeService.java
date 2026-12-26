@@ -67,6 +67,20 @@ public class ClusterBridgeService extends Service {
                 });
             }
         }
+
+        @Override public void onOemThemeChanged(int oemTheme) {
+            ui.post(() -> {
+                if (!ThemeState.isFollowSystem(ClusterBridgeService.this)) return;
+                String t = ThemeState.effectiveTheme(ClusterBridgeService.this);
+                lastAutoTheme = t;
+                Protocol.Sender sender = Protocol.fromPrefs(ClusterBridgeService.this);
+                ThemeState.apply(sender, t);
+                syncDate(sender, true);
+                NavNotificationService.onThemeChanged(ClusterBridgeService.this);
+                AppLog.log(ClusterBridgeService.this, "BRIDGE",
+                        "跟随车机日夜切换 -> " + ("day".equals(t) ? "白天(黑字)" : "夜间(白字)"));
+            });
+        }
     };
 
     private final Protocol.Sender.Listener senderListener = (connected, endpoint) -> {
@@ -163,6 +177,8 @@ public class ClusterBridgeService extends Service {
                     if (!t.equals(lastAutoTheme)) {
                         lastAutoTheme = t;
                         ThemeState.apply(sender, t);
+                        syncDate(sender, true);
+                        NavNotificationService.onThemeChanged(ClusterBridgeService.this);
                     }
                 } else {
                     lastAutoTheme = "";

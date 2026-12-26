@@ -1,19 +1,9 @@
 package com.clusterpad;
 
-import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.graphics.PixelFormat;
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
-import android.media.projection.MediaProjection;
-import android.media.projection.MediaProjectionManager;
-import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
@@ -24,32 +14,55 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.ShortBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 /**
- * ClusterPad v3.2 Crash-Proof Map Stream Engine (head unit -> cluster custom_stream).
+ * ClusterPad v3.7 HD Borderless Screen/App Casting Engine (head unit -> cluster custom_stream).
  *
- * v3.2 First-Principles Fixes:
- *  1. Priority native Amap Auto offscreen map Surface (AmapMapSurfaceClient -> AutoSimilarWidgetService):
- *     renders a clean, button-free 480x320 navigation map directly into our Surface even in background,
- *     with automatic seamless fallback to su/LocalAdb screencap if unavailable.
- *  2. Unified ENCODE_LOCK + zero-GC reusable 480x320 buffers (workBmp / workBuf / currRgb565 / prevRgb565):
- *     matches firmware v3.2's single shared 480x320 GPU stream bitmap for BOTH PiP and Fullscreen,
- *     completely eliminating bitmap-recycled crashes, per-frame 307 KB ByteBuffer churn, and heap OOMs.
- *  3. Strict buffer bounds checking in resampleToRgb565 and 16 MB capped screencap buffer with OOM guard.
+ * Key upgrades in v3.7:
+ *  1. Dynamic resolution: 640x352 HD (exact 1.818 aspect matching 2325x1280 head unit!) on v3.7+
+ *     firmware, with automatic 480x320 fallback on v3.6 firmware.
+ *  2. Crisp 2x2 box-filtered resampling (resampleBoxRgb565) + true aspect-ratio preservation
+ *     (cover = center-crop fill with 1:1 square pixels, contain = full region with 1:1 pixels;
+ *     never squashes 16:9 into 8:3!).
+ *  3. Persistent authenticated LocalAdb.Session + guaranteed inter-frame cooldown (65ms) so
+ *     MT6771 CPU & SurfaceFlinger stay smooth and head unit never lags.
+ *  4. Customizable borderless PiP geometry (x, y, w, h, opacity 30..100%) + one-tap Golden Best
+ *     Layout (368, 108, 544x300 @ 95% opacity) + optional target App launcher when casting starts.
+ *  5. Zero-OOM grabScreenshot(): directly downsamples into a ~700 KB RGB_565 preview Bitmap
+ *     instead of allocating 45 MB ARGB_8888 buffers.
  */
 public final class StreamingController {
     public interface Stats { void onStats(double fps, long sent, long dropped, String note); }
 
-    public static final String KEY_FLATTEN = "mirror_flatten";
-    public static final String KEY_SWAP_RB = "mirror_swap_rb";
-    public static final String KEY_FPS = "mirror_fps";
-    public static final String KEY_REGION = "mirror_region";
-    public static final String KEY_AUTO_NAV = "mirror_auto_nav";
-    public static final String KEY_PIP_MODE = "mirror_pip_mode"; // true=中路画中画, false=全景缩放
+    public static final String KEY_FLATTEN      = "mirror_flatten";      // legacy; defaults false in v3.7
+    public static final String KEY_SCALE_MODE   = "mirror_scale_mode";   // "cover" | "contain"
+    public static final String KEY_SWAP_RB      = "mirror_swap_rb";
+    public static final String KEY_FPS          = "mirror_fps";
+    public static final String KEY_REGION       = "mirror_region";
+    public static final String KEY_AUTO_NAV     = "mirror_auto_nav";
+    public static final String KEY_PIP_MODE     = "mirror_pip_mode";     // true=画中画, false=全屏
+    public static final String KEY_PIP_X        = "mirror_pip_x";
+    public static final String KEY_PIP_Y        = "mirror_pip_y";
+    public static final String KEY_PIP_W        = "mirror_pip_w";
+    public static final String KEY_PIP_H        = "mirror_pip_h";
+    public static final String KEY_PIP_OPACITY  = "mirror_pip_opacity";  // 30..100 (%)
+    public static final String KEY_TARGET_PKG   = "mirror_target_pkg";
+    public static final String KEY_TARGET_LABEL = "mirror_target_label";
 
-    private static final int OUT_W = VideoEncoderV3.PIP_W; // 480 (shared GPU bitmap for PiP + Fullscreen!)
-    private static final int OUT_H = VideoEncoderV3.PIP_H; // 320
-    private static final int OUT_PX = OUT_W * OUT_H;
+    public static final String SCALE_COVER   = "cover";
+    public static final String SCALE_CONTAIN = "contain";
+
+    // Golden Borderless Center PiP (1.813:1 matching 2325x1280 head unit, zero overlap with OEM widgets!)
+    public static final int BEST_PIP_X       = 368;
+    public static final int BEST_PIP_Y       = 108;
+    public static final int BEST_PIP_W       = 544;
+    public static final int BEST_PIP_H       = 300;
+    public static final int BEST_PIP_OPACITY = 95;
+
+    private static final long MIN_COOLDOWN_MS = 65L; // Guarantees MT6771 UI/SurfaceFlinger never starves!
 
     private static final int LEGACY_FRAME_BYTES = 5 + ScreenFrameConverter.OUT_RGB565_BYTES;
     private static final int LEGACY_FRAME_LEN = 16 + LEGACY_FRAME_BYTES + 4;
@@ -57,28 +70,22 @@ public final class StreamingController {
     private static final Object ENCODE_LOCK = new Object();
 
     private static volatile boolean running = false;
-    private static volatile String mode = ""; // "amap" | "projection" | "adb"
     private static volatile boolean autoStarted = false;
     private static volatile boolean autoSuppressed = false;
     private static volatile long lastNavSeenAt = 0;
-    private static volatile long nextProjFrameAt = 0;
     private static volatile int session = 0;
     private static volatile boolean suAvailable = true;
 
-    private static AmapMapSurfaceClient amapClient;
-    private static MediaProjection projection;
-    private static VirtualDisplay display;
-    private static ImageReader reader;
-    private static HandlerThread captureThread;
-    private static Handler captureHandler;
     private static Thread adbThread;
+    private static LocalAdb.Session adbSession;
     private static volatile long sent, dropped, bytesTotal;
     private static volatile long windowStart, windowFrames;
     private static volatile Stats stats;
 
-    // Bounded reusable encoding buffers — strictly guarded by ENCODE_LOCK, NEVER recycled mid-flight!
+    // Reusable encoding buffers — dynamically sized to active stream resolution (480x320 or 640x352)
+    private static int bufW = 0, bufH = 0;
     private static byte[] legacyFrame;
-    private static short[] prevRgb565;       // Confirmed reference frame (or latest on legacy v3.2)
+    private static short[] prevRgb565;
     private static short[] currRgb565;
     private static final int REF_RING_SIZE = 4;
     private static final int[] REF_FIDS = new int[REF_RING_SIZE];
@@ -88,13 +95,28 @@ public final class StreamingController {
     private static volatile long lastAckAt = 0;
     private static volatile long lastKeyAt = 0;
     private static final VideoEncoderV3.Scratch ENC_SCRATCH = new VideoEncoderV3.Scratch();
-    private static final int[] SX_OFF_SCRATCH = new int[OUT_W];
     private static Bitmap workBmp;
     private static ByteBuffer workBuf;
     private static ShortBuffer workShortBuf;
-    private static final ByteArrayOutputStream JPEG_BOS = new ByteArrayOutputStream(32768);
+    private static final ByteArrayOutputStream JPEG_BOS = new ByteArrayOutputStream(40960);
     private static int keyframeCounter = 0;
     private static boolean hasPrevFrame = false;
+
+    // Cached options
+    private static volatile boolean optFlatten = false;
+    private static volatile String optScaleMode = SCALE_COVER;
+    private static volatile boolean optSwapRb = false;
+    private static volatile boolean optPip = true;
+    private static volatile int optFps = 6;
+    private static volatile float optRx = 0f, optRy = 0f, optRw = 1f, optRh = 1f;
+    private static volatile int optPipX = BEST_PIP_X, optPipY = BEST_PIP_Y;
+    private static volatile int optPipW = BEST_PIP_W, optPipH = BEST_PIP_H;
+    private static volatile int optPipOpacity = BEST_PIP_OPACITY;
+
+    private StreamingController() {}
+
+    public static boolean isRunning() { return running; }
+    public static boolean isAutoStarted() { return autoStarted; }
 
     /** Called by ReverseChannel when v3.3+ firmware sends subtype 24 Video ACK/NACK. */
     public static void onVideoAck(int fid, int status) {
@@ -102,39 +124,23 @@ public final class StreamingController {
         synchronized (ENCODE_LOCK) {
             if (status == 0) {
                 lastAckAt = SystemClock.elapsedRealtime();
-                if (refRingBufs != null && prevRgb565 != null) {
+                int px = bufW * bufH;
+                if (refRingBufs != null && prevRgb565 != null && px > 0 && prevRgb565.length >= px) {
                     for (int i = 0; i < REF_RING_SIZE; i++) {
-                        if (REF_FIDS[i] == fid && refRingBufs[i] != null) {
-                            System.arraycopy(refRingBufs[i], 0, prevRgb565, 0, OUT_PX);
+                        if (REF_FIDS[i] == fid && refRingBufs[i] != null && refRingBufs[i].length >= px) {
+                            System.arraycopy(refRingBufs[i], 0, prevRgb565, 0, px);
                             hasPrevFrame = true;
                             break;
                         }
                     }
                 }
             } else {
-                // UDP drop, CRC mismatch, or decode error -> immediately heal with a clean JPEG keyframe!
                 forceKeyframeNext = true;
                 hasPrevFrame = false;
             }
         }
     }
 
-    // cached options
-    private static volatile boolean optFlatten = true;
-    private static volatile boolean optSwapRb = false;
-    private static volatile boolean optPip = true;
-    private static volatile int optFps = 10;
-    private static volatile float optRx = 0f, optRy = 0f, optRw = 1f, optRh = 1f;
-
-    private StreamingController() {}
-
-    public static boolean isRunning() { return running; }
-
-    /**
-     * Prevents crashing clusters running v3.0..v3.5 firmware (v3.0..v3.2 had Vivante RGB565 GPU hang,
-     * v3.0..v3.5 wrote pixels directly into graphic_buffer_t struct instead of lock_for_write).
-     * Returns null if safe (>= v3.6 or legacy non-v3).
-     */
     public static String checkFirmwareSafety() {
         ReverseChannel rev = ReverseChannel.get();
         int v = rev.getFirmwareVersion();
@@ -143,7 +149,7 @@ public final class StreamingController {
             int minor = v & 0xFFFF;
             if (major == 3 && minor < 6) {
                 return "当前仪表固件为 " + rev.firmwareVersionLabel()
-                        + "，存在显存崩溃缺陷，请先到「③ 刷写仪表」升级到 v3.6 后再投屏";
+                        + "，存在显存崩溃缺陷，请先到「③ 刷写仪表」升级到 v3.7 后再投屏";
             }
         }
         return null;
@@ -151,15 +157,10 @@ public final class StreamingController {
 
     public static String modeLabel() {
         if (!running) return "未运行";
-        String ch;
-        if ("projection".equals(mode)) ch = "录屏投屏";
-        else ch = "免授权截图";
-        String shape = optPip ? "画中画" : "全景";
-        String proto = ReverseChannel.get().supportsV3() ? "UDP分片" : "兼容TCP";
-        return ch + "·" + shape + "(" + proto + ")";
+        String shape = optPip ? ("画中画 " + optPipW + "×" + optPipH) : "全屏";
+        String res = ReverseChannel.get().supportsHdStream() ? "640×352" : "480×320";
+        return shape + " · " + res;
     }
-
-    public static boolean isAutoStarted() { return autoStarted; }
 
     private static SharedPreferences sp(Context ctx) {
         return ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
@@ -169,19 +170,47 @@ public final class StreamingController {
     public static void reloadOptions(Context ctx) {
         if (ctx == null) return;
         SharedPreferences p = sp(ctx);
-        optFlatten = p.getBoolean(KEY_FLATTEN, true);
+        optFlatten = p.getBoolean(KEY_FLATTEN, false);
+        String sm = p.getString(KEY_SCALE_MODE, SCALE_COVER);
+        optScaleMode = SCALE_CONTAIN.equals(sm) ? SCALE_CONTAIN : SCALE_COVER;
         optSwapRb = p.getBoolean(KEY_SWAP_RB, false);
         optPip = p.getBoolean(KEY_PIP_MODE, true);
-        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 10), 1, 20);
+        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 6), 2, 12);
+        optPipW = PixelOps.clamp(p.getInt(KEY_PIP_W, BEST_PIP_W), 220, 960);
+        optPipH = PixelOps.clamp(p.getInt(KEY_PIP_H, BEST_PIP_H), 140, 440);
+        optPipX = PixelOps.clamp(p.getInt(KEY_PIP_X, BEST_PIP_X), 0, Math.max(0, 1280 - optPipW));
+        optPipY = PixelOps.clamp(p.getInt(KEY_PIP_Y, BEST_PIP_Y), 0, Math.max(0, 480 - optPipH));
+        optPipOpacity = PixelOps.clamp(p.getInt(KEY_PIP_OPACITY, BEST_PIP_OPACITY), 30, 100);
         float[] region = parseRegion(p.getString(KEY_REGION, null));
         optRx = region[0]; optRy = region[1]; optRw = region[2]; optRh = region[3];
     }
 
     public static boolean flattenEnabled(Context ctx) { reloadOptions(ctx); return optFlatten; }
+    public static String scaleMode(Context ctx) { reloadOptions(ctx); return optScaleMode; }
     public static boolean swapRbEnabled(Context ctx) { reloadOptions(ctx); return optSwapRb; }
     public static boolean pipModeEnabled(Context ctx) { reloadOptions(ctx); return optPip; }
     public static int fps(Context ctx) { reloadOptions(ctx); return optFps; }
     public static boolean autoNavEnabled(Context ctx) { return sp(ctx).getBoolean(KEY_AUTO_NAV, false); }
+    public static int[] pipRect(Context ctx) { reloadOptions(ctx); return new int[]{optPipX, optPipY, optPipW, optPipH}; }
+    public static int pipOpacity(Context ctx) { reloadOptions(ctx); return optPipOpacity; }
+
+    public static String targetAppPackage(Context ctx) {
+        return ctx == null ? "" : sp(ctx).getString(KEY_TARGET_PKG, "");
+    }
+
+    public static String targetAppLabel(Context ctx) {
+        if (ctx == null) return "当前车机屏幕";
+        String lbl = sp(ctx).getString(KEY_TARGET_LABEL, "");
+        return lbl == null || lbl.trim().isEmpty() ? "当前车机屏幕" : lbl.trim();
+    }
+
+    public static void setTargetApp(Context ctx, String pkg, String label) {
+        if (ctx == null) return;
+        sp(ctx).edit()
+                .putString(KEY_TARGET_PKG, pkg == null ? "" : pkg.trim())
+                .putString(KEY_TARGET_LABEL, label == null || label.trim().isEmpty() ? "当前车机屏幕" : label.trim())
+                .apply();
+    }
 
     public static void setAutoNav(Context ctx, boolean on) {
         sp(ctx).edit().putBoolean(KEY_AUTO_NAV, on).apply();
@@ -191,30 +220,75 @@ public final class StreamingController {
     public static void setFlatten(Context ctx, boolean on) {
         sp(ctx).edit().putBoolean(KEY_FLATTEN, on).apply();
         reloadOptions(ctx);
+        invalidateKeyframe();
+    }
+
+    public static void setScaleMode(Context ctx, String mode) {
+        String m = SCALE_CONTAIN.equals(mode) ? SCALE_CONTAIN : SCALE_COVER;
+        sp(ctx).edit().putString(KEY_SCALE_MODE, m).putBoolean(KEY_FLATTEN, false).apply();
+        reloadOptions(ctx);
+        invalidateKeyframe();
     }
 
     public static void setSwapRb(Context ctx, boolean on) {
         sp(ctx).edit().putBoolean(KEY_SWAP_RB, on).apply();
         reloadOptions(ctx);
+        invalidateKeyframe();
     }
 
     public static void setPipMode(Context ctx, boolean on) {
         sp(ctx).edit().putBoolean(KEY_PIP_MODE, on).apply();
         reloadOptions(ctx);
-        synchronized (ENCODE_LOCK) {
-            hasPrevFrame = false;
-            forceKeyframeNext = true;
-            keyframeCounter = 0;
-            lastKeyAt = 0;
-            java.util.Arrays.fill(REF_FIDS, 0);
-        }
+        invalidateKeyframe();
         if (running && ctx != null) {
-            Protocol.fromPrefs(ctx).send(Protocol.streamControl(on ? 1 : 2));
+            pushStreamSurfaceConfig(ctx);
         }
     }
 
+    public static void setPipRect(Context ctx, int x, int y, int w, int h) {
+        if (ctx == null) return;
+        w = PixelOps.clamp(w, 220, 960);
+        h = PixelOps.clamp(h, 140, 440);
+        x = PixelOps.clamp(x, 0, Math.max(0, 1280 - w));
+        y = PixelOps.clamp(y, 0, Math.max(0, 480 - h));
+        sp(ctx).edit()
+                .putInt(KEY_PIP_X, x).putInt(KEY_PIP_Y, y)
+                .putInt(KEY_PIP_W, w).putInt(KEY_PIP_H, h)
+                .apply();
+        reloadOptions(ctx);
+        invalidateKeyframe();
+        if (running && optPip) pushStreamSurfaceConfig(ctx);
+    }
+
+    public static void setPipOpacity(Context ctx, int pct) {
+        if (ctx == null) return;
+        int v = PixelOps.clamp(pct, 30, 100);
+        sp(ctx).edit().putInt(KEY_PIP_OPACITY, v).apply();
+        reloadOptions(ctx);
+        if (running) pushStreamOpacity(ctx);
+    }
+
+    /** One-tap Golden Best Layout: borderless 544x300 (1.813:1) centered in open sky @ 95% opacity. */
+    public static void applyBestPipLayout(Context ctx) {
+        if (ctx == null) return;
+        sp(ctx).edit()
+                .putBoolean(KEY_PIP_MODE, true)
+                .putInt(KEY_PIP_X, BEST_PIP_X)
+                .putInt(KEY_PIP_Y, BEST_PIP_Y)
+                .putInt(KEY_PIP_W, BEST_PIP_W)
+                .putInt(KEY_PIP_H, BEST_PIP_H)
+                .putInt(KEY_PIP_OPACITY, BEST_PIP_OPACITY)
+                .putString(KEY_SCALE_MODE, SCALE_COVER)
+                .putBoolean(KEY_FLATTEN, false)
+                .putString(KEY_REGION, "0,0,1,1")
+                .apply();
+        reloadOptions(ctx);
+        invalidateKeyframe();
+        if (running) pushStreamSurfaceConfig(ctx);
+    }
+
     public static void setFps(Context ctx, int fps) {
-        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 1, 20)).apply();
+        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 12)).apply();
         reloadOptions(ctx);
     }
 
@@ -225,25 +299,64 @@ public final class StreamingController {
 
     public static String regionLabel(Context ctx) {
         reloadOptions(ctx);
-        return String.format(java.util.Locale.US, "%.0f%%,%.0f%% %.0f%%×%.0f%%",
+        if (optRx <= 0.005f && optRy <= 0.005f && optRw >= 0.99f && optRh >= 0.99f) return "整屏";
+        if (optRx <= 0.005f && optRw >= 0.63f && optRw <= 0.70f && optRh >= 0.95f) return "左侧主窗(地图区)";
+        return String.format(Locale.US, "%.0f%%,%.0f%% %.0f%%×%.0f%%",
                 optRx * 100, optRy * 100, optRw * 100, optRh * 100);
     }
 
     public static void setRegion(Context ctx, float rx, float ry, float rw, float rh) {
         rx = PixelOps.clampf(rx, 0f, 1f);
         ry = PixelOps.clampf(ry, 0f, 1f);
-        rw = PixelOps.clampf(rw, 0.01f, 1f - Math.min(0.99f, rx));
-        rh = PixelOps.clampf(rh, 0.01f, 1f - Math.min(0.99f, ry));
+        rw = PixelOps.clampf(rw, 0.05f, 1f - Math.min(0.95f, rx));
+        rh = PixelOps.clampf(rh, 0.05f, 1f - Math.min(0.95f, ry));
         if (rx + rw > 1f) rw = 1f - rx;
         if (ry + rh > 1f) rh = 1f - ry;
-        sp(ctx).edit().putString(KEY_REGION, String.format(java.util.Locale.US, "%.5f,%.5f,%.5f,%.5f",
+        sp(ctx).edit().putString(KEY_REGION, String.format(Locale.US, "%.5f,%.5f,%.5f,%.5f",
                 rx, ry, rw, rh)).apply();
         reloadOptions(ctx);
+        invalidateKeyframe();
     }
 
     public static void resetRegion(Context ctx) {
         sp(ctx).edit().putString(KEY_REGION, "0,0,1,1").apply();
         reloadOptions(ctx);
+        invalidateKeyframe();
+    }
+
+    private static void invalidateKeyframe() {
+        synchronized (ENCODE_LOCK) {
+            hasPrevFrame = false;
+            forceKeyframeNext = true;
+            keyframeCounter = 0;
+            lastKeyAt = 0;
+            java.util.Arrays.fill(REF_FIDS, 0);
+        }
+    }
+
+    private static void pushStreamSurfaceConfig(Context ctx) {
+        try {
+            Protocol.Sender s = Protocol.fromPrefs(ctx);
+            List<byte[]> frames = new ArrayList<>(3);
+            if (optPip) {
+                frames.add(Protocol.streamControl(1, optPipX, optPipY, optPipW, optPipH));
+                int alpha = Math.round(optPipOpacity * 255f / 100f);
+                frames.add(Protocol.setOpacity(Protocol.ID_STREAM, alpha));
+            } else {
+                frames.add(Protocol.streamControl(2, 0, 0, 1280, 480));
+                frames.add(Protocol.setOpacity(Protocol.ID_STREAM, 255));
+            }
+            // Hide legacy map mask frame in case cluster is still on v3.6 firmware!
+            frames.add(Protocol.setVisible(Protocol.ID_MAP_MASK, false));
+            s.sendAllForce(frames);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void pushStreamOpacity(Context ctx) {
+        try {
+            int alpha = optPip ? Math.round(optPipOpacity * 255f / 100f) : 255;
+            Protocol.fromPrefs(ctx).sendForce(Protocol.setOpacity(Protocol.ID_STREAM, alpha));
+        } catch (Throwable ignored) {}
     }
 
     private static float[] parseRegion(String raw) {
@@ -254,8 +367,8 @@ public final class StreamingController {
         try {
             r[0] = PixelOps.clampf(Float.parseFloat(p[0].trim()), 0f, 1f);
             r[1] = PixelOps.clampf(Float.parseFloat(p[1].trim()), 0f, 1f);
-            r[2] = PixelOps.clampf(Float.parseFloat(p[2].trim()), 0.01f, 1f);
-            r[3] = PixelOps.clampf(Float.parseFloat(p[3].trim()), 0.01f, 1f);
+            r[2] = PixelOps.clampf(Float.parseFloat(p[2].trim()), 0.05f, 1f);
+            r[3] = PixelOps.clampf(Float.parseFloat(p[3].trim()), 0.05f, 1f);
             if (r[0] + r[2] > 1f) r[2] = 1f - r[0];
             if (r[1] + r[3] > 1f) r[3] = 1f - r[1];
         } catch (Exception ignored) {}
@@ -263,106 +376,19 @@ public final class StreamingController {
     }
 
     // ------------------------------------------------------------ start / stop
-    public static Intent consentIntent(Context ctx) {
-        MediaProjectionManager mpm =
-                (MediaProjectionManager) ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        return mpm.createScreenCaptureIntent();
-    }
-
-    public static void start(Activity act, int resultCode, Intent data, Stats cb) {
-        startProjection(act, resultCode, data, cb);
-    }
-
-    /**
-     * One-tap passive screen casting: never binds or injects Surfaces into Amap Auto.
-     * Directly uses passive su/LocalAdb screencap over UDP 1360B chunks + 32x32 tiles.
-     */
     public static void startAutoMap(Context ctx, Stats cb) {
-        startAdb(ctx, cb, false);
-    }
-
-    private static synchronized void startAutoMap(Context ctx, Stats cb, boolean auto) {
-        startAdb(ctx, cb, auto);
-    }
-
-    public static synchronized void startProjection(Activity act, int resultCode, Intent data, Stats cb) {
-        if (act == null) return;
-        String fwErr = checkFirmwareSafety();
-        if (fwErr != null) {
-            stats = cb;
-            AppLog.log(act, "MIRROR", fwErr);
-            report(0, 0, 0, fwErr);
-            return;
-        }
-        if (running) stopInternal(act, false);
-        stats = cb;
-        reloadOptions(act);
-        try {
-            MediaProjectionManager mpm =
-                    (MediaProjectionManager) act.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-            MediaProjection mp = mpm.getMediaProjection(resultCode, data);
-            if (mp == null) {
-                report(0, 0, 0, "未获得投屏授权");
-                return;
-            }
-            int[] real = realSize(act);
-            int capW = 640;
-            int capH = PixelOps.clamp(Math.round(capW * (float) real[1] / Math.max(1, real[0])), 320, 640);
-            projection = mp;
-            resetCounters();
-            autoStarted = false;
-            autoSuppressed = false;
-            captureThread = new HandlerThread("clusterpad-mirror");
-            captureThread.start();
-            captureHandler = new Handler(captureThread.getLooper());
-            reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2);
-            display = mp.createVirtualDisplay("clusterpad-mirror", capW, capH,
-                    act.getResources().getDisplayMetrics().densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    reader.getSurface(), null, captureHandler);
-            running = true;
-            mode = "projection";
-            final int mySession = ++session;
-            nextProjFrameAt = 0;
-            final Context app = act.getApplicationContext();
-            Protocol.fromPrefs(app).send(Protocol.streamControl(optPip ? 1 : 2));
-            reader.setOnImageAvailableListener(r -> {
-                if (mySession != session || !running || !"projection".equals(mode)) return;
-                long now = SystemClock.elapsedRealtime();
-                if (now < nextProjFrameAt) {
-                    Image stale = null;
-                    try { stale = r.acquireLatestImage(); } catch (Throwable ignored) {}
-                    if (stale != null) try { stale.close(); } catch (Throwable ignored) {}
-                    return;
-                }
-                Image img = null;
-                try {
-                    img = r.acquireLatestImage();
-                    if (img == null) return;
-                    if (pushProjectionFrame(app, img)) {
-                        nextProjFrameAt = now + Math.max(33, 1000 / Math.max(1, optFps));
-                    }
-                } catch (Throwable t) {
-                    dropped++;
-                    report(0, sent, dropped, t.getClass().getSimpleName());
-                } finally {
-                    if (img != null) try { img.close(); } catch (Throwable ignored) {}
-                }
-            }, captureHandler);
-            report(0, 0, 0, "分片录屏中… (" + (optPip ? "画中画" : "全景") + ")");
-        } catch (Throwable t) {
-            cleanupResources();
-            running = false;
-            mode = "";
-            report(0, 0, 0, "启动失败: " + t.getMessage());
-        }
+        startAdb(ctx, cb, false, true);
     }
 
     public static void startAdb(Context ctx, Stats cb) {
-        startAdb(ctx, cb, false);
+        startAdb(ctx, cb, false, true);
     }
 
-    private static synchronized void startAdb(Context ctx, Stats cb, boolean auto) {
+    public static void startAdbNoLaunch(Context ctx, Stats cb) {
+        startAdb(ctx, cb, false, false);
+    }
+
+    private static synchronized void startAdb(Context ctx, Stats cb, boolean auto, boolean launchTarget) {
         if (ctx == null) return;
         String fwErr = checkFirmwareSafety();
         if (fwErr != null) {
@@ -379,13 +405,32 @@ public final class StreamingController {
         autoStarted = auto;
         if (!auto) autoSuppressed = false;
         running = true;
-        mode = "adb";
         final int mySession = ++session;
-        try {
-            Protocol.fromPrefs(app).send(Protocol.streamControl(optPip ? 1 : 2));
-        } catch (Throwable ignored) {}
-        report(0, 0, 0, "免授权地图流启动… (" + (optPip ? "画中画" : "全景") + ")");
+        pushStreamSurfaceConfig(app);
+        report(0, 0, 0, "正在启动" + (optPip ? "画中画" : "全屏") + "投屏…");
         launchAdbThread(app, mySession);
+        if (launchTarget) {
+            launchTargetAppIfSelected(app);
+        }
+    }
+
+    /** Launch the user-selected head-unit App ONLY when the user explicitly starts casting. */
+    public static boolean launchTargetAppIfSelected(Context ctx) {
+        if (ctx == null) return false;
+        String pkg = targetAppPackage(ctx);
+        if (pkg == null || pkg.isEmpty() || pkg.equals(ctx.getPackageName())) return false;
+        try {
+            Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                ctx.startActivity(launch);
+                AppLog.log(ctx, "MIRROR", "已切换到选定投屏 App: " + targetAppLabel(ctx) + " (" + pkg + ")");
+                return true;
+            }
+        } catch (Throwable t) {
+            AppLog.log(ctx, "MIRROR", "启动选定 App 失败(" + pkg + "): " + t.getMessage());
+        }
+        return false;
     }
 
     private static void launchAdbThread(Context app, int mySession) {
@@ -399,16 +444,9 @@ public final class StreamingController {
     private static void resetCounters() {
         sent = 0; dropped = 0; bytesTotal = 0; windowFrames = 0;
         windowStart = SystemClock.elapsedRealtime();
-        synchronized (ENCODE_LOCK) {
-            hasPrevFrame = false;
-            forceKeyframeNext = true;
-            keyframeCounter = 0;
-            lastKeyAt = 0;
-            java.util.Arrays.fill(REF_FIDS, 0);
-        }
+        invalidateKeyframe();
     }
 
-    /** Fast direct `su -c screencap` avoiding 2048-bit RSA ADB handshake per frame. */
     private static int captureViaSu(byte[] dst) {
         if (!suAvailable) return -1;
         Process p = null;
@@ -443,45 +481,54 @@ public final class StreamingController {
             rawBuf = new byte[(int) need];
         } catch (OutOfMemoryError oom) {
             AppLog.log(app, "MIRROR", "截图缓冲区内存不足: " + need);
-            report(0, sent, dropped, "内存不足，请切换录屏或稍后再试");
+            report(0, sent, dropped, "内存不足，请稍后再试");
             return;
         }
-        while (running && "adb".equals(mode) && mySession == session) {
-            long t0 = SystemClock.elapsedRealtime();
-            int len = captureViaSu(rawBuf);
-            if (len <= 0) len = LocalAdb.shellBinaryInto(app, "screencap", rawBuf);
-            if (mySession != session || !running || !"adb".equals(mode)) break;
-            if (len <= 0) {
-                fail++;
-                dropped++;
-                report(0, sent, dropped, "截图重试中(" + LocalAdb.getLastDetail() + ")");
-                sleepQuiet(PixelOps.clamp(500 * fail, 500, 4000));
-                continue;
+        LocalAdb.Session sess = new LocalAdb.Session();
+        adbSession = sess;
+        try {
+            while (running && mySession == session) {
+                long t0 = SystemClock.elapsedRealtime();
+                int len = captureViaSu(rawBuf);
+                if (len <= 0) len = sess.shellBinaryInto(app, "screencap", rawBuf);
+                if (mySession != session || !running) break;
+                if (len <= 0) {
+                    fail++;
+                    dropped++;
+                    report(0, sent, dropped, "截图重试中(" + LocalAdb.getLastDetail() + ")");
+                    sleepQuiet(PixelOps.clamp(500 * fail, 500, 3500));
+                    continue;
+                }
+                ScreencapRaw.Info info = ScreencapRaw.parse(rawBuf, len);
+                if (!info.ok()) {
+                    fail++;
+                    dropped++;
+                    report(0, sent, dropped, "帧解析跳过: " + info.error);
+                    sleepQuiet(400);
+                    continue;
+                }
+                try {
+                    boolean swap = optSwapRb || info.bgra;
+                    encodeAndTransmit(app, ByteBuffer.wrap(rawBuf, 0, len), info.headerBytes,
+                            info.width, info.height, info.rowStride, 4,
+                            optRx, optRy, optRw, optRh, optFlatten, swap);
+                    fail = 0;
+                } catch (Throwable t) {
+                    fail++;
+                    dropped++;
+                    report(0, sent, dropped, "编码跳过: " + t.getClass().getSimpleName());
+                    sleepQuiet(350);
+                    continue;
+                }
+                long frameMs = Math.max(80L, 1000L / Math.max(2, optFps));
+                long used = SystemClock.elapsedRealtime() - t0;
+                // Always yield at least MIN_COOLDOWN_MS so the car head unit stays silky smooth!
+                long sleepMs = Math.max(MIN_COOLDOWN_MS, frameMs - used);
+                sleepQuiet(sleepMs);
             }
-            ScreencapRaw.Info info = ScreencapRaw.parse(rawBuf, len);
-            if (!info.ok()) {
-                fail++;
-                dropped++;
-                report(0, sent, dropped, "帧解析跳过: " + info.error);
-                sleepQuiet(500);
-                continue;
-            }
-            try {
-                boolean swap = optSwapRb || info.bgra;
-                encodeAndTransmit(app, ByteBuffer.wrap(rawBuf, 0, len), info.headerBytes,
-                        info.width, info.height, info.rowStride, 4,
-                        optRx, optRy, optRw, optRh, optFlatten, swap);
-                fail = 0;
-            } catch (Throwable t) {
-                fail++;
-                dropped++;
-                report(0, sent, dropped, "编码跳过: " + t.getClass().getSimpleName());
-                sleepQuiet(400);
-                continue;
-            }
-            long frameMs = Math.max(33, 1000 / Math.max(1, optFps));
-            long used = SystemClock.elapsedRealtime() - t0;
-            if (used < frameMs) sleepQuiet(frameMs - used);
+        } finally {
+            sess.close();
+            if (adbSession == sess) adbSession = null;
         }
     }
 
@@ -499,19 +546,13 @@ public final class StreamingController {
         boolean wasRunning = running;
         running = false;
         session++;
-        mode = "";
-        synchronized (ENCODE_LOCK) {
-            hasPrevFrame = false;
-            forceKeyframeNext = true;
-            keyframeCounter = 0;
-            lastKeyAt = 0;
-            java.util.Arrays.fill(REF_FIDS, 0);
-        }
-        if (wasRunning || amapClient != null || projection != null || display != null || reader != null) {
+        invalidateKeyframe();
+        if (wasRunning) {
             try {
                 if (ctx != null) {
                     Protocol.Sender s = Protocol.fromPrefs(ctx);
                     s.send(Protocol.streamControl(0));
+                    s.send(Protocol.setVisible(Protocol.ID_MAP_MASK, false));
                     UiStyle.sendAll(ctx);
                     s.invalidateCache();
                 }
@@ -523,46 +564,34 @@ public final class StreamingController {
     }
 
     private static void cleanupResources() {
-        AmapMapSurfaceClient ac = amapClient;
-        amapClient = null;
-        if (ac != null) try { ac.stop(); } catch (Throwable ignored) {}
-
-        try { if (display != null) display.release(); } catch (Throwable ignored) {}
-        try { if (reader != null) { reader.setOnImageAvailableListener(null, null); reader.close(); } } catch (Throwable ignored) {}
-        try { if (projection != null) projection.stop(); } catch (Throwable ignored) {}
-        display = null; reader = null; projection = null;
-        try { if (captureThread != null) captureThread.quitSafely(); } catch (Throwable ignored) {}
-        captureThread = null; captureHandler = null;
-        Thread t = adbThread; adbThread = null;
+        LocalAdb.Session s = adbSession;
+        adbSession = null;
+        if (s != null) try { s.close(); } catch (Throwable ignored) {}
+        Thread t = adbThread;
+        adbThread = null;
         if (t != null) try { t.interrupt(); } catch (Throwable ignored) {}
     }
 
-    // ------------------------------------------------------------ v3.2 zero-GC encode & UDP transmit
-    private static boolean pushProjectionFrame(Context app, Image img) {
-        Image.Plane p = img.getPlanes()[0];
-        if (p == null) { dropped++; return false; }
-        int pixelStride = p.getPixelStride();
-        if (pixelStride != 4) { dropped++; return false; }
-        encodeAndTransmit(app, p.getBuffer(), 0, img.getWidth(), img.getHeight(),
-                p.getRowStride(), pixelStride, optRx, optRy, optRw, optRh, optFlatten, optSwapRb);
-        return true;
-    }
-
-    private static void ensureEncodeBuffersLocked() {
-        if (currRgb565 == null) currRgb565 = new short[OUT_PX];
-        if (prevRgb565 == null) prevRgb565 = new short[OUT_PX];
-        if (refRingBufs == null) {
-            refRingBufs = new short[REF_RING_SIZE][];
-            for (int i = 0; i < REF_RING_SIZE; i++) refRingBufs[i] = new short[OUT_PX];
+    // ------------------------------------------------------------ v3.7 HD encode & UDP transmit
+    private static void ensureEncodeBuffersLocked(int outW, int outH) {
+        int px = outW * outH;
+        if (bufW == outW && bufH == outH && currRgb565 != null && workBmp != null && !workBmp.isRecycled()) {
+            return;
         }
-        if (workBuf == null) {
-            workBuf = ByteBuffer.allocate(OUT_PX * 2);
-            workBuf.order(ByteOrder.LITTLE_ENDIAN);
-            workShortBuf = workBuf.asShortBuffer();
-        }
-        if (workBmp == null || workBmp.isRecycled()) {
-            workBmp = Bitmap.createBitmap(OUT_W, OUT_H, Bitmap.Config.RGB_565);
-        }
+        bufW = outW;
+        bufH = outH;
+        currRgb565 = new short[px];
+        prevRgb565 = new short[px];
+        refRingBufs = new short[REF_RING_SIZE][];
+        for (int i = 0; i < REF_RING_SIZE; i++) refRingBufs[i] = new short[px];
+        java.util.Arrays.fill(REF_FIDS, 0);
+        hasPrevFrame = false;
+        forceKeyframeNext = true;
+        workBuf = ByteBuffer.allocate(px * 2);
+        workBuf.order(ByteOrder.LITTLE_ENDIAN);
+        workShortBuf = workBuf.asShortBuffer();
+        if (workBmp != null && !workBmp.isRecycled()) workBmp.recycle();
+        workBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565);
     }
 
     private static void encodeAndTransmit(Context app, ByteBuffer src, int base,
@@ -579,24 +608,32 @@ public final class StreamingController {
             return;
         }
 
+        final int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+        final int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+        final int outPx = outW * outH;
+        final int dispW = optPip ? optPipW : 1280;
+        final int dispH = optPip ? optPipH : 480;
+        final boolean cover = !flatten && !SCALE_CONTAIN.equals(optScaleMode);
         final boolean ackEnabled = rev.supportsVideoAck();
+
         int payloadLen = -1;
         int fmt = VideoEncoderV3.FMT_TILE;
         int flags = ackEnabled ? VideoEncoderV3.FLAG_CRC32 : 0;
         long nowMs = SystemClock.elapsedRealtime();
 
         synchronized (ENCODE_LOCK) {
-            ensureEncodeBuffersLocked();
-            resampleToRgb565(src, base, srcW, srcH, rowStride, pixelStride,
-                    rx, ry, rw, rh, flatten, swapRB, currRgb565, OUT_W, OUT_H);
+            ensureEncodeBuffersLocked(outW, outH);
+            resampleBoxRgb565(src, base, srcW, srcH, rowStride, pixelStride,
+                    rx, ry, rw, rh, dispW, dispH, cover, flatten, swapRB,
+                    currRgb565, outW, outH);
 
             boolean timeKeyDue = (lastKeyAt == 0) || (nowMs - lastKeyAt >= 3000L);
             boolean ackStale = ackEnabled && lastKeyAt > 0 && lastAckAt < lastKeyAt && (nowMs - lastKeyAt >= 1200L);
-            boolean forceKey = forceKeyframeNext || !hasPrevFrame || (++keyframeCounter >= 45) || timeKeyDue || ackStale;
+            boolean forceKey = forceKeyframeNext || !hasPrevFrame || (++keyframeCounter >= 40) || timeKeyDue || ackStale;
 
             if (!forceKey) {
                 int tileLen = VideoEncoderV3.encodeTileDeltaInto(
-                        currRgb565, prevRgb565, OUT_W, OUT_H, false, ENC_SCRATCH, 36000);
+                        currRgb565, prevRgb565, outW, outH, false, ENC_SCRATCH, 38000);
                 if (tileLen == 0) {
                     return; // static screen: zero network traffic
                 }
@@ -610,21 +647,19 @@ public final class StreamingController {
                 workShortBuf.put(currRgb565);
                 workBuf.clear();
                 workBmp.copyPixelsFromBuffer(workBuf);
-                JPEG_BOS.reset();
-                int q = optPip ? 68 : 64;
-                workBmp.compress(Bitmap.CompressFormat.JPEG, q, JPEG_BOS);
-                int jlen = JPEG_BOS.size();
-                if (jlen + 8 > VideoEncoderV3.MAX_SLOT_BYTES) {
+                int[] qualities = {76, 62, 48};
+                for (int q : qualities) {
                     JPEG_BOS.reset();
-                    workBmp.compress(Bitmap.CompressFormat.JPEG, 48, JPEG_BOS);
-                    jlen = JPEG_BOS.size();
+                    workBmp.compress(Bitmap.CompressFormat.JPEG, q, JPEG_BOS);
+                    if (JPEG_BOS.size() + 8 <= VideoEncoderV3.MAX_SLOT_BYTES) break;
                 }
+                int jlen = JPEG_BOS.size();
                 if (jlen > 0 && jlen + 8 <= VideoEncoderV3.MAX_SLOT_BYTES) {
                     byte[] out = ENC_SCRATCH.outBuf;
-                    out[0] = (byte) (OUT_W & 0xFF);
-                    out[1] = (byte) ((OUT_W >> 8) & 0xFF);
-                    out[2] = (byte) (OUT_H & 0xFF);
-                    out[3] = (byte) ((OUT_H >> 8) & 0xFF);
+                    out[0] = (byte) (outW & 0xFF);
+                    out[1] = (byte) ((outW >> 8) & 0xFF);
+                    out[2] = (byte) (outH & 0xFF);
+                    out[3] = (byte) ((outH >> 8) & 0xFF);
                     byte[] jbytes = JPEG_BOS.toByteArray();
                     System.arraycopy(jbytes, 0, out, 4, jbytes.length);
                     payloadLen = 4 + jbytes.length;
@@ -650,13 +685,12 @@ public final class StreamingController {
             int fid = UdpVideoSender.sendFrameWithFlags(app, fmt, flags, ENC_SCRATCH.outBuf, payloadLen);
             if (fid > 0) {
                 if (ackEnabled) {
-                    // Store snapshot in ring; prevRgb565 ONLY advances when cluster ACKs fid!
                     int slot = refRingNext;
                     refRingNext = (refRingNext + 1) % REF_RING_SIZE;
-                    System.arraycopy(currRgb565, 0, refRingBufs[slot], 0, OUT_PX);
+                    System.arraycopy(currRgb565, 0, refRingBufs[slot], 0, outPx);
                     REF_FIDS[slot] = fid;
                 } else {
-                    System.arraycopy(currRgb565, 0, prevRgb565, 0, OUT_PX);
+                    System.arraycopy(currRgb565, 0, prevRgb565, 0, outPx);
                     hasPrevFrame = true;
                 }
                 sent++;
@@ -674,36 +708,71 @@ public final class StreamingController {
             windowStart = now;
             windowFrames = 0;
             String tag = (fmt == VideoEncoderV3.FMT_JPEG ? "JPEG" : "无损Tile")
-                    + (ackEnabled ? "·ACK" : "") + " ~" + avgKb + "KB/帧";
+                    + " " + outW + "×" + outH + " ~" + avgKb + "KB";
             report(fps, sent, dropped, tag);
         }
     }
 
-    private static void resampleToRgb565(ByteBuffer src, int base, int srcW, int srcH, int rowStride,
+    /**
+     * Pure host-testable 2x2 box-filtered resampler with true display aspect-ratio preservation!
+     * Accounts for the actual cluster display widget dimensions (dispW x dispH) so when the GPU
+     * scales the (outW x outH) texture to (dispW x dispH), pixels stay 1:1 square with zero squashing!
+     */
+    public static void resampleBoxRgb565(ByteBuffer src, int base, int srcW, int srcH, int rowStride,
                                          int pixelStride, float rx, float ry, float rw, float rh,
-                                         boolean flatten, boolean swapRB,
-                                         short[] dst, int outW, int outH) {
+                                         int dispW, int dispH, boolean cover, boolean flatten,
+                                         boolean swapRB, short[] dst, int outW, int outH) {
         int limit = src.limit();
-        if (base < 0 || base >= limit) return;
+        if (base < 0 || base >= limit || outW <= 0 || outH <= 0) return;
 
         int x0 = PixelOps.clamp(Math.round(PixelOps.clampf(rx, 0f, 1f) * srcW), 0, srcW - 1);
         int y0 = PixelOps.clamp(Math.round(PixelOps.clampf(ry, 0f, 1f) * srcH), 0, srcH - 1);
         int rwPx = PixelOps.clamp(Math.round(PixelOps.clampf(rw, 0.0001f, 1f) * srcW), 1, srcW - x0);
         int rhPx = PixelOps.clamp(Math.round(PixelOps.clampf(rh, 0.0001f, 1f) * srcH), 1, srcH - y0);
 
+        float dispAspect = Math.max(0.1f, dispW / (float) Math.max(1, dispH));
+        float srcAspect = rwPx / (float) Math.max(1, rhPx);
+
         int dstLeft = 0, dstTop = 0, dstW = outW, dstH = outH;
         if (!flatten) {
-            float sc = Math.min(outW / (float) rwPx, outH / (float) rhPx);
-            dstW = Math.max(1, Math.min(outW, Math.round(rwPx * sc)));
-            dstH = Math.max(1, Math.min(outH, Math.round(rhPx * sc)));
-            dstLeft = (outW - dstW) / 2;
-            dstTop = (outH - dstH) / 2;
+            if (cover) {
+                // Center-crop the source region to match dispAspect -> 1:1 square pixels & zero black bars!
+                if (srcAspect > dispAspect * 1.005f) {
+                    int newW = Math.max(1, Math.min(rwPx, Math.round(rhPx * dispAspect)));
+                    x0 += (rwPx - newW) / 2;
+                    rwPx = newW;
+                } else if (srcAspect < dispAspect * 0.995f) {
+                    int newH = Math.max(1, Math.min(rhPx, Math.round(rwPx / dispAspect)));
+                    y0 += (rhPx - newH) / 2;
+                    rhPx = newH;
+                }
+            } else {
+                // Contain: fit full source region inside (dispW x dispH), mapped back to texture coords (outW x outH)
+                if (srcAspect > dispAspect * 1.005f) {
+                    float fracH = dispAspect / srcAspect;
+                    dstH = Math.max(1, Math.min(outH, Math.round(outH * fracH)));
+                    dstTop = (outH - dstH) / 2;
+                } else if (srcAspect < dispAspect * 0.995f) {
+                    float fracW = srcAspect / dispAspect;
+                    dstW = Math.max(1, Math.min(outW, Math.round(outW * fracW)));
+                    dstLeft = (outW - dstW) / 2;
+                }
+            }
         }
         int dstRight = dstLeft + dstW, dstBottom = dstTop + dstH;
-        int[] sxOff = (dstW <= SX_OFF_SCRATCH.length) ? SX_OFF_SCRATCH : new int[dstW];
+
+        int[] sxA = new int[dstW];
+        int[] sxB = new int[dstW];
+        int maxX = srcW - 1;
         for (int x = 0; x < dstW; x++) {
-            sxOff[x] = (x0 + (int) ((long) x * rwPx / dstW)) * pixelStride;
+            int cx0 = x0 + (int) ((long) x * rwPx / dstW);
+            int cx1 = x0 + (int) (((long) x * 2L + 1L) * rwPx / (dstW * 2L));
+            if (cx0 > maxX) cx0 = maxX;
+            if (cx1 > maxX) cx1 = maxX;
+            sxA[x] = cx0 * pixelStride;
+            sxB[x] = cx1 * pixelStride;
         }
+        int maxY = srcH - 1;
 
         for (int y = 0; y < outH; y++) {
             int rowOff = y * outW;
@@ -711,23 +780,36 @@ public final class StreamingController {
                 for (int x = 0; x < outW; x++) dst[rowOff + x] = 0;
                 continue;
             }
-            int sy = y0 + (int) ((long) (y - dstTop) * rhPx / dstH);
-            int srcRow = base + sy * rowStride;
+            int dy = y - dstTop;
+            int cy0 = y0 + (int) ((long) dy * rhPx / dstH);
+            int cy1 = y0 + (int) (((long) dy * 2L + 1L) * rhPx / (dstH * 2L));
+            if (cy0 > maxY) cy0 = maxY;
+            if (cy1 > maxY) cy1 = maxY;
+            int row0 = base + cy0 * rowStride;
+            int row1 = base + cy1 * rowStride;
+
             for (int x = 0; x < dstLeft; x++) dst[rowOff + x] = 0;
-            if (srcRow >= 0 && srcRow + sxOff[dstW - 1] + 2 < limit) {
-                // Fast path: whole row verified in-bounds
+
+            int maxColOff = Math.max(sxA[dstW - 1], sxB[dstW - 1]);
+            if (row0 >= 0 && row1 >= 0 && row0 + maxColOff + 2 < limit && row1 + maxColOff + 2 < limit) {
+                // Fast 2x2 area-average path (crisp anti-aliased text & map roads, zero bounds checks inside loop)
                 for (int x = 0; x < dstW; x++) {
-                    int idx = srcRow + sxOff[x];
-                    int r = src.get(idx) & 0xFF;
-                    int g = src.get(idx + 1) & 0xFF;
-                    int b = src.get(idx + 2) & 0xFF;
+                    int i00 = row0 + sxA[x];
+                    int i01 = row0 + sxB[x];
+                    int i10 = row1 + sxA[x];
+                    int i11 = row1 + sxB[x];
+                    int r = ((src.get(i00) & 0xFF) + (src.get(i01) & 0xFF)
+                            + (src.get(i10) & 0xFF) + (src.get(i11) & 0xFF)) >> 2;
+                    int g = ((src.get(i00 + 1) & 0xFF) + (src.get(i01 + 1) & 0xFF)
+                            + (src.get(i10 + 1) & 0xFF) + (src.get(i11 + 1) & 0xFF)) >> 2;
+                    int b = ((src.get(i00 + 2) & 0xFF) + (src.get(i01 + 2) & 0xFF)
+                            + (src.get(i10 + 2) & 0xFF) + (src.get(i11 + 2) & 0xFF)) >> 2;
                     if (swapRB) { int t = r; r = b; b = t; }
                     dst[rowOff + dstLeft + x] = (short) (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
                 }
             } else {
-                // Safe clamped path for truncated rows
                 for (int x = 0; x < dstW; x++) {
-                    int idx = srcRow + sxOff[x];
+                    int idx = row0 + sxA[x];
                     if (idx < 0 || idx + 2 >= limit) {
                         dst[rowOff + dstLeft + x] = 0;
                         continue;
@@ -796,29 +878,36 @@ public final class StreamingController {
         }
     }
 
+    /**
+     * Zero-OOM screenshot grabber for the region crop dialog:
+     * downsamples directly from raw screencap bytes into a compact ~700 KB RGB_565 Bitmap
+     * (max 800px wide), avoiding the 45 MB ARGB_8888 spike that crashed on low-RAM head units!
+     */
     public static Bitmap grabScreenshot(Context ctx) {
         try {
-            byte[] raw = LocalAdb.shellBinary(ctx, "screencap", 16 * 1024 * 1024);
-            if (raw == null) return null;
-            ScreencapRaw.Info info = ScreencapRaw.parse(raw);
+            int[] real = realSize(ctx);
+            long strideMax = ((long) real[0] * 4L + 255L) & ~255L;
+            long need = Math.min(16L * 1024 * 1024, Math.max(4L * 1024 * 1024, strideMax * real[1] + 65536L));
+            byte[] raw = new byte[(int) need];
+            int len = captureViaSu(raw);
+            if (len <= 0) len = LocalAdb.shellBinaryInto(ctx, "screencap", raw);
+            if (len <= 0) return null;
+            ScreencapRaw.Info info = ScreencapRaw.parse(raw, len);
             if (!info.ok()) return null;
-            int w = info.width, h = info.height;
-            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            int rowBytes = w * 4;
-            if (info.rowStride == rowBytes) {
-                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, info.headerBytes, rowBytes * h).slice());
-            } else {
-                ByteBuffer dst = ByteBuffer.allocateDirect(rowBytes * h);
-                for (int y = 0; y < h; y++) dst.put(raw, info.headerBytes + y * info.rowStride, rowBytes);
-                dst.position(0);
-                bmp.copyPixelsFromBuffer(dst);
-            }
-            if (w > 1280) {
-                int nw = 1280, nh = Math.max(1, Math.round(h * (1280f / w)));
-                Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
-                bmp.recycle();
-                return scaled;
-            }
+
+            int sw = info.width, sh = info.height;
+            int outW = Math.min(800, sw);
+            int outH = Math.max(1, Math.round(sh * (outW / (float) sw)));
+            short[] rgb565 = new short[outW * outH];
+            resampleBoxRgb565(ByteBuffer.wrap(raw, 0, len), info.headerBytes,
+                    sw, sh, info.rowStride, 4,
+                    0f, 0f, 1f, 1f, outW, outH, true, false, info.bgra,
+                    rgb565, outW, outH);
+            ByteBuffer bb = ByteBuffer.allocate(outW * outH * 2).order(ByteOrder.LITTLE_ENDIAN);
+            bb.asShortBuffer().put(rgb565);
+            bb.rewind();
+            Bitmap bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565);
+            bmp.copyPixelsFromBuffer(bb);
             return bmp;
         } catch (Throwable t) {
             return null;
@@ -839,12 +928,12 @@ public final class StreamingController {
         if (navActive) {
             lastNavSeenAt = now;
             if (!running && !autoSuppressed) {
-                AppLog.log(ctx, "MIRROR", "导航开始，自动开启实时地图");
-                startAutoMap(ctx, null, true);
+                AppLog.log(ctx, "MIRROR", "导航开始，自动开启实时投屏");
+                startAdb(ctx, null, true, false);
             }
         } else {
             if (running && autoStarted && now - lastNavSeenAt > 6000L) {
-                AppLog.log(ctx, "MIRROR", "导航结束，自动停止地图并恢复浮层");
+                AppLog.log(ctx, "MIRROR", "导航结束，自动停止投屏并恢复浮层");
                 stopInternal(ctx, false);
             }
             if (now - lastNavSeenAt > 6000L) autoSuppressed = false;

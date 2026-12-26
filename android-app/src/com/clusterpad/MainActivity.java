@@ -62,11 +62,17 @@ import java.util.concurrent.Executors;
  *  Header "⚙ 高级" button holds all engineering / network / diagnostic / raw options out of sight.
  */
 public class MainActivity extends Activity {
-    private static final int BUNDLE_BASE_VER = 36;
+    private static final int BUNDLE_BASE_VER = 37;
+
+    private static volatile MainActivity activeInstance;
+    public static void notifyExternalConfigChanged() {
+        MainActivity a = activeInstance;
+        if (a != null) a.ui.post(a::reloadFromExternalChange);
+    }
 
     private static final int REQ_DAY = 2001, REQ_NIGHT = 2002, REQ_SINGLE = 2003,
             REQ_ICON_ECO = 2004, REQ_ICON_STD = 2005, REQ_ICON_SPT = 2006,
-            REQ_BASE = 2007, REQ_BACKUP = 2008, REQ_NOMCAR_DIR = 2009, REQ_MIRROR = 2010,
+            REQ_BASE = 2007, REQ_BACKUP = 2008, REQ_NOMCAR_DIR = 2009,
             REQ_NOMCAR_ZIP = 2011;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -85,12 +91,13 @@ public class MainActivity extends Activity {
     private int currentTab = 0;
 
     // Tab 0: 仪表联动
-    private LinearLayout permBanner;
+    private LinearLayout permBanner, pipTunerBox;
     private TextView tvPermStatus, tvMapStatus, tvLyricFontVal, tvLyricOffset;
-    private Button btnMapToggle, btnMapShape;
+    private TextView tvPipWVal, tvPipHVal, tvPipXVal, tvPipYVal, tvPipOpVal;
+    private Button btnMapToggle, btnMapShape, btnTargetApp, btnScaleMode, btnCropRegion;
     private final Button[] presetButtons = new Button[3];
-    private CheckBox cbAmap, cbBt, cbShowAlbum, cbDate, cbAutoMap;
-    private SeekBar sbLyricFont;
+    private CheckBox cbAmap, cbBt, cbShowAlbum, cbDate;
+    private SeekBar sbLyricFont, sbPipW, sbPipH, sbPipX, sbPipY, sbPipOp;
     private RadioGroup rgDayNight;
     private RadioButton rbFollowCar, rbForceDay, rbForceNight;
 
@@ -121,7 +128,6 @@ public class MainActivity extends Activity {
     private File lastZip;
     private SafetyGuard.Report lastReport;
     private boolean building = false;
-    private boolean mirrorPending = false;
     private boolean lastAutoLayoutSupported = false;
     private long previewNavSeenAt = -1, previewLyricSeenAt = -1;
 
@@ -203,14 +209,31 @@ public class MainActivity extends Activity {
         }
     };
 
-    private final ReverseChannel.Listener revListener = (connected, endpoint) -> ui.post(() -> {
-        updateConnPill();
-        setStatus(connected ? "仪表已连接（高速双向通道）" : "仪表通道已断开，等待自动重连");
-    });
+    private final ReverseChannel.Listener revListener = new ReverseChannel.Listener() {
+        @Override public void onConnectionChanged(boolean connected, String endpoint) {
+            ui.post(() -> {
+                updateConnPill();
+                setStatus(connected ? "仪表已连接（高速双向通道）" : "仪表通道已断开，等待自动重连");
+            });
+        }
+
+        @Override public void onOemThemeChanged(int oemTheme) {
+            ui.post(() -> {
+                if (ThemeState.isFollowSystem(MainActivity.this)) {
+                    String t = ThemeState.effectiveTheme(MainActivity.this);
+                    previewTheme = t;
+                    if (preview != null) preview.setTheme(t);
+                    updateLeftChips();
+                    setStatus("已跟随车机日夜切换：" + ("day".equals(t) ? "白天（黑字）" : "夜间（白字）"));
+                }
+            });
+        }
+    };
 
     // ---------------- lifecycle ----------------
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        activeInstance = this;
         enterImmersiveMode();
         sp = getSharedPreferences(ThemeState.PREFS, MODE_PRIVATE);
         nightDim = sp.getInt("night_dim", 35);
@@ -227,6 +250,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        activeInstance = this;
         ThemeState.migrateThemeMode(this);
         bindSender();
         ReverseChannel.get().ensureStarted(this);
@@ -243,6 +267,7 @@ public class MainActivity extends Activity {
         UpgradeService.setListener(upgradeListener);
         StreamingController.reloadOptions(this);
         updateMapUi();
+        syncPipControls();
         refreshPermBanner();
         ui.post(clockTick);
         ui.post(previewTick);
@@ -256,11 +281,17 @@ public class MainActivity extends Activity {
         super.onStop();
     }
 
+    @Override protected void onDestroy() {
+        if (activeInstance == this) activeInstance = null;
+        super.onDestroy();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         refreshBackupStatus();
         refreshPermBanner();
         updateMapUi();
+        syncPipControls();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -272,21 +303,6 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         if (ThemeState.isFollowSystem(this) && sender != null) {
             ui.post(this::applyDayNightMode);
-        }
-    }
-
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_MIRROR && mirrorPending) {
-            mirrorPending = false;
-            if (resultCode == Activity.RESULT_OK) {
-                StreamingController.startProjection(this, resultCode, data,
-                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                updateMapUi();
-                setStatus("已开启系统录屏投屏");
-            } else {
-                toast("未授权录屏（可直接点「开启实时地图」免授权使用）");
-            }
         }
     }
 
@@ -456,7 +472,7 @@ public class MainActivity extends Activity {
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.addView(tv("ClusterPad", 22, 0xFFF2F7FF, true));
-        brand.addView(tv("v3.6 · 仪表盘控制中心", 12, 0xFF839AB8, false));
+        brand.addView(tv("v3.7 · 仪表盘控制中心", 12, 0xFF839AB8, false));
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         tvConnPill = tv("● 等待仪表连入", 12, 0xFFFFC069, true);
@@ -464,7 +480,7 @@ public class MainActivity extends Activity {
         tvConnPill.setBackground(rr(0xFF2B2111, 12, 0xFF7A5622, 1));
         head.addView(tvConnPill);
 
-        Button btnQrLog = chipBtn("📱 导日志", this::showLanQrLogDialog);
+        Button btnQrLog = chipBtn("📱 手机控台", this::showLanQrLogDialog);
         LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(-2, dp(34));
         qrLp.setMargins(dp(6), 0, 0, 0);
         head.addView(btnQrLog, qrLp);
@@ -624,24 +640,34 @@ public class MainActivity extends Activity {
         cStyle.addView(rPreset);
         addGap(l, cStyle, 8);
 
-        // 3. Map & Navigation Card
-        LinearLayout cNav = card("地图与导航");
-        cbAmap = makeCheck("同步高德 / 车机导航卡片到仪表",
-                sp.getBoolean(ThemeState.KEY_AMAP_NAV, true), (v, checked) -> {
-                    if (loadingUi) return;
-                    sp.edit().putBoolean(ThemeState.KEY_AMAP_NAV, checked).apply();
-                    if (!checked) NavController.hideCard(this);
-                });
-        cNav.addView(cbAmap);
+        // 3. Universal App / Screen Casting & Nav Card (v3.7)
+        LinearLayout cNav = card("车机 App / 画面投屏到仪表");
+
+        LinearLayout rApp = row();
+        btnTargetApp = chipBtn("投屏目标：" + StreamingController.targetAppLabel(this), this::showAppPickerDialog);
+        addRow(rApp, btnTargetApp, 0.66f);
+        addRow(rApp, chipBtn("推荐最佳布局", () -> {
+            StreamingController.applyBestPipLayout(this);
+            syncPipControls();
+            updateMapUi();
+            if (preview != null) {
+                preview.setShowPipPreview(true);
+                preview.invalidate();
+            }
+            setStatus("已应用推荐最佳画中画布局（544×300 · 无黑边 · 95%不透明）");
+            toast("已应用推荐最佳布局");
+        }), 0.34f);
+        addGap(cNav, rApp, 4);
 
         LinearLayout rMap = row();
-        btnMapToggle = makeBtn("开启车机投屏", true, false, () -> {
+        btnMapToggle = makeBtn("开启投屏", true, false, () -> {
             if (UpgradeService.isRunning()) {
                 toast("正在刷写固件，请等待刷写完成后再开启投屏");
                 return;
             }
             if (StreamingController.isRunning()) {
                 StreamingController.stop(this);
+                if (preview != null) preview.setShowPipPreview(false);
                 setStatus("已停止投屏");
             } else {
                 String fwErr = StreamingController.checkFirmwareSafety();
@@ -650,65 +676,108 @@ public class MainActivity extends Activity {
                     setStatus(fwErr);
                     return;
                 }
-                StreamingController.startAutoMap(this,
+                StreamingController.startAdb(this,
                         (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                setStatus("正在开启分片投屏…");
+                setStatus("正在开启高清分片投屏…");
             }
             updateMapUi();
         });
-        btnMapShape = makeBtn("画中画", false, false, () -> {
+        btnMapShape = makeBtn("样式：画中画", false, false, () -> {
             boolean nextPip = !StreamingController.pipModeEnabled(this);
             StreamingController.setPipMode(this, nextPip);
             updateMapUi();
-            setStatus("显示样式：" + (nextPip ? "中路画中画（不挡胎压）" : "全景铺满"));
+            syncPipControls();
+            if (preview != null) preview.setShowPipPreview(nextPip);
+            setStatus("投屏样式：" + (nextPip ? "无黑边画中画（不挡胎压/时速）" : "全屏显示"));
         });
-        addRow(rMap, btnMapToggle, 0.62f);
-        addRow(rMap, btnMapShape, 0.38f);
+        addRow(rMap, btnMapToggle, 0.58f);
+        addRow(rMap, btnMapShape, 0.42f);
         addGap(cNav, rMap, 4);
 
         LinearLayout rScreen = row();
-        addRow(rScreen, chipBtn("投屏任意车机页(免授权)", () -> {
-            if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可投屏"); return; }
-            String fwErr = StreamingController.checkFirmwareSafety();
-            if (fwErr != null) { toast(fwErr); setStatus(fwErr); return; }
-            StreamingController.startAdb(this,
-                    (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+        btnScaleMode = chipBtn("比例：居中裁满", () -> {
+            boolean isCover = StreamingController.SCALE_COVER.equals(StreamingController.scaleMode(this));
+            StreamingController.setScaleMode(this, isCover ? StreamingController.SCALE_CONTAIN : StreamingController.SCALE_COVER);
             updateMapUi();
-            setStatus("正在截取车机屏幕分片投屏到仪表…");
-        }), 0.44f);
-        addRow(rScreen, chipBtn("系统录屏投屏", () -> {
-            if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可投屏"); return; }
-            String fwErr = StreamingController.checkFirmwareSafety();
-            if (fwErr != null) { toast(fwErr); setStatus(fwErr); return; }
-            mirrorPending = true;
-            startActivityForResult(StreamingController.consentIntent(this), REQ_MIRROR);
-        }), 0.30f);
-        addRow(rScreen, chipBtn("框选截屏区", this::pickMirrorRegion), 0.26f);
+            setStatus("画面比例：" + (isCover ? "完整画面（不变形）" : "居中裁满（不变形无黑边）"));
+        });
+        btnCropRegion = chipBtn("截屏区域：" + StreamingController.regionLabel(this), this::showCropRegionMenu);
+        addRow(rScreen, btnScaleMode, 0.46f);
+        addRow(rScreen, btnCropRegion, 0.54f);
         addGap(cNav, rScreen, 4);
 
-        tvMapStatus = hint("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.6 固件）");
+        // PiP custom size, position & opacity sliders (live-updates cluster & preview!)
+        pipTunerBox = new LinearLayout(this);
+        pipTunerBox.setOrientation(LinearLayout.VERTICAL);
+        pipTunerBox.setPadding(dp(8), dp(6), dp(8), dp(4));
+        pipTunerBox.setBackground(rr(0xFF0A1422, 10, 0xFF20344E, 1));
+
+        tvPipWVal = tv("", 12, 0xFFEAF2FF, true);
+        sbPipW = makePipSlider(740, p -> { // 220..960
+            int[] pr = StreamingController.pipRect(this);
+            int nw = 220 + p;
+            tvPipWVal.setText(nw + "px");
+            StreamingController.setPipRect(this, pr[0], pr[1], nw, pr[3]);
+            if (preview != null) { preview.setShowPipPreview(true); preview.invalidate(); }
+        });
+        addGap(pipTunerBox, makeSliderRow("画中画宽", sbPipW, tvPipWVal), 2);
+
+        tvPipHVal = tv("", 12, 0xFFEAF2FF, true);
+        sbPipH = makePipSlider(300, p -> { // 140..440
+            int[] pr = StreamingController.pipRect(this);
+            int nh = 140 + p;
+            tvPipHVal.setText(nh + "px");
+            StreamingController.setPipRect(this, pr[0], pr[1], pr[2], nh);
+            if (preview != null) { preview.setShowPipPreview(true); preview.invalidate(); }
+        });
+        addGap(pipTunerBox, makeSliderRow("画中画高", sbPipH, tvPipHVal), 2);
+
+        tvPipXVal = tv("", 12, 0xFFEAF2FF, true);
+        sbPipX = makePipSlider(1060, p -> { // 0..1060
+            int[] pr = StreamingController.pipRect(this);
+            int nx = Math.min(p, Math.max(0, 1280 - pr[2]));
+            tvPipXVal.setText(nx + "");
+            StreamingController.setPipRect(this, nx, pr[1], pr[2], pr[3]);
+            if (preview != null) { preview.setShowPipPreview(true); preview.invalidate(); }
+        });
+        addGap(pipTunerBox, makeSliderRow("左右位置", sbPipX, tvPipXVal), 2);
+
+        tvPipYVal = tv("", 12, 0xFFEAF2FF, true);
+        sbPipY = makePipSlider(340, p -> { // 0..340
+            int[] pr = StreamingController.pipRect(this);
+            int ny = Math.min(p, Math.max(0, 480 - pr[3]));
+            tvPipYVal.setText(ny + "");
+            StreamingController.setPipRect(this, pr[0], ny, pr[2], pr[3]);
+            if (preview != null) { preview.setShowPipPreview(true); preview.invalidate(); }
+        });
+        addGap(pipTunerBox, makeSliderRow("上下位置", sbPipY, tvPipYVal), 2);
+
+        tvPipOpVal = tv("", 12, 0xFFEAF2FF, true);
+        sbPipOp = makePipSlider(70, p -> { // 30..100%
+            int op = 30 + p;
+            tvPipOpVal.setText(op + "%");
+            StreamingController.setPipOpacity(this, op);
+            if (preview != null) { preview.setShowPipPreview(true); preview.invalidate(); }
+        });
+        pipTunerBox.addView(makeSliderRow("透明度", sbPipOp, tvPipOpVal));
+        addGap(cNav, pipTunerBox, 4);
+
+        tvMapStatus = hint("实时投屏：未开启（640×352 高清无黑边 · 保持正确比例 · 低占用防卡顿）");
         addGap(cNav, tvMapStatus, 4);
 
         LinearLayout rNavSub = row();
-        cbAutoMap = makeCheck("导航时自动开启", StreamingController.autoNavEnabled(this), (v, checked) -> {
-            if (loadingUi) return;
-            StreamingController.setAutoNav(this, checked);
-            if (checked) StreamingController.autoTick(this);
-            else if (StreamingController.isAutoStarted()) StreamingController.stop(this);
-        });
-        addRow(rNavSub, cbAutoMap, 0.56f);
-        addRow(rNavSub, chipBtn("测试导航", () -> {
-            showNav = true;
-            preview.setShowNav(true);
-            NavController.pushTestNav(this);
-            preview.invalidate();
-            setStatus("已推送测试导航卡片");
-        }), 0.24f);
-        addRow(rNavSub, chipBtn("隐藏", () -> {
+        cbAmap = makeCheck("同步导航转向文字卡片",
+                sp.getBoolean(ThemeState.KEY_AMAP_NAV, true), (v, checked) -> {
+                    if (loadingUi) return;
+                    sp.edit().putBoolean(ThemeState.KEY_AMAP_NAV, checked).apply();
+                    if (!checked) NavController.hideCard(this);
+                });
+        addRow(rNavSub, cbAmap, 0.76f);
+        addRow(rNavSub, chipBtn("隐藏卡片", () -> {
             NavController.hideCard(this);
             preview.invalidate();
             setStatus("已隐藏导航卡片");
-        }), 0.20f);
+        }), 0.24f);
         cNav.addView(rNavSub);
         addGap(l, cNav, 8);
 
@@ -1057,42 +1126,31 @@ public class MainActivity extends Activity {
         });
         addGap(box, btnSaveNet, 12);
 
-        // 2. Map Streaming Advanced
-        box.addView(tv("地图投屏进阶", 14, 0xFF7FC1FF, true));
+        // 2. Casting Advanced
+        box.addView(tv("投屏进阶设置", 14, 0xFF7FC1FF, true));
         LinearLayout rMapAdv = row();
-        addRow(rMapAdv, chipBtn("系统录屏授权", () -> {
-            mirrorPending = true;
-            try {
-                startActivityForResult(StreamingController.consentIntent(this), REQ_MIRROR);
-            } catch (Exception e) {
-                mirrorPending = false;
-                toast("无法发起录屏授权: " + e.getMessage());
-            }
-        }), 0.36f);
-        addRow(rMapAdv, chipBtn("框选屏幕区域", this::pickMirrorRegion), 0.34f);
-        addRow(rMapAdv, chipBtn("复位区域", () -> {
+        addRow(rMapAdv, chipBtn("截屏区域选择", this::showCropRegionMenu), 0.50f);
+        addRow(rMapAdv, chipBtn("复位整屏区域", () -> {
             StreamingController.resetRegion(this);
-            toast("已复位为全屏区域");
-        }), 0.30f);
+            updateMapUi();
+            toast("已复位为整屏区域");
+        }), 0.50f);
         addGap(box, rMapAdv, 4);
 
         LinearLayout rFps = row();
-        TextView tvFps = tv("帧率 " + StreamingController.fps(this) + "fps", 13, 0xFFDCE9F8, false);
+        TextView tvFps = tv("目标帧率 " + StreamingController.fps(this) + "fps", 13, 0xFFDCE9F8, false);
         SeekBar sbFps = new SeekBar(this);
-        sbFps.setMax(19);
-        sbFps.setProgress(Math.max(0, StreamingController.fps(this) - 1));
+        sbFps.setMax(10); // 2..12 fps
+        sbFps.setProgress(Math.max(0, StreamingController.fps(this) - 2));
         sbFps.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar s, int p, boolean u) { tvFps.setText("帧率 " + (p + 1) + "fps"); }
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) { tvFps.setText("目标帧率 " + (p + 2) + "fps"); }
             @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) { StreamingController.setFps(MainActivity.this, s.getProgress() + 1); }
+            @Override public void onStopTrackingTouch(SeekBar s) { StreamingController.setFps(MainActivity.this, s.getProgress() + 2); }
         });
-        addRow(rFps, tvFps, 0.30f);
-        addRow(rFps, sbFps, 0.70f);
+        addRow(rFps, tvFps, 0.34f);
+        addRow(rFps, sbFps, 0.66f);
         addGap(box, rFps, 2);
 
-        box.addView(makeCheck("截图画面铺满地图窗（关闭则等比留黑边）",
-                StreamingController.flattenEnabled(this),
-                (v, c) -> StreamingController.setFlatten(this, c)));
         box.addView(makeCheck("颜色红蓝通道修正（仅发蓝偏色时勾选）",
                 StreamingController.swapRbEnabled(this),
                 (v, c) -> StreamingController.setSwapRb(this, c)));
@@ -1250,21 +1308,77 @@ public class MainActivity extends Activity {
         }
     }
 
+    private interface IntConsumer { void accept(int v); }
+
+    private SeekBar makePipSlider(int max, final IntConsumer onUserChange) {
+        SeekBar sb = new SeekBar(this);
+        sb.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
+        sb.setThumbTintList(ColorStateList.valueOf(0xFF7FC1FF));
+        sb.setMax(max);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser && !loadingUi && onUserChange != null) onUserChange.accept(progress);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        return sb;
+    }
+
+    private LinearLayout makeSliderRow(String label, SeekBar sb, TextView valTv) {
+        LinearLayout r = row();
+        addRow(r, tv(label, 12, 0xFFB8CCE4, false), 0.24f);
+        addRow(r, sb, 0.56f);
+        valTv.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        addRow(r, valTv, 0.20f);
+        return r;
+    }
+
+    private void syncPipControls() {
+        boolean pip = StreamingController.pipModeEnabled(this);
+        if (pipTunerBox != null) pipTunerBox.setVisibility(pip ? View.VISIBLE : View.GONE);
+        int[] pr = StreamingController.pipRect(this);
+        int op = StreamingController.pipOpacity(this);
+        boolean prevLoading = loadingUi;
+        loadingUi = true;
+        if (sbPipW != null) sbPipW.setProgress(Math.max(0, pr[2] - 220));
+        if (tvPipWVal != null) tvPipWVal.setText(pr[2] + "px");
+        if (sbPipH != null) sbPipH.setProgress(Math.max(0, pr[3] - 140));
+        if (tvPipHVal != null) tvPipHVal.setText(pr[3] + "px");
+        if (sbPipX != null) sbPipX.setProgress(Math.max(0, pr[0]));
+        if (tvPipXVal != null) tvPipXVal.setText(pr[0] + "");
+        if (sbPipY != null) sbPipY.setProgress(Math.max(0, pr[1]));
+        if (tvPipYVal != null) tvPipYVal.setText(pr[1] + "");
+        if (sbPipOp != null) sbPipOp.setProgress(Math.max(0, op - 30));
+        if (tvPipOpVal != null) tvPipOpVal.setText(op + "%");
+        loadingUi = prevLoading;
+    }
+
     private void updateMapUi() {
         boolean on = StreamingController.isRunning();
         boolean pip = StreamingController.pipModeEnabled(this);
         if (btnMapToggle != null) {
-            btnMapToggle.setText(on ? "停止投屏" : "开启车机投屏");
+            btnMapToggle.setText(on ? "停止投屏" : "开启投屏");
             btnMapToggle.setBackground(on
                     ? btnState(0xFF3A1B20, 0xFF55222A, 11, 0xFF8A3B44)
                     : btnState(0xFF2575FC, 0xFF1A5BD1, 11, 0xFF63A8FF));
             btnMapToggle.setTextColor(on ? 0xFFFFB4AE : 0xFFFFFFFF);
         }
         if (btnMapShape != null) {
-            btnMapShape.setText(pip ? "样式：画中画" : "样式：全景");
+            btnMapShape.setText(pip ? "样式：画中画" : "样式：全屏");
+        }
+        if (btnTargetApp != null) {
+            btnTargetApp.setText("投屏目标：" + StreamingController.targetAppLabel(this));
+        }
+        if (btnScaleMode != null) {
+            boolean cover = StreamingController.SCALE_COVER.equals(StreamingController.scaleMode(this));
+            btnScaleMode.setText(cover ? "比例：居中裁满" : "比例：完整不变形");
+        }
+        if (btnCropRegion != null) {
+            btnCropRegion.setText("截屏区：" + StreamingController.regionLabel(this));
         }
         if (tvMapStatus != null && !on) {
-            tvMapStatus.setText("实时投屏：未开启（采用 UDP 分片传输，不干预高德地图；需仪表已刷 v3.6 固件）");
+            tvMapStatus.setText("实时投屏：未开启（640×352 高清无黑边 · 保持正确比例 · 低占用防卡顿）");
         }
     }
 
@@ -1297,6 +1411,7 @@ public class MainActivity extends Activity {
             refreshDayNightPicker();
             ThemeState.apply(sender, theme);
             if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
+            NavNotificationService.onThemeChanged(this);
         }
         updateLeftChips();
     }
@@ -1318,9 +1433,155 @@ public class MainActivity extends Activity {
         if (sender != null) {
             ThemeState.applyCurrent(sender, this);
             if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
+            NavNotificationService.onThemeChanged(this);
         }
         updateLeftChips();
-        setStatus("主题模式：" + ("day".equals(t) ? "白天（黑字）" : "夜间（白字）"));
+        String srcHint = ThemeState.isFollowSystem(this)
+                ? ("跟随车机(" + ReverseChannel.get().oemThemeLabel() + ")")
+                : ("day".equals(t) ? "白天（黑字）" : "夜间（白字）");
+        setStatus("主题模式：" + srcHint);
+    }
+
+    private void reloadFromExternalChange() {
+        if (isFinishing()) return;
+        StreamingController.reloadOptions(this);
+        refreshDayNightPicker();
+        syncStyleControls();
+        syncPipControls();
+        updateMapUi();
+        updateLyricOffsetLabel();
+        previewTheme = ThemeState.effectiveTheme(this);
+        if (preview != null) {
+            preview.setTheme(previewTheme);
+            preview.setShowDate(sp.getBoolean(ThemeState.KEY_SYNC_DATE, true));
+            preview.setShowLyric(sp.getBoolean(ThemeState.KEY_BT_LYRICS, true));
+        }
+        updateLeftChips();
+        refreshWallpaperLabels();
+        // Reload custom wallpapers, icons, and car model thumbnails into live preview
+        io.execute(() -> {
+            try {
+                File wd = new File(getFilesDir(), "wallpapers");
+                Bitmap wdDay = ImagePipeline.decodeCanonical(new File(wd, "day.png"));
+                Bitmap wdNight = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
+                File idir = new File(getFilesDir(), "icons");
+                Bitmap ie = ImagePipeline.decodeCanonical(new File(idir, "eco.png"));
+                Bitmap is = ImagePipeline.decodeCanonical(new File(idir, "std.png"));
+                Bitmap it = ImagePipeline.decodeCanonical(new File(idir, "spt.png"));
+                Bitmap nc = ImagePipeline.decodeCanonical(new File(new File(getFilesDir(), "nomcar"), "NomCar.png"));
+                ui.post(() -> {
+                    if (preview != null) {
+                        preview.setCustomWallpapers(wdDay, wdNight);
+                        preview.setCustomIcons(ie, is, it);
+                        if (nc != null) preview.setCustomCar(nc);
+                        preview.invalidate();
+                    }
+                    if (tvIconEco != null) tvIconEco.setText(ie != null ? "已自选 ✓" : "默认图标");
+                    if (tvIconStd != null) tvIconStd.setText(is != null ? "已自选 ✓" : "默认图标");
+                    if (tvIconSpt != null) tvIconSpt.setText(it != null ? "已自选 ✓" : "默认图标");
+                    if (tvCarStatus != null && nc != null) tvCarStatus.setText("车模：已导入 30/30 图层 ✓");
+                });
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private void showAppPickerDialog() {
+        toast("正在读取车机已安装 App…");
+        io.execute(() -> {
+            List<String[]> items = queryLaunchableApps(this);
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                String[] labels = new String[items.size() + 1];
+                labels[0] = "不自动跳转（直接投当前车机屏幕）";
+                for (int i = 0; i < items.size(); i++) {
+                    labels[i + 1] = items.get(i)[1] + "  (" + items.get(i)[0] + ")";
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("选择要投屏到仪表的车机 App")
+                        .setItems(labels, (d, which) -> {
+                            if (which == 0) {
+                                StreamingController.setTargetApp(this, "", "当前车机屏幕");
+                                setStatus("投屏目标：当前车机屏幕");
+                            } else {
+                                String[] chosen = items.get(which - 1);
+                                StreamingController.setTargetApp(this, chosen[0], chosen[1]);
+                                setStatus("投屏目标已选：" + chosen[1] + "（点击开启投屏时自动打开）");
+                            }
+                            updateMapUi();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+        });
+    }
+
+    /** Returns sorted list of [packageName, appLabel] for launchable apps on the head unit. */
+    public static List<String[]> queryLaunchableApps(android.content.Context ctx) {
+        List<String[]> out = new ArrayList<>();
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            Intent main = new Intent(Intent.ACTION_MAIN, null);
+            main.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<android.content.pm.ResolveInfo> list = pm.queryIntentActivities(main, 0);
+            String selfPkg = ctx.getPackageName();
+            java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+            for (android.content.pm.ResolveInfo ri : list) {
+                if (ri == null || ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (pkg == null || pkg.equals(selfPkg) || map.containsKey(pkg)) continue;
+                CharSequence lbl = ri.loadLabel(pm);
+                String name = (lbl == null || lbl.toString().trim().isEmpty()) ? pkg : lbl.toString().trim();
+                map.put(pkg, name);
+            }
+            for (java.util.Map.Entry<String, String> e : map.entrySet()) {
+                out.add(new String[]{e.getKey(), e.getValue()});
+            }
+            java.util.Collections.sort(out, (a, b) -> {
+                int pa = appPriority(a[0]);
+                int pb = appPriority(b[0]);
+                if (pa != pb) return Integer.compare(pa, pb);
+                return a[1].compareToIgnoreCase(b[1]);
+            });
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static int appPriority(String pkg) {
+        String p = pkg == null ? "" : pkg.toLowerCase(Locale.ROOT);
+        if (p.contains("amap") || p.contains("autonavi") || p.contains("baidu.navi") || p.contains("psmap")) return 0;
+        if (p.contains("music") || p.contains("netease") || p.contains("qqmusic") || p.contains("kugou") || p.contains("kuwo")) return 1;
+        if (p.contains("video") || p.contains("bili") || p.contains("douyin") || p.contains("youku") || p.contains("iqiyi")) return 2;
+        return 3;
+    }
+
+    private void showCropRegionMenu() {
+        String[] opts = {
+                "整屏画面（推荐 · 配合居中裁满不变形）",
+                "车机左侧主窗 / 地图区（左 67%）",
+                "车机右侧卡片区（右 33%）",
+                "自定义手动框选当前车机屏幕…"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("选择截屏区域")
+                .setItems(opts, (d, which) -> {
+                    if (which == 0) {
+                        StreamingController.resetRegion(this);
+                        updateMapUi();
+                        toast("已设为整屏画面");
+                    } else if (which == 1) {
+                        StreamingController.setRegion(this, 0f, 0f, 0.67f, 1f);
+                        updateMapUi();
+                        toast("已设为左侧地图主窗 (67%)");
+                    } else if (which == 2) {
+                        StreamingController.setRegion(this, 0.67f, 0f, 0.33f, 1f);
+                        updateMapUi();
+                        toast("已设为右侧卡片区 (33%)");
+                    } else {
+                        pickMirrorRegion();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void sendDate(String text) {
@@ -1451,8 +1712,11 @@ public class MainActivity extends Activity {
                     tvUrl.setTextIsSelectable(true);
                     box.addView(tvUrl);
 
-                    StringBuilder sub = new StringBuilder("手机连接同一 Wi-Fi 或车机连接手机热点后，用微信/相机扫码即可在手机上：\n"
-                            + "1. 一键复制完整诊断日志\n2. 导出 .txt 日志文件发给开发者\n3. 按模块实时刷新查看故障");
+                    StringBuilder sub = new StringBuilder("手机连接同一 Wi-Fi 或车机连接手机热点后，扫码即可在手机网页上：\n"
+                            + "1. 远程控制全部功能（日夜配色、风格、歌词、App 投屏、画中画尺寸/透明度）\n"
+                            + "2. 上传并交互裁剪仪表壁纸 (1280×480)、模式图标 (28×28)、30层车模\n"
+                            + "3. 打包导出 / 一键导入完整主题套装 (.zip，严格校验尺寸与格式)\n"
+                            + "4. 查看、一键复制或导出诊断日志 (.txt)");
                     if (all.size() > 1) {
                         sub.append("\n\n备用地址：");
                         for (int i = 1; i < all.size(); i++) sub.append("\n").append(all.get(i));
@@ -1462,7 +1726,7 @@ public class MainActivity extends Activity {
                     box.addView(tvTip);
 
                     AlertDialog dlg = new AlertDialog.Builder(this)
-                            .setTitle("📱 手机扫码导出日志")
+                            .setTitle("📱 手机扫码控台（全功能设置 / 裁切壁纸 / 套装 / 日志）")
                             .setView(box)
                             .setPositiveButton("复制地址", (d, w) -> {
                                 copyText("clusterpad_lan_url", url);
@@ -1946,20 +2210,33 @@ public class MainActivity extends Activity {
                 ui.post(() -> toast("截图失败: " + LocalAdb.getLastDetail()));
                 return;
             }
-            int sw = shot.getWidth(), sh = shot.getHeight();
+            final int sw = Math.max(1, shot.getWidth()), sh = Math.max(1, shot.getHeight());
+            final boolean pip = StreamingController.pipModeEnabled(this);
+            final int[] pr = StreamingController.pipRect(this);
+            final int tw = pip ? Math.max(64, pr[2]) : 1280;
+            final int th = pip ? Math.max(64, pr[3]) : 480;
             float[] reg = StreamingController.currentRegion(this);
-            float[] cs = ScreenFrameConverter.cropSpecFromRegion(reg[0], reg[1], reg[2], reg[3],
-                    sw, sh, ScreenFrameConverter.OUT_W, ScreenFrameConverter.OUT_H);
+            final float[] cs = ScreenFrameConverter.cropSpecFromRegion(reg[0], reg[1], reg[2], reg[3],
+                    sw, sh, tw, th);
             ui.post(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    if (!shot.isRecycled()) shot.recycle();
+                    return;
+                }
                 try {
-                    WallpaperCropDialog.show(this, shot,
-                            new ImagePipeline.CropSpec(cs[0], cs[1], cs[2]), "框选地图区域", spec -> {
+                    WallpaperCropDialog.show(this, shot, tw, th,
+                            new ImagePipeline.CropSpec(cs[0], cs[1], cs[2]),
+                            "框选截屏区域（按当前" + (pip ? "画中画" : "全屏") + "比例）",
+                            "拖动画面选择要投屏的车机区域，滑块或双指缩放（1.0×–4.0×），确认后立即生效。",
+                            spec -> {
                                 float[] nr = ScreenFrameConverter.regionFromCropSpec(spec.cx, spec.cy, spec.zoom,
-                                        sw, sh, ScreenFrameConverter.OUT_W, ScreenFrameConverter.OUT_H);
+                                        sw, sh, tw, th);
                                 StreamingController.setRegion(this, nr[0], nr[1], nr[2], nr[3]);
-                                toast("地图区域已保存");
+                                updateMapUi();
+                                toast("截屏区域已保存");
                             });
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    if (!shot.isRecycled()) shot.recycle();
                     toast("打开区域框选失败: " + e.getMessage());
                 }
             });

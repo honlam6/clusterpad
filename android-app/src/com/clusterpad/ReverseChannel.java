@@ -45,6 +45,9 @@ public final class ReverseChannel {
 
         /** Received subtype 24 Video ACK/NACK from v3.3+ firmware. */
         default void onVideoAck(int frameId, int status) {}
+
+        /** Received subtype 25 OEM cluster Day/Night state (1=night Bg_1, 2=day Bg_2) from v3.7+ firmware. */
+        default void onOemThemeChanged(int oemTheme) {}
     }
 
     public static final int DEFAULT_PORT = 10004;
@@ -211,6 +214,24 @@ public final class ReverseChannel {
         if (v <= 0) return false;
         int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
         return major > 3 || (major == 3 && minor >= 6);
+    }
+
+    /** v3.7+ upgrades STRM to 640x352 HD, borderless PiP, real widget_set_opacity, and OEM Day/Night subtype 25. */
+    public boolean supportsHdStream() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return major > 3 || (major == 3 && minor >= 7);
+    }
+
+    /** Live OEM cluster Day/Night state reported by v3.7+ subtype 25 (0=unknown, 1=night Bg_1, 2=day Bg_2). */
+    private volatile int oemTheme = 0;
+    public int getOemTheme() { return oemTheme; }
+    public String oemThemeLabel() {
+        int t = oemTheme;
+        if (t == 1) return "夜间(Bg_1)";
+        if (t == 2) return "白天(Bg_2)";
+        return "未知";
     }
 
     // ------------------------------------------------------------ health / ack accessors
@@ -678,12 +699,14 @@ public final class ReverseChannel {
                         int full = (major << 16) | minor;
                         if (full != fwVersion) {
                             fwVersion = full;
-                            String cap = supportsSafeBitmap()
+                            String cap = supportsHdStream()
+                                    ? " (v3.7 C引擎·640×352高清无黑边·硬件日夜同步·真实透明)"
+                                    : supportsSafeBitmap()
                                     ? " (v3.6 C引擎·graphic_buffer安全锁·RGBA8888·可靠UDP+ACK)"
                                     : supportsVideoAck()
-                                    ? " (v3.4旧版·请升级v3.6修复投屏显存崩溃)"
+                                    ? " (v3.4旧版·请升级v3.7修复投屏显存崩溃)"
                                     : supportsV3()
-                                    ? " (v3.x旧版·请升级v3.6修复投屏显存崩溃)"
+                                    ? " (v3.x旧版·请升级v3.7修复投屏显存崩溃)"
                                     : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
                             AppLog.log(appCtx, "REV", "仪表固件版本: " + firmwareVersionLabel() + cap);
                         }
@@ -708,6 +731,23 @@ public final class ReverseChannel {
                     Listener pl = primaryListener;
                     if (pl != null) pl.onVideoAck(fid, status);
                     for (Listener l : listeners) l.onVideoAck(fid, status);
+                }
+                break;
+            }
+            case 25: {
+                if (plen >= 4) {
+                    int val = (data[off] & 0xFF) | ((data[off + 1] & 0xFF) << 8)
+                            | ((data[off + 2] & 0xFF) << 16) | ((data[off + 3] & 0xFF) << 24);
+                    if (val == 1 || val == 2) {
+                        int prev = oemTheme;
+                        oemTheme = val;
+                        if (prev != val) {
+                            AppLog.log(appCtx, "REV", "仪表原生日夜状态变化: " + oemThemeLabel());
+                        }
+                        Listener pl = primaryListener;
+                        if (pl != null) pl.onOemThemeChanged(val);
+                        for (Listener l : listeners) l.onOemThemeChanged(val);
+                    }
                 }
                 break;
             }

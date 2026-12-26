@@ -318,17 +318,21 @@ public final class UiStyle {
             }
         } else if (PRESET_LYRIC_CINEMA.equals(preset)) {
             switch (id) {
-                case Protocol.ID_NAV_CARD:   return new int[]{432, 90, 416, 52};
-                case Protocol.ID_NAV_BG:     return new int[]{0, 0, 416, 52};
-                case Protocol.ID_NAV_ICON:   return new int[]{16, 8, 36, 36};
-                case Protocol.ID_NAV_TURN:   return new int[]{62, 8, 96, 36};
-                case Protocol.ID_NAV_ROAD:   return new int[]{162, 10, 152, 32};
-                case Protocol.ID_NAV_REMAIN: return new int[]{316, 14, 88, 24};
-                case Protocol.ID_NAV_ETA:    return new int[]{316, 14, 1, 1};
-                case Protocol.ID_LYRIC_BOX:  return new int[]{350, 154, 580, 152};
-                case Protocol.ID_LYRIC1:     return new int[]{10, 8, 560, 30};
-                case Protocol.ID_LYRIC2:     return new int[]{4, 46, 572, 56};
-                case Protocol.ID_LYRIC3:     return new int[]{10, 110, 560, 30};
+                case Protocol.ID_NAV_CARD:    return new int[]{432, 86, 416, 48};
+                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 416, 48};
+                case Protocol.ID_NAV_ICON:    return new int[]{16, 6, 36, 36};
+                case Protocol.ID_NAV_TURN:    return new int[]{62, 6, 96, 36};
+                case Protocol.ID_NAV_ROAD:    return new int[]{162, 8, 152, 32};
+                case Protocol.ID_NAV_REMAIN:  return new int[]{316, 12, 88, 24};
+                case Protocol.ID_NAV_ETA:     return new int[]{316, 12, 1, 1};
+                case Protocol.ID_LYRIC_BOX:   return new int[]{340, 122, 600, 198};
+                case Protocol.ID_ALBUM_ART:   return new int[]{156, 2, 48, 48};
+                case Protocol.ID_ALBUM_FRAME: return new int[]{156, 2, 48, 48};
+                case Protocol.ID_SONG_TITLE:  return new int[]{214, 2, 286, 26};
+                case Protocol.ID_SONG_ARTIST: return new int[]{214, 28, 286, 20};
+                case Protocol.ID_LYRIC1:      return new int[]{10, 58, 580, 30};
+                case Protocol.ID_LYRIC2:      return new int[]{4, 92, 592, 54};
+                case Protocol.ID_LYRIC3:      return new int[]{10, 150, 580, 30};
             }
         } else if (PRESET_LEFT_COCKPIT.equals(preset)) {
             switch (id) {
@@ -349,7 +353,7 @@ public final class UiStyle {
                 case Protocol.ID_LYRIC3:       return new int[]{10, 124, 500, 24};
             }
         } else if (PRESET_FUSION_PRO.equals(preset)) {
-            // Reference-inspired All-in-One: Left Album+Song+Big Lyrics + Center Feathered Map + Floating Nav HUD + Clean Bare Speed!
+            // Reference-inspired All-in-One: Left Album+Song+Big Lyrics + Center Borderless Map + Floating Nav HUD + Clean Bare Speed!
             switch (id) {
                 case Protocol.ID_NAV_CARD:     return new int[]{398, 102, 284, 68};
                 case Protocol.ID_NAV_BG:       return new int[]{0, 0, 284, 68};
@@ -363,9 +367,9 @@ public final class UiStyle {
                 case Protocol.ID_ALBUM_FRAME:  return new int[]{6, 4, 78, 78};
                 case Protocol.ID_SONG_TITLE:   return new int[]{96, 12, 250, 32};
                 case Protocol.ID_SONG_ARTIST:  return new int[]{96, 48, 250, 24};
-                case Protocol.ID_LYRIC1:       return new int[]{6, 98, 342, 28};
-                case Protocol.ID_LYRIC2:       return new int[]{6, 132, 342, 42};
-                case Protocol.ID_LYRIC3:       return new int[]{6, 180, 342, 28};
+                case Protocol.ID_LYRIC1:       return new int[]{6, 94, 342, 28};
+                case Protocol.ID_LYRIC2:       return new int[]{6, 128, 342, 44};
+                case Protocol.ID_LYRIC3:       return new int[]{6, 178, 342, 28};
             }
         }
         return defaultGeometry(id);
@@ -385,7 +389,8 @@ public final class UiStyle {
         };
         for (int id : ids) {
             if (!geometryIsDefault(ctx, id)) continue;
-            int[] g = presetGeometry(preset, id);
+            int[] g = autoGeometry(ctx, id);
+            if (g == null) g = presetGeometry(preset, id);
             f.add(Protocol.setGeometry(id, g[0], g[1], g[2], g[3]));
         }
         return f;
@@ -435,56 +440,68 @@ public final class UiStyle {
         }
     }
 
-    private static int[] autoLyricGeometry(Context ctx, int id) {
-        String preset = currentPreset(ctx);
-        boolean albumOn = showAlbum(ctx) && !PRESET_LYRIC_CINEMA.equals(preset);
-        if (albumOn && (PRESET_FUSION_PRO.equals(preset) || PRESET_SKY_BALANCED.equals(preset))) {
-            switch (id) {
-                case Protocol.ID_LYRIC_BOX:
-                case Protocol.ID_ALBUM_ART:
-                case Protocol.ID_ALBUM_FRAME:
-                case Protocol.ID_SONG_TITLE:
-                case Protocol.ID_SONG_ARTIST:
-                case Protocol.ID_LYRIC1:
-                case Protocol.ID_LYRIC2:
-                case Protocol.ID_LYRIC3:
-                case Protocol.ID_LYRIC4:
-                case Protocol.ID_LYRIC5:
-                    return presetGeometry(preset, id);
-                default:
-                    return null;
-            }
-        }
+    /**
+     * Pure non-overlapping lyric box geometry solver (host-testable!).
+     * Guarantees album cover + title + artist NEVER overlap LYRIC1..5 in ANY preset or font size.
+     */
+    public static int[] computeLyricLayout(String preset, boolean albumOn,
+                                           int curFont, int sideFont, int farFont,
+                                           boolean five, int[] boxPref, int id) {
         int[] baseBox = presetGeometry(preset, Protocol.ID_LYRIC_BOX);
-        int cur = lyricFont(ctx), side = lyricSideFont(ctx), far = lyricFarFont(ctx);
-        int hCur = Math.max(36, (int) Math.ceil(cur * 1.45));
-        int hSide = Math.max(22, (int) Math.ceil(side * 1.50));
-        int hFar = Math.max(20, (int) Math.ceil(far * 1.50));
-        boolean five = lyricLines(ctx) == 5;
+        int boxX = boxPref != null ? boxPref[0] : baseBox[0];
+        int boxY = boxPref != null ? boxPref[1] : baseBox[1];
+        int boxW = boxPref != null ? boxPref[2] : baseBox[2];
+        int baseH = boxPref != null ? boxPref[3] : baseBox[3];
+
+        boolean fusion = PRESET_FUSION_PRO.equals(preset);
+        int headerH = 0;
+        if (albumOn) {
+            int[] alb = presetGeometry(preset, Protocol.ID_ALBUM_ART);
+            headerH = alb[1] + alb[3] + (fusion ? 10 : 8);
+        }
+
+        if (id == Protocol.ID_ALBUM_ART || id == Protocol.ID_ALBUM_FRAME
+                || id == Protocol.ID_SONG_TITLE || id == Protocol.ID_SONG_ARTIST) {
+            return presetGeometry(preset, id);
+        }
+
+        int hCur = Math.max(36, (int) Math.ceil(curFont * 1.42));
+        int hSide = Math.max(22, (int) Math.ceil(sideFont * 1.45));
+        int hFar = Math.max(20, (int) Math.ceil(farFont * 1.45));
         int gap = 4;
         int contentH = five
                 ? hFar + gap + hSide + gap + hCur + gap + hSide + gap + hFar
                 : hSide + gap + hCur + gap + hSide;
-        int[] boxPref = rawPrefGeometry(ctx, Protocol.ID_LYRIC_BOX);
-        int boxW = boxPref != null ? boxPref[2] : baseBox[2];
-        int boxH = boxPref != null ? boxPref[3] : Math.max(baseBox[3], contentH + 8);
-        int top = Math.max(0, (boxH - contentH) / 2);
+        int minBoxH = headerH + contentH + 6;
+        int boxH = Math.max(baseH, minBoxH);
+        int availH = Math.max(contentH, boxH - headerH);
+        int top = headerH + Math.max(0, (availH - contentH) / 2);
 
         int y4 = five ? top : 0;
         int y1 = five ? (y4 + hFar + gap) : top;
         int y2 = y1 + hSide + gap;
         int y3 = y2 + hCur + gap;
         int y5 = five ? (y3 + hSide + gap) : 0;
+        int padX = fusion ? 6 : 10;
+        int curPadX = fusion ? 6 : 4;
 
         switch (id) {
-            case Protocol.ID_LYRIC_BOX: return new int[]{baseBox[0], baseBox[1], boxW, boxH};
-            case Protocol.ID_LYRIC4:    return new int[]{10, y4, boxW - 20, hFar};
-            case Protocol.ID_LYRIC1:    return new int[]{10, y1, boxW - 20, hSide};
-            case Protocol.ID_LYRIC2:    return new int[]{4, y2, boxW - 8, hCur};
-            case Protocol.ID_LYRIC3:    return new int[]{10, y3, boxW - 20, hSide};
-            case Protocol.ID_LYRIC5:    return new int[]{10, y5, boxW - 20, hFar};
+            case Protocol.ID_LYRIC_BOX: return new int[]{boxX, boxY, boxW, boxH};
+            case Protocol.ID_LYRIC4:    return new int[]{padX, y4, Math.max(40, boxW - padX * 2), hFar};
+            case Protocol.ID_LYRIC1:    return new int[]{padX, y1, Math.max(40, boxW - padX * 2), hSide};
+            case Protocol.ID_LYRIC2:    return new int[]{curPadX, y2, Math.max(40, boxW - curPadX * 2), hCur};
+            case Protocol.ID_LYRIC3:    return new int[]{padX, y3, Math.max(40, boxW - padX * 2), hSide};
+            case Protocol.ID_LYRIC5:    return new int[]{padX, y5, Math.max(40, boxW - padX * 2), hFar};
             default: return null;
         }
+    }
+
+    private static int[] autoLyricGeometry(Context ctx, int id) {
+        String preset = currentPreset(ctx);
+        boolean albumOn = showAlbum(ctx);
+        int[] boxPref = rawPrefGeometry(ctx, Protocol.ID_LYRIC_BOX);
+        return computeLyricLayout(preset, albumOn, lyricFont(ctx), lyricSideFont(ctx),
+                lyricFarFont(ctx), lyricLines(ctx) == 5, boxPref, id);
     }
 
     private static int[] autoNavGeometry(Context ctx, int id) {
@@ -585,7 +602,9 @@ public final class UiStyle {
         List<byte[]> f = new ArrayList<>();
         if (!supportsAutoLayout()) return f;
         int[] ids = lyric
-                ? new int[]{Protocol.ID_LYRIC_BOX, Protocol.ID_LYRIC1, Protocol.ID_LYRIC2,
+                ? new int[]{Protocol.ID_LYRIC_BOX, Protocol.ID_ALBUM_ART, Protocol.ID_ALBUM_FRAME,
+                            Protocol.ID_SONG_TITLE, Protocol.ID_SONG_ARTIST,
+                            Protocol.ID_LYRIC1, Protocol.ID_LYRIC2,
                             Protocol.ID_LYRIC3, Protocol.ID_LYRIC4, Protocol.ID_LYRIC5}
                 : new int[]{Protocol.ID_NAV_CARD, Protocol.ID_NAV_BG, Protocol.ID_NAV_ICON,
                             Protocol.ID_NAV_TURN, Protocol.ID_NAV_ROAD, Protocol.ID_NAV_REMAIN,

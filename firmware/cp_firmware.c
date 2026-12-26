@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500306U /* 'CP' + v3.6 (graphic_buffer_t lock/unlock fix + RGBA8888 + UDP ACK/CRC32) */
+#define CP_FW_VER           0x43500307U /* 'CP' + v3.7 (HD 640x352 stream, borderless PiP, OEM Day/Night sub 25, real opacity) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -40,7 +40,7 @@
 #define CP_DEF_UDP_PORT     10005U
 
 #define CP_INIT_DELAY_MS    1500U
-#define CP_RCV_TMO_MS       200U        /* Fast 200ms poll for prompt ACK/NACK flush; heartbeat every 15 timeouts (3s) */
+#define CP_RCV_TMO_MS       200U        /* Fast 200ms poll for prompt ACK/NACK & theme flush; heartbeat every 15 ticks (3s) */
 #define CP_HB_IDLE_TICKS    15U
 #define CP_SND_TMO_MS       3000U
 #define CP_BACKOFF_MIN      500U
@@ -56,10 +56,12 @@
 #define CP_ALBUM_H          96U
 #define CP_MAX_RAW_W        1280U
 #define CP_MAX_RAW_H        480U
-#define CP_PIP_X            392
-#define CP_PIP_Y            96
-#define CP_PIP_W            480
-#define CP_PIP_H            320
+#define CP_STRM_BM_W        640U        /* Exact 1.818 aspect (matches 2325x1280 head unit) & 20x11 32px tiles */
+#define CP_STRM_BM_H        352U
+#define CP_PIP_X            368         /* Golden borderless center PiP: 544x300 (1.813:1), 0 overlap */
+#define CP_PIP_Y            108
+#define CP_PIP_W            544
+#define CP_PIP_H            300
 
 #define CP_BITMAP_FMT_RGBA8888 1U       /* Matches OEM nvgUpdateImage hardcoded VG_sABGR_8888 (193) */
 #define CP_STREAM_FMT_RAW   5U
@@ -74,6 +76,7 @@
 extern void *host_find_widget(const char *name);
 extern void  host_widget_set_text(void *w, const char *utf8);
 extern void  host_widget_set_visible(void *w, int vis);
+extern void  host_widget_set_opacity(void *w, uint8_t opacity);
 extern void  host_widget_set_style(void *w, const char *key, const char *val);
 extern void  host_image_set(void *w, const char *name);
 extern void  host_widget_invalidate(void *w);
@@ -83,6 +86,7 @@ extern void  host_bitmap_unlock(void *bm);
 extern void *host_image_mgr_get(void);
 extern void  host_image_mgr_add(void *m, const char *name, void *bm);
 extern void  host_bitmap_mark_dirty(void *bm, const char *name);
+extern uint32_t host_read_oem_theme(void);
 extern void *host_malloc(uint32_t sz);
 extern void  host_free(void *p);
 #define BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
@@ -105,6 +109,7 @@ typedef void *(*fn_look_b_t)(void *a);
 typedef void *(*fn_widget_find_t)(void *win, const char *name, int recursive);
 typedef int   (*fn_w_settext_t)(void *w, const char *utf8);
 typedef int   (*fn_w_setvis_t)(void *w, int vis);
+typedef int   (*fn_w_setopac_t)(void *w, uint8_t opacity);
 typedef int   (*fn_w_setstyle_t)(void *w, const char *key, const char *val);
 typedef int   (*fn_img_set_t)(void *w, const char *name);
 typedef int   (*fn_w_inval_t)(void *w);
@@ -137,6 +142,7 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_WIDGET_FIND ((fn_widget_find_t)0x20150e50U)
 #define OEM_W_SETTEXT   ((fn_w_settext_t)0x2014f32cU)
 #define OEM_W_SETVIS    ((fn_w_setvis_t)0x2015108cU)
+#define OEM_W_SETOPACITY ((fn_w_setopac_t)0x2015039cU) /* Verified in app.asm: widget_set_opacity(w, u8) */
 #define OEM_W_SETSTYLE  ((fn_w_setstyle_t)0x20159cd4U)
 #define OEM_IMG_SET     ((fn_img_set_t)0x201b429cU)
 #define OEM_W_INVAL     ((fn_w_inval_t)0x20157358U)
@@ -147,6 +153,8 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_MGR_ADD     ((fn_mgr_add_t)0x200aa2ccU)
 #define OEM_DARRAY_FIND ((fn_darray_find_t)0x20113f48U)
 #define CP_CMP_BY_BUF   0x200aa024U /* Verified @ 0x200aabb4 inside image_manager_update_specific */
+/* Verified @ 0x201898e0 & 0x2019ca60: (*(u8 *)(0x2207df78 + 0x68) & 0x3F) == 1 -> Night (Bg_1), else Day (Bg_2) */
+#define OEM_DAY_NIGHT_ADDR 0x2207dfe0U
 
 #define OEM_XTASKCREATE ((fn_xtask_create_t)0x20051d98U)
 #define OEM_VTASKDELAY  ((fn_vtask_delay_t)0x200521b8U)
@@ -414,6 +422,11 @@ typedef struct {
     volatile uint32_t vid_ack_word;
     uint8_t  vid_ack_frame[24];
 
+    /* Live OEM Day/Night state (subtype 25): 0=uninitialized, 1=night (Bg_1), 2=day (Bg_2) */
+    volatile uint32_t oem_theme_val;
+    volatile uint32_t oem_theme_pending;
+    uint8_t  oem_theme_frame[24];
+
     /* SPSC queues (producer -> AWTK main thread) */
     spsc_q_t ctrl_q;
     spsc_q_t leg_q;
@@ -455,8 +468,9 @@ typedef struct {
     void    *wcache[CP_MAX_WIDGETS];
     uint32_t dyn_alloc_mask;
     char     dyn_names[8][24];
-    void    *stream_bm_pip;            /* Single shared 480x320 RGB565 GPU bitmap (307 KB) for PiP & Fullscreen */
+    void    *stream_bm_pip;            /* Single shared 640x352 RGBA8888 GPU bitmap (901 KB) for PiP & Fullscreen */
     volatile uint32_t stream_mode;     /* 0=off, 1=PiP, 2=fullscreen */
+    uint32_t last_ui_oem_theme;        /* UI-thread cached OEM theme (1=night, 2=day) */
     jdec_ctx_t jdec;
     uint8_t  ui_scratch[512];
     uint8_t  ui_msg_buf[2048];
@@ -518,6 +532,23 @@ static inline void ui_set_vis(void *w, int v) {
     host_widget_set_visible(w, v);
 #else
     OEM_W_SETVIS(w, v);
+#endif
+}
+
+static inline void ui_set_opacity(void *w, uint8_t v) {
+#ifdef HOST_TEST
+    host_widget_set_opacity(w, v);
+#else
+    OEM_W_SETOPACITY(w, v);
+#endif
+}
+
+static inline uint32_t ui_read_oem_theme(void) {
+#ifdef HOST_TEST
+    return host_read_oem_theme();
+#else
+    uint8_t t = (*(const volatile uint8_t *)OEM_DAY_NIGHT_ADDR) & 0x3FU;
+    return (t == 1U) ? 1U : 2U; /* 1=Night (Bg_1 / white text), 2=Day (Bg_2 / black text) */
 #endif
 }
 
@@ -684,16 +715,16 @@ static void ui_mark_bitmap_dirty(void *bm, const char *name) {
 }
 
 static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *out_h) {
-    /* Always share ONE single 480x320 RGBA8888 GPU texture (614 KB, exact match for OEM nvgUpdateImage!)
+    /* Single shared 640x352 RGBA8888 GPU texture (901 KB, exact 1.818 aspect & VG_sABGR_8888!)
      * for BOTH PiP and Fullscreen. AWTK GPU draw_type="scale" scales it smoothly with zero extra heap.
      * Note: graphic_buffer_default_create (0x20113754) already zeros the aligned pixel buffer on creation! */
     if (!st->stream_bm_pip) {
 #ifdef HOST_TEST
-        void *bm = host_bitmap_create_ex(CP_PIP_W, CP_PIP_H, CP_PIP_W * 4U, CP_BITMAP_FMT_RGBA8888);
+        void *bm = host_bitmap_create_ex(CP_STRM_BM_W, CP_STRM_BM_H, CP_STRM_BM_W * 4U, CP_BITMAP_FMT_RGBA8888);
         void *mgr = host_image_mgr_get();
         if (bm && mgr) host_image_mgr_add(mgr, "STRM", bm);
 #else
-        void *bm = OEM_BM_CREATE(CP_PIP_W, CP_PIP_H, CP_PIP_W * 4U, CP_BITMAP_FMT_RGBA8888);
+        void *bm = OEM_BM_CREATE(CP_STRM_BM_W, CP_STRM_BM_H, CP_STRM_BM_W * 4U, CP_BITMAP_FMT_RGBA8888);
         if (bm) {
             /* Mark should_free_data=0 so image_manager eviction can never double-free our persistent buffer */
             *(uint8_t *)((uint8_t *)bm + 0x2c) = 0U;
@@ -705,8 +736,8 @@ static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *
             st->stream_bm_pip = bm;
         }
     }
-    if (out_w) *out_w = CP_PIP_W;
-    if (out_h) *out_h = CP_PIP_H;
+    if (out_w) *out_w = CP_STRM_BM_W;
+    if (out_h) *out_h = CP_STRM_BM_H;
     return st->stream_bm_pip;
 }
 
@@ -866,38 +897,28 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
         return (void *)0;
     }
 
-    if (sub == 15U) { /* setOpacity [id][u8 0..255] */
+    if (sub == 15U) { /* setOpacity [id][u8 0..255] -> real AWTK widget->opacity (+0x34) */
         if (len < 2U) return (void *)0;
         void *w = ui_find_widget(st, p[0]);
         if (!w) return (void *)0;
-        uint32_t v = p[1];
-        char num[4];
-        uint32_t pos = 0;
-        uint32_t h = 0, t = 0;
-        while (v >= 100U) { v -= 100U; h++; }
-        while (v >= 10U)  { v -= 10U;  t++; }
-        if (h > 0U) { num[pos++] = (char)('0' + h); num[pos++] = (char)('0' + t); }
-        else if (t > 0U) { num[pos++] = (char)('0' + t); }
-        num[pos++] = (char)('0' + v);
-        num[pos] = '\0';
-        ui_set_style(w, "opacity", num);
+        ui_set_opacity(w, p[1]);
         if (!defer_inval) ui_inval(w);
         return w;
     }
 
-    if (sub == 21U) { /* stream surface control: 0=off, 1=PiP Fusion, 2=Fullscreen */
+    if (sub == 21U) { /* stream surface control: 0=off, 1=Borderless PiP, 2=Fullscreen */
         if (len < 1U) return (void *)0;
         uint8_t mode = p[0];
         cp_store_rel(&st->stream_mode, (uint32_t)mode);
         if (mode == 0U) cp_store_rel(&st->udp_reset_req, 1U);
         void *sw = ui_find_widget(st, 24U);
-        void *mw = ui_find_widget(st, 26U); /* custom_map_mask */
+        void *mw = ui_find_widget(st, 26U); /* custom_map_mask (always hidden: no black border!) */
         void *lb = ui_find_widget(st, 12U); /* custom_lyric_box */
         void *nc = ui_find_widget(st, 9U);  /* custom_nav_card */
         if (!sw) return (void *)0;
+        if (mw) { ui_set_vis(mw, 0); ui_inval(mw); }
         if (mode == 0U) {
             ui_set_vis(sw, 0);
-            if (mw) { ui_set_vis(mw, 0); ui_inval(mw); }
             ui_inval(sw);
         } else {
             /* Optional explicit rect: [mode][i16 x][i16 y][i16 w][i16 h] */
@@ -905,7 +926,7 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
             if (len >= 9U) {
                 cp_memcpy(rect_buf, p + 1U, 8U);
             } else if (mode == 1U) {
-                /* Center PiP Fusion: keeps speed, gear, battery, warnings & left nav card visible! */
+                /* Borderless Golden Center PiP: keeps speed, gear, battery, warnings & left info visible! */
                 int16_t rx = CP_PIP_X, ry = CP_PIP_Y, rw = CP_PIP_W, rh = CP_PIP_H;
                 rect_buf[0] = (uint8_t)(rx & 0xFF); rect_buf[1] = (uint8_t)(rx >> 8);
                 rect_buf[2] = (uint8_t)(ry & 0xFF); rect_buf[3] = (uint8_t)(ry >> 8);
@@ -924,12 +945,10 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
             ui_set_img(sw, "STRM");
             ui_set_vis(sw, 1);
             if (mode == 1U) {
-                if (mw) { ui_set_vis(mw, 1); ui_inval(mw); }
                 /* Only hide lyrics when lyrics overlap center stage (x >= 320);
                  * in Fusion Pro mode lyrics live on left wing (x < 320) and stay visible! */
                 if (lb && ((int32_t *)lb)[0] >= 320) { ui_set_vis(lb, 0); ui_inval(lb); }
             } else {
-                if (mw) { ui_set_vis(mw, 0); ui_inval(mw); }
                 if (lb) { ui_set_vis(lb, 0); ui_inval(lb); }
                 if (nc) { ui_set_vis(nc, 0); ui_inval(nc); }
             }
@@ -1044,6 +1063,16 @@ void cp_ui_tick(void) {
         cp_vid_slot_t *slot = st->vid_slot[vt & 1U];
         if (slot) ui_process_video(st, slot->fmt, slot->frame_id, slot->data, slot->len);
         cp_store_rel(&st->vid_tail, vt + 1U);
+    }
+
+    /* 5. Poll OEM cluster hardware Day/Night state (0x2207dfe0 & 0x3F: 1=Night Bg_1, else Day Bg_2) */
+    {
+        uint32_t cur_theme = ui_read_oem_theme();
+        if (cur_theme != 0U && cur_theme != st->last_ui_oem_theme) {
+            st->last_ui_oem_theme = cur_theme;
+            cp_store_rel(&st->oem_theme_val, cur_theme);
+            cp_store_rel(&st->oem_theme_pending, 1U);
+        }
     }
 }
 
@@ -1420,12 +1449,23 @@ static void cp_rev_task(void *param) {
             st->tcp_rx_fill = 0;
             st->backoff_ms = CP_BACKOFF_MIN;
             st->idle_ticks = 0;
-            /* Immediate heartbeat announcing v3.0 */
+            /* Immediate heartbeat announcing v3.7 */
             cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
             if (OEM_FRT_SEND(s, st->hb_frame, 24U, 0U) < 1) {
                 OEM_FRT_CLOSE(s);
                 st->tcp_sock = (void *)0;
                 continue;
+            }
+            /* Immediately push current OEM Day/Night state on connect so Follow-Car syncs at T=0 */
+            uint32_t init_theme = cp_load_acq(&st->oem_theme_val);
+            if (init_theme != 0U) {
+                cp_store_rel(&st->oem_theme_pending, 0U);
+                cp_mkframe24(st->oem_theme_frame, 25U, init_theme);
+                if (OEM_FRT_SEND(s, st->oem_theme_frame, 24U, 0U) < 1) {
+                    OEM_FRT_CLOSE(s);
+                    st->tcp_sock = (void *)0;
+                    continue;
+                }
             }
         }
 
@@ -1438,6 +1478,22 @@ static void cp_rev_task(void *param) {
                 st->tcp_rx_fill = 0;
                 OEM_VTASKDELAY(CP_BACKOFF_MIN);
                 continue;
+            }
+        }
+
+        /* Flush pending OEM Day/Night state change (subtype 25) back to head unit */
+        if (cp_load_acq(&st->oem_theme_pending)) {
+            uint32_t th = cp_load_acq(&st->oem_theme_val);
+            cp_store_rel(&st->oem_theme_pending, 0U);
+            if (th != 0U) {
+                cp_mkframe24(st->oem_theme_frame, 25U, th);
+                if (OEM_FRT_SEND(st->tcp_sock, st->oem_theme_frame, 24U, 0U) < 1) {
+                    OEM_FRT_CLOSE(st->tcp_sock);
+                    st->tcp_sock = (void *)0;
+                    st->tcp_rx_fill = 0;
+                    OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                    continue;
+                }
             }
         }
 
