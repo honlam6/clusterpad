@@ -89,6 +89,7 @@ public final class PermissionAutoGrant {
         return "pm grant com.clusterpad android.permission.WRITE_SECURE_SETTINGS 2>/dev/null; "
                 + "pm grant com.clusterpad android.permission.READ_EXTERNAL_STORAGE 2>/dev/null; "
                 + "pm grant com.clusterpad android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null; "
+                + "pm grant com.clusterpad android.car.permission.CAR_SPEED 2>/dev/null; "
                 + "appops set com.clusterpad SYSTEM_ALERT_WINDOW allow 2>/dev/null; "
                 + "appops set com.clusterpad PROJECT_MEDIA allow 2>/dev/null; "
                 + "dumpsys deviceidle whitelist +com.clusterpad 2>/dev/null; "
@@ -215,7 +216,7 @@ public final class PermissionAutoGrant {
                 boolean missingAcc = !isAccessibilityGranted(app);
                 boolean missingStorage = !isStorageGranted(app);
                 boolean missingSecure = !isWriteSecureGranted(app);
-                if (!missingNl && !missingAcc && !missingStorage) {
+                if (!missingNl && !missingAcc && !missingStorage && !missingSecure) {
                     if (!NavNotificationService.isListenerConnected()) {
                         try {
                             NotificationListenerService.requestRebind(
@@ -253,8 +254,8 @@ public final class PermissionAutoGrant {
                 }
 
                 // Tier 3: Fixed loopback ADB (127.0.0.1:service.adb.tcp.port / 5555 / 5557 / 5556 / 5558)
-                AppLog.log(app, "PERM", "权限缺失(nl=" + !missingNl + " acc=" + !missingAcc
-                        + " sec=" + !missingSecure + ")，尝试本地 ADB 暴力授权");
+                AppLog.log(app, "PERM", "权限状态(missing: nl=" + missingNl + " acc=" + missingAcc
+                        + " storage=" + missingStorage + " sec=" + missingSecure + ")，尝试本地 ADB 暴力授权");
                 String out = LocalAdb.shell(app, sh);
                 AppLog.log(app, "PERM", "本地 ADB 授权结果(" + LocalAdb.getLastDetail() + "): "
                         + (out == null ? "失败" : out.trim()));

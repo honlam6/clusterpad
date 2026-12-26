@@ -1,54 +1,128 @@
-import os, struct, sys, capstone
+#!/usr/bin/env python3
+"""Strict verifier for both full (update_final.bin) and recovery (update_recovery.bin) stubs.
+Validates exact symbol targets from firmware/build/stub_symbols.json and disassembles all branches.
+"""
+import json
+import os
+import struct
+import sys
+import capstone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BIN = os.path.join(HERE, "..", "firmware", "update_final.bin")
+FW_DIR = os.path.normpath(os.path.join(HERE, "..", "firmware"))
+FULL_BIN = os.path.join(FW_DIR, "update_final.bin")
+REC_BIN = os.path.join(FW_DIR, "update_recovery.bin")
+SYM_JSON = os.path.join(FW_DIR, "build", "stub_symbols.json")
+
 BASE = 0x1FFC0000
 STUB_OFF = 0x2C9700
 STUB_VA = 0x20289700
-STUB_SCAN = 0x10000  # 64 KB scan window matching SafetyGuard v3.0
+STUB_SCAN = 0x10000
 
-blob = open(BIN, "rb").read()
-app_off, app_size = struct.unpack_from("<II", blob, 0x1C)
-print("app_off=0x%x app_size=0x%x end=0x%x" % (app_off, app_size, app_off + app_size))
-for name, va in [("HOOK1(cmd114)", 0x2008EC80), ("HOOK2(sched)", 0x200524CC), ("HOOK3(awtk_step)", 0x201B34A8)]:
-    word = struct.unpack_from("<I", blob, va - BASE)[0]
+HOOK1_VA = 0x2008EC80
+HOOK2_VA = 0x200524CC
+HOOK3_VA = 0x201B34A8
+HOOK2_STOCK = 0xE5850000
+HOOK3_STOCK = 0xEBFC04CD
+
+# Verified OEM target addresses used by cp_trampoline.s / cp_firmware.c
+ALLOWED_EXT = {
+    0x2008F7A0, 0x200524D0, 0x200B47E4,
+    0x2014CBF8, 0x2014D1E8, 0x20150E50, 0x2014F32C, 0x2015108C,
+    0x20159CD4, 0x201B429C, 0x20157358, 0x200A48CC, 0x200AA0E8,
+    0x200AA2CC, 0x20113F48, 0x20051D98, 0x200521B8, 0x200516C0,
+    0x20051898, 0x2004D0A0, 0x200B4B84, 0x200B52A0, 0x200B5E28,
+    0x200B60AC, 0x200B4F4C, 0x200B63B8, 0x200B548C, 0x200B5690,
+}
+
+
+def decode_branch(va, word):
     op = word >> 24
     imm24 = word & 0xFFFFFF
     if imm24 & 0x800000:
         imm24 -= 0x1000000
     target = (va + 8 + (imm24 << 2)) & 0xFFFFFFFF
-    print("  %-18s @ 0x%08x = 0x%08x (op=0x%02x -> 0x%08x)" % (name, va, word, op, target))
-    assert op in (0xEA, 0xEB), f"invalid hook opcode at {name}"
-    assert STUB_VA <= target < STUB_VA + STUB_SCAN, f"hook target out of stub: 0x{target:08x}"
+    return op, target
 
-stub = blob[STUB_OFF:STUB_OFF + STUB_SCAN]
-last = max(i for i, b in enumerate(stub) if b != 0xFF)
-stub = stub[:last + 1]
-assert app_off + app_size >= STUB_OFF + len(stub), "stub exceeds app partition"
-print("stub bytes: %d (0x%x)" % (len(stub), len(stub)))
 
-# Disassemble only the code portion (everything before .rodata; verify all B/BL targets)
-md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
-md.skipdata = True
-insns = list(md.disasm(stub, STUB_VA))
-print("decoded entries:", len(insns))
+def verify_full():
+    print("=== Verifying FULL firmware (update_final.bin) ===")
+    blob = open(FULL_BIN, "rb").read()
+    app_off, app_size = struct.unpack_from("<II", blob, 0x1C)
+    print(f"app_off=0x{app_off:x} app_size=0x{app_size:x} end=0x{app_off + app_size:x}")
 
-# Restrict branch target checks to code section (skip string/rodata table tail)
-# Look up where rodata begins by checking known string "custom_date" inside stub
-rodata_off = stub.find(b"custom_date")
-code_end_va = STUB_VA + (rodata_off if rodata_off > 0 else len(stub))
-print("code region: 0x%08x..0x%08x (%d bytes)" % (STUB_VA, code_end_va, code_end_va - STUB_VA))
+    syms = None
+    if os.path.exists(SYM_JSON):
+        syms = json.load(open(SYM_JSON, "r", encoding="utf-8"))["symbols"]
 
-bad = 0
-for i in insns:
-    if i.address >= code_end_va:
-        break
-    if i.mnemonic in ("bl", "b") and i.op_str.startswith("#0x"):
-        t = int(i.op_str[1:].split(",")[0], 16)
-        inside_stub = STUB_VA <= t < code_end_va
-        known_ext = (0x2004c000 <= t < 0x201c0000)
-        if not inside_stub and not known_ext:
-            print("SUSPECT branch 0x%08x -> 0x%08x (%s %s)" % (i.address, t, i.mnemonic, i.op_str))
-            bad += 1
-print("suspect branches:", bad)
-sys.exit(1 if bad else 0)
+    expected = [
+        ("HOOK1(cmd114)", HOOK1_VA, 0xEA, syms["hook114"] if syms else None),
+        ("HOOK2(sched)", HOOK2_VA, 0xEA, syms["rev_init"] if syms else None),
+        ("HOOK3(awtk_step)", HOOK3_VA, 0xEB, syms["awtk_step_hook"] if syms else None),
+    ]
+    for name, va, want_op, want_target in expected:
+        word = struct.unpack_from("<I", blob, va - BASE)[0]
+        op, target = decode_branch(va, word)
+        print(f"  {name:18s} @ 0x{va:08x} = 0x{word:08x} (op=0x{op:02x} -> 0x{target:08x})")
+        assert op == want_op, f"{name}: opcode 0x{op:02x} != 0x{want_op:02x}"
+        assert STUB_VA <= target < STUB_VA + STUB_SCAN, f"{name}: target out of stub: 0x{target:08x}"
+        if want_target is not None:
+            assert target == want_target, f"{name}: target 0x{target:08x} != exact symbol 0x{want_target:08x}"
+
+    stub = blob[STUB_OFF:STUB_OFF + STUB_SCAN]
+    last = max(i for i, b in enumerate(stub) if b != 0xFF)
+    stub = stub[:last + 1]
+    assert app_off + app_size >= STUB_OFF + len(stub), "stub exceeds app partition"
+    print(f"stub bytes: {len(stub)} (0x{len(stub):x})")
+
+    md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+    md.skipdata = True
+    insns = list(md.disasm(stub, STUB_VA))
+
+    # Use exact rodata boundary when available (fallback to string search)
+    rodata_off = stub.find(b"custom_date")
+    if syms and "JDEC_ZIGZAG" in syms:
+        rodata_off = min(rodata_off if rodata_off > 0 else len(stub), syms["JDEC_ZIGZAG"] - STUB_VA)
+    code_end_va = STUB_VA + (rodata_off if rodata_off > 0 else len(stub))
+    print(f"code region: 0x{STUB_VA:08x}..0x{code_end_va:08x} ({code_end_va - STUB_VA} bytes)")
+
+    bad = 0
+    for i in insns:
+        if i.address >= code_end_va:
+            break
+        if i.mnemonic in ("bl", "b") and i.op_str.startswith("#0x"):
+            t = int(i.op_str[1:].split(",")[0], 16)
+            inside_stub = STUB_VA <= t < code_end_va
+            if not inside_stub and t not in ALLOWED_EXT:
+                print(f"SUSPECT branch 0x{i.address:08x} -> 0x{t:08x} ({i.mnemonic} {i.op_str})")
+                bad += 1
+    print("full suspect branches:", bad)
+    return bad == 0
+
+
+def verify_recovery():
+    if not os.path.exists(REC_BIN):
+        print("SKIP recovery (update_recovery.bin not found)")
+        return True
+    print("=== Verifying RECOVERY firmware (update_recovery.bin) ===")
+    blob = open(REC_BIN, "rb").read()
+    app_off, app_size = struct.unpack_from("<II", blob, 0x1C)
+    w1 = struct.unpack_from("<I", blob, HOOK1_VA - BASE)[0]
+    w2 = struct.unpack_from("<I", blob, HOOK2_VA - BASE)[0]
+    w3 = struct.unpack_from("<I", blob, HOOK3_VA - BASE)[0]
+    op1, t1 = decode_branch(HOOK1_VA, w1)
+    print(f"  HOOK1 @ 0x{HOOK1_VA:08x} = 0x{w1:08x} -> 0x{t1:08x}")
+    print(f"  HOOK2 @ 0x{HOOK2_VA:08x} = 0x{w2:08x} (must be stock 0x{HOOK2_STOCK:08x})")
+    print(f"  HOOK3 @ 0x{HOOK3_VA:08x} = 0x{w3:08x} (must be stock 0x{HOOK3_STOCK:08x})")
+    assert op1 == 0xEA and t1 == STUB_VA, f"recovery HOOK1 invalid: 0x{w1:08x} -> 0x{t1:08x}"
+    assert w2 == HOOK2_STOCK, f"recovery HOOK2 mutated: 0x{w2:08x}"
+    assert w3 == HOOK3_STOCK, f"recovery HOOK3 mutated: 0x{w3:08x}"
+    assert app_off == 0x40000 and app_off + app_size <= 0x3C0000
+    print("recovery checks PASSED")
+    return True
+
+
+if __name__ == "__main__":
+    ok1 = verify_full()
+    ok2 = verify_recovery()
+    sys.exit(0 if (ok1 and ok2) else 1)

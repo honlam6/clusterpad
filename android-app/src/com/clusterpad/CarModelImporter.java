@@ -120,6 +120,14 @@ public final class CarModelImporter {
                 byte[] outPng;
                 String fastErr = dimsDiffer ? "尺寸不同" : ImagePipeline.validateRgbaPng(sf, want[0], want[1]);
                 if (fastErr == null) {
+                    // Verify pixels actually decode cleanly (catches malformed deflate/IDAT)
+                    Bitmap probe = ImagePipeline.decodeCanonical(sf);
+                    if (probe == null || probe.getWidth() != want[0] || probe.getHeight() != want[1]) {
+                        fastErr = "快速路径解码验证失败";
+                    }
+                    if (probe != null) probe.recycle();
+                }
+                if (fastErr == null) {
                     outPng = readFile(sf, MAX_ENTRY_BYTES);
                 } else {
                     if (dimsDiffer) r.resized++;

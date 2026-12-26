@@ -119,7 +119,8 @@ public class NavAccessibilityService extends AccessibilityService {
 
     private void scan(boolean force) {
         long now = SystemClock.elapsedRealtime();
-        if (!force && now - lastScanAt < 700) return;
+        long minInterval = force ? 1200L : 700L;
+        if (now - lastScanAt < minInterval) return;
         lastScanAt = now;
         SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
         if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
@@ -170,13 +171,17 @@ public class NavAccessibilityService extends AccessibilityService {
             try {
                 List<AccessibilityWindowInfo> wins = getWindows();
                 if (wins != null) {
-                    // Prefer the package that last emitted a nav event so split-screen maps
-                    // never get their texts mixed together.
-                    if (foregroundNavPkg != null) {
-                        foundAny = collectWindows(wins, foregroundNavPkg, out, seen);
-                    }
-                    if (!foundAny) {
-                        foundAny = collectWindows(wins, null, out, seen);
+                    try {
+                        if (foregroundNavPkg != null) {
+                            foundAny = collectWindows(wins, foregroundNavPkg, out, seen);
+                        }
+                        if (!foundAny) {
+                            foundAny = collectWindows(wins, null, out, seen);
+                        }
+                    } finally {
+                        for (AccessibilityWindowInfo w : wins) {
+                            if (w != null) try { w.recycle(); } catch (Throwable ignored) {}
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
@@ -233,24 +238,37 @@ public class NavAccessibilityService extends AccessibilityService {
         ArrayDeque<Object[]> stack = new ArrayDeque<>();
         stack.addLast(new Object[]{root, 0});
         int nodes = 0;
-        while (!stack.isEmpty() && nodes < maxNodes) {
-            Object[] pair = stack.removeLast();
-            AccessibilityNodeInfo n = (AccessibilityNodeInfo) pair[0];
-            int depth = (Integer) pair[1];
-            nodes++;
-            addText(out, seen, n.getText());
-            addText(out, seen, n.getContentDescription());
-            if (depth < 16) {
-                int cc = n.getChildCount();
-                for (int i = cc - 1; i >= 0; i--) {
-                    try {
-                        AccessibilityNodeInfo c = n.getChild(i);
-                        if (c != null) stack.addLast(new Object[]{c, depth + 1});
-                    } catch (Throwable ignored) {}
+        try {
+            while (!stack.isEmpty() && nodes < maxNodes) {
+                Object[] pair = stack.removeLast();
+                AccessibilityNodeInfo n = (AccessibilityNodeInfo) pair[0];
+                int depth = (Integer) pair[1];
+                nodes++;
+                try {
+                    addText(out, seen, n.getText());
+                    addText(out, seen, n.getContentDescription());
+                    if (depth < 16) {
+                        int cc = n.getChildCount();
+                        for (int i = cc - 1; i >= 0; i--) {
+                            try {
+                                AccessibilityNodeInfo c = n.getChild(i);
+                                if (c != null) stack.addLast(new Object[]{c, depth + 1});
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                } finally {
+                    if (n != root) {
+                        try { n.recycle(); } catch (Throwable ignored) {}
+                    }
                 }
             }
-            if (n != root) {
-                try { n.recycle(); } catch (Throwable ignored) {}
+        } finally {
+            // Recycle any unvisited children still on the stack when maxNodes is hit!
+            while (!stack.isEmpty()) {
+                AccessibilityNodeInfo rem = (AccessibilityNodeInfo) stack.removeLast()[0];
+                if (rem != null && rem != root) {
+                    try { rem.recycle(); } catch (Throwable ignored) {}
+                }
             }
         }
     }

@@ -1,69 +1,120 @@
-name: Release
+name: CI & Release
 
 on:
   push:
+    branches: [ main ]
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.10)'
-        required: true
+        description: 'Release tag matching current commit (e.g. v3.3)'
+        required: false
         type: string
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  verify-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java 17 & Python
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Detect Android SDK and build APK
-        working-directory: android-app
+      - name: Install C / ARM / Python verification tools
         run: |
-          set -e
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang python3-capstone python3-pil
+
+      - name: Run C firmware host tests (ASan + UBSan + TSan)
+        run: |
+          set -euo pipefail
+          mkdir -p build/test_bin
+          clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+            firmware/test_firmware_host.c -o build/test_bin/test_asan
+          ./build/test_bin/test_asan
+          clang -O1 -g -Wall -Wextra -fsanitize=thread -fno-omit-frame-pointer -pthread \
+            firmware/test_firmware_host.c -o build/test_bin/test_tsan
+          ./build/test_bin/test_tsan
+
+      - name: Rebuild all firmware variants from source & verify hooks
+        run: |
+          set -euo pipefail
+          python3 firmware/build_dynamic.py --mode=all
+          python3 analysis/verify_stub.py
+
+      - name: Run pure-Java & Android module JVM tests
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK="$SDK" bash android-app/tests/run_tests.sh
+
+      - name: Build & verify APK
+        working-directory: android-app
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_STORE_PASS: ${{ secrets.RELEASE_STORE_PASS }}
+          RELEASE_KEY_PASS: ${{ secrets.RELEASE_KEY_PASS }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BT="$(ls -d "$SDK"/build-tools/35.* "$SDK"/build-tools/34.* "$SDK"/build-tools/33.* 2>/dev/null | sort -V | tail -n 1)"
           AJ="$(ls "$SDK"/platforms/android-34/android.jar "$SDK"/platforms/android-33/android.jar "$SDK"/platforms/android-35/android.jar 2>/dev/null | head -n 1)"
-          echo "SDK=$SDK"
-          echo "BT=$BT"
-          echo "AJ=$AJ"
           test -n "$BT" && test -n "$AJ"
-          SDK="$SDK" BT="$BT" AJ="$AJ" bash build_apk.sh
-          "$BT/apksigner" verify --verbose ClusterPad.apk | head -n 10
+          IS_RELEASE=false
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] || [ -n "${{ inputs.tag }}" ]; then
+            IS_RELEASE=true
+          fi
+          if [ "$IS_RELEASE" = "true" ]; then
+            if [ -z "${RELEASE_KEYSTORE_B64:-}" ]; then
+              echo "ERROR: Tag/Release builds REQUIRE RELEASE_KEYSTORE_B64 secret (never sign releases with public debug.keystore!)" >&2
+              exit 1
+            fi
+            TMP_KS="$(mktemp /tmp/cp_rel_XXXXXX.jks)"
+            trap 'rm -f "$TMP_KS"' EXIT
+            echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$TMP_KS"
+            chmod 600 "$TMP_KS"
+            BUILD_MODE=release RELEASE_KEYSTORE="$TMP_KS" SDK="$SDK" BT="$BT" AJ="$AJ" bash build_apk.sh
+          else
+            BUILD_MODE=debug SDK="$SDK" BT="$BT" AJ="$AJ" bash build_apk.sh
+          fi
 
-      - name: Stage release assets
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          set -e
-          mkdir -p dist
-          cp android-app/ClusterPad.apk "dist/ClusterPad-${TAG}-full.apk"
-          cp firmware/cluster_ICsystem_final.zip "dist/firmware-full-${TAG}.zip"
-          cp firmware/cluster_ICsystem_recovery.zip "dist/firmware-recovery-${TAG}.zip"
-          ls -lh dist
-          sha256sum dist/*
-
-      - name: Upload assets and publish release
+      - name: Stage & publish release assets (tags only)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          set -e
+          set -euo pipefail
+          # Guard against accidentally overwriting an existing tag pointing to a different commit
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "$TAG")"
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+              echo "ERROR: Tag $TAG points to $TAG_SHA, not HEAD $HEAD_SHA" >&2
+              exit 1
+            fi
+          fi
+          mkdir -p dist
+          cp android-app/ClusterPad.apk "dist/ClusterPad-${TAG}-full.apk"
+          cp firmware/cluster_ICsystem_final.zip "dist/firmware-full-${TAG}.zip"
+          cp firmware/cluster_ICsystem_recovery.zip "dist/firmware-recovery-${TAG}.zip"
+          cp firmware/cluster_ICsystem_assets.zip "dist/firmware-assets-${TAG}.zip"
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists (preserving author); uploading assets..."
             gh release upload "$TAG" dist/* --clobber
             gh release edit "$TAG" --draft=false --latest
           else
-            echo "Creating release $TAG..."
             gh release create "$TAG" dist/* --latest --generate-notes --title "$TAG"
           fi

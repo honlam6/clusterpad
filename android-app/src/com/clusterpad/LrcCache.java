@@ -66,7 +66,12 @@ public class LrcCache {
         synchronized (LOCK) {
             File d = dir(ctx);
             File f = new File(d, hash(key) + ".lrc");
-            File tmp = new File(d, f.getName() + ".tmp");
+            File tmp;
+            try {
+                tmp = AtomicFiles.createSiblingTemp(f, "lrc");
+            } catch (Exception e) {
+                return;
+            }
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(raw.getBytes(StandardCharsets.UTF_8));
                 out.getFD().sync();
@@ -75,11 +80,9 @@ public class LrcCache {
                 tmp.delete();
                 return;
             }
-            if (f.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
-            }
-            if (!tmp.renameTo(f)) {
+            try {
+                AtomicFiles.moveReplace(tmp, f);
+            } catch (Exception e) {
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
                 return;

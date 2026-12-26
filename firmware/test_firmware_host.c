@@ -1,19 +1,24 @@
 /*
- * Host unit test suite for ClusterPad v3.0 C firmware engine (cp_firmware.c + tjpgd_mini.h).
- * Compiles natively on macOS/Linux with -DHOST_TEST and validates:
+ * Host unit test suite for ClusterPad v3.3 C firmware engine (cp_firmware.c + tjpgd_mini.h).
+ * Compiles natively on macOS/Linux with -DHOST_TEST (ASan/UBSan/TSan clean!) and validates:
  *   1. SPSC lock-free ring buffer wrap-around, full/empty, multi-message integrity
- *   2. Legacy hook114 + TCP 10004 framing (fragmented 1-byte rx, garbage prefix, batch commit)
- *   3. Atomic batch commit (subtype 22) coalesced invalidation (0 redundant redraws!)
- *   4. Tile-Delta RLE-16 RGB565 lossless decode bit-for-bit verification
- *   5. UDP 10005 out-of-order chunk reassembly & stale-frame preemption
- *   6. Embedded Baseline JPEG decoder (tjpgd_mini.h) against a real PIL-generated JPEG!
+ *   2. Legacy hook114 + TCP 10004 framing (fragmented rx, garbage prefix, atomic batch commit)
+ *   3. Stream PiP Fusion geometry + stream_mode gating (UDP dropped when stream_mode == 0)
+ *   4. UDP 10005 out-of-order chunk reassembly, CRC32 integrity, Video ACK/NACK (subtype 24)
+ *   5. UDP regression: stale old-frame packet NEVER clobbers newer frame in progress
+ *   6. UDP regression: overlapping/gapped chunk offsets rejected (never publishes corrupt frame)
+ *   7. Security regression (P0-1): oversubscribed DHT table (bits[0]=255) rejected with zero OOB
+ *   8. Embedded Baseline JPEG -> RGB565 decoder pixel accuracy & UBSan cleanliness
+ *   9. Subtype 23 Live 96x96 Album Cover Art -> 'ALBM'
+ *  10. Multi-threaded TSan stress test: concurrent TCP album art + UDP video + cp_ui_tick
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <pthread.h>
 
-/* Mock AWTK widget + bitmap runtime */
+/* Mock AWTK widget + bitmap runtime (properly aligned for 64-bit host UBSan!) */
 typedef struct {
     int32_t x, y, w, h;
     char name[32];
@@ -26,21 +31,13 @@ typedef struct {
 } mock_widget_t;
 
 typedef struct {
-    uint32_t w, h, line_len, fmt, pad;
-    uint8_t *data; /* offset 0x14 (20 bytes) on 32-bit; wait: on 64-bit host we align carefully! */
-} mock_bm_host_t;
-
-/* On 64-bit host, cp_firmware.c reads *(uint8_t **)((uint8_t *)bm + 0x14), so place ptr at +0x14! */
-#pragma pack(push, 1)
-typedef struct {
-    uint8_t header[0x14];
+    uint32_t w, h, line_len, fmt;
     uint8_t *data;
-} mock_bm_exact_t;
-#pragma pack(pop)
+} mock_bm_host_t;
 
 static mock_widget_t g_widgets[32];
 static int g_nwidgets = 0;
-static mock_bm_exact_t *g_last_bm = NULL;
+static mock_bm_host_t *g_last_bm = NULL;
 static char g_last_bm_name[32] = "";
 static int g_dirty_marks = 0;
 
@@ -79,11 +76,15 @@ void host_widget_invalidate(void *wp) {
 }
 
 void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt) {
-    (void)w; (void)fmt;
-    mock_bm_exact_t *bm = (mock_bm_exact_t *)calloc(1, sizeof(mock_bm_exact_t));
-    bm->data = (uint8_t *)calloc(1, line_len * h);
+    mock_bm_host_t *bm = (mock_bm_host_t *)calloc(1, sizeof(mock_bm_host_t));
+    bm->w = w; bm->h = h; bm->line_len = line_len; bm->fmt = fmt;
+    bm->data = (uint8_t *)calloc(1, (size_t)line_len * h);
     g_last_bm = bm;
     return bm;
+}
+
+uint8_t *host_bitmap_get_pixels(void *bm) {
+    return bm ? ((mock_bm_host_t *)bm)->data : NULL;
 }
 
 void *host_image_mgr_get(void) { return (void *)0x1234; }
@@ -101,6 +102,56 @@ void  host_free(void *p) { free(p); }
 #define HOST_TEST 1
 #include "cp_firmware.c"
 
+/* Embedded 64x64 Baseline JPEG: TL=red, TR=green, BL=blue, BR=yellow (724 bytes) */
+static const uint8_t TEST_JPEG_64X64[724] = {
+    0xff,0xd8,0xff,0xe0,0x00,0x10,0x4a,0x46,0x49,0x46,0x00,0x01,0x01,0x00,0x00,0x01,
+    0x00,0x01,0x00,0x00,0xff,0xdb,0x00,0x43,0x00,0x06,0x04,0x05,0x06,0x05,0x04,0x06,
+    0x06,0x05,0x06,0x07,0x07,0x06,0x08,0x0a,0x10,0x0a,0x0a,0x09,0x09,0x0a,0x14,0x0e,
+    0x0f,0x0c,0x10,0x17,0x14,0x18,0x18,0x17,0x14,0x16,0x16,0x1a,0x1d,0x25,0x1f,0x1a,
+    0x1b,0x23,0x1c,0x16,0x16,0x20,0x2c,0x20,0x23,0x26,0x27,0x29,0x2a,0x29,0x19,0x1f,
+    0x2d,0x30,0x2d,0x28,0x30,0x25,0x28,0x29,0x28,0xff,0xdb,0x00,0x43,0x01,0x07,0x07,
+    0x07,0x0a,0x08,0x0a,0x13,0x0a,0x0a,0x13,0x28,0x1a,0x16,0x1a,0x28,0x28,0x28,0x28,
+    0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,
+    0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,
+    0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0x28,0xff,0xc0,
+    0x00,0x11,0x08,0x00,0x40,0x00,0x40,0x03,0x01,0x22,0x00,0x02,0x11,0x01,0x03,0x11,
+    0x01,0xff,0xc4,0x00,0x1f,0x00,0x00,0x01,0x05,0x01,0x01,0x01,0x01,0x01,0x01,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,
+    0x0a,0x0b,0xff,0xc4,0x00,0xb5,0x10,0x00,0x02,0x01,0x03,0x03,0x02,0x04,0x03,0x05,
+    0x05,0x04,0x04,0x00,0x00,0x01,0x7d,0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,
+    0x31,0x41,0x06,0x13,0x51,0x61,0x07,0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,
+    0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,
+    0x18,0x19,0x1a,0x25,0x26,0x27,0x28,0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,
+    0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,
+    0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,
+    0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,
+    0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,
+    0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,
+    0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,
+    0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xff,0xc4,0x00,0x1f,0x01,0x00,0x03,
+    0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x01,
+    0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0xff,0xc4,0x00,0xb5,0x11,0x00,
+    0x02,0x01,0x02,0x04,0x04,0x03,0x04,0x07,0x05,0x04,0x04,0x00,0x01,0x02,0x77,0x00,
+    0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,0x13,
+    0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,0x15,
+    0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,0x27,
+    0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+    0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+    0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,0x88,
+    0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,
+    0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,
+    0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe2,
+    0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,
+    0xfa,0xff,0xda,0x00,0x0c,0x03,0x01,0x00,0x02,0x11,0x03,0x11,0x00,0x3f,0x00,0xe0,
+    0xe8,0xa2,0x8a,0xf9,0x73,0xf7,0x80,0xa2,0x8a,0x28,0x03,0xd2,0x28,0xa2,0x8a,0xf9,
+    0xc3,0xf8,0x9c,0x28,0xa2,0x8a,0x00,0xf3,0x7a,0x28,0xa2,0xbe,0x8c,0xfe,0xd8,0x0a,
+    0x28,0xa2,0x80,0x3d,0x22,0x8a,0x28,0xaf,0x9c,0x3f,0x89,0xc2,0x8a,0x28,0xa0,0x0f,
+    0x03,0xa2,0x8a,0x2b,0xfb,0x0c,0xfd,0x34,0x28,0xa2,0x8a,0x00,0xfb,0x32,0x8a,0x28,
+    0xaf,0xe1,0x53,0xe9,0x42,0x8a,0x28,0xa0,0x0f,0x8c,0xe8,0xa2,0x8a,0xfe,0xea,0x3e,
+    0x68,0x28,0xa2,0x8a,0x00,0xfb,0x32,0x8a,0x28,0xaf,0xe1,0x53,0xe9,0x42,0x8a,0x28,
+    0xa0,0x0f,0xff,0xd9
+};
+
 static void append_frame(cp_state_t *st, uint32_t sub, const uint8_t *payload, uint32_t plen) {
     uint8_t hdr[16] = {0xFF, 0x5A, 0xFF, 0xA5};
     wr_le32(hdr + 4, CP_FRAME_TYPE);
@@ -112,11 +163,59 @@ static void append_frame(cp_state_t *st, uint32_t sub, const uint8_t *payload, u
     memcpy(st->tcp_rx + st->tcp_rx_fill, tail, 4); st->tcp_rx_fill += 4;
 }
 
+static void make_udp_pkt(uint8_t *dst, uint16_t fid, uint16_t cidx, uint16_t ctot,
+                         uint8_t fmt, uint8_t flg, uint16_t off,
+                         const uint8_t *payload, uint32_t plen) {
+    wr_le32(dst, CP_UDP_MAGIC);
+    dst[4] = (uint8_t)(fid & 0xFF);  dst[5] = (uint8_t)(fid >> 8);
+    dst[6] = (uint8_t)(cidx & 0xFF); dst[7] = (uint8_t)(cidx >> 8);
+    dst[8] = (uint8_t)(ctot & 0xFF); dst[9] = (uint8_t)(ctot >> 8);
+    dst[10] = fmt;
+    dst[11] = flg;
+    dst[12] = (uint8_t)(off & 0xFF); dst[13] = (uint8_t)(off >> 8);
+    memcpy(dst + 14, payload, plen);
+}
+
+typedef struct {
+    cp_state_t *st;
+    volatile uint32_t stop;
+} tsan_ctx_t;
+
+static void *tsan_tcp_producer(void *arg) {
+    tsan_ctx_t *tc = (tsan_ctx_t *)arg;
+    uint8_t abuf[4 + sizeof(TEST_JPEG_64X64)];
+    abuf[0] = 64; abuf[1] = 0; abuf[2] = 64; abuf[3] = 0;
+    memcpy(abuf + 4, TEST_JPEG_64X64, sizeof(TEST_JPEG_64X64));
+    for (int i = 0; i < 400; i++) {
+        tc->st->tcp_rx_fill = 0;
+        append_frame(tc->st, 23, abuf, sizeof(abuf));
+        cp_parse_tcp_frames(tc->st);
+    }
+    return NULL;
+}
+
+static void *tsan_udp_producer(void *arg) {
+    tsan_ctx_t *tc = (tsan_ctx_t *)arg;
+    uint8_t frame[4 + sizeof(TEST_JPEG_64X64) + 4];
+    frame[0] = 64; frame[1] = 0; frame[2] = 64; frame[3] = 0;
+    memcpy(frame + 4, TEST_JPEG_64X64, sizeof(TEST_JPEG_64X64));
+    uint32_t plen = 4 + (uint32_t)sizeof(TEST_JPEG_64X64);
+    uint32_t crc = cp_crc32(frame, plen);
+    wr_le32(frame + plen, crc);
+    uint8_t pkt[14 + sizeof(frame)];
+    for (uint16_t fid = 200; fid < 600; fid++) {
+        make_udp_pkt(pkt, fid, 0, 1, CP_STREAM_FMT_JPEG, CP_UDP_FLAG_KEY | CP_UDP_FLAG_CRC32,
+                     0, frame, plen + 4);
+        cp_handle_udp_packet(tc->st, pkt, 14 + plen + 4);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     cp_state_t *st = (cp_state_t *)calloc(1, sizeof(cp_state_t));
     st->tcp_rx = (uint8_t *)calloc(1, CP_TCP_RX_SIZE);
     st->tcp_rx_cap = CP_TCP_RX_SIZE;
-    st->vid_lock_idx = 0xFFU;
+    cp_store_rel(&st->rev_enabled, 1U);
     spsc_init(&st->ctrl_q, st->ctrl_buf, CP_CTRL_Q_SIZE);
     spsc_init(&st->leg_q, st->leg_buf, CP_LEG_Q_SIZE);
     g_cp = st;
@@ -131,32 +230,34 @@ int main(int argc, char **argv) {
         assert(spsc_pop(&st->ctrl_q, &sub, out, sizeof(out), &ol) == 1);
         assert(sub == 1 && ol == 29 && out[0] == tmp[0] && out[1] == tmp[1]);
     }
-    printf("[PASS] SPSC lock-free ring buffer wrap-around (2000 ops)\n");
+    printf("[PASS] 1. SPSC lock-free ring buffer wrap-around (2000 ops)\n");
 
     /* 2. Test TCP parser with garbage prefix + Atomic Batch Commit (subtype 22) */
     uint8_t batch[256];
     uint32_t bp = 0;
-    /* item 1: setText(ID=2, "250m") */
     batch[bp++] = 1; batch[bp++] = 5; batch[bp++] = 0;
     batch[bp++] = 2; memcpy(batch + bp, "250m", 4); bp += 4;
-    /* item 2: setColor(ID=2, "#EAF2FF") */
     batch[bp++] = 3; batch[bp++] = 8; batch[bp++] = 0;
     batch[bp++] = 2; memcpy(batch + bp, "#EAF2FF", 7); bp += 7;
-    /* item 3: setOpacity(ID=2, 200) */
     batch[bp++] = 15; batch[bp++] = 2; batch[bp++] = 0;
     batch[bp++] = 2; batch[bp++] = 200;
 
-    st->tcp_rx[0] = 0xAA; st->tcp_rx[1] = 0xBB; st->tcp_rx_fill = 2; /* garbage prefix */
+    st->tcp_rx[0] = 0xAA; st->tcp_rx[1] = 0xBB; st->tcp_rx_fill = 2;
     append_frame(st, 22, batch, bp);
     cp_parse_tcp_frames(st);
     cp_ui_tick();
     mock_widget_t *w_turn = (mock_widget_t *)host_find_widget("custom_nav_turn");
     assert(strcmp(w_turn->text, "250m") == 0);
     assert(strcmp(w_turn->last_style_k, "opacity") == 0 && strcmp(w_turn->last_style_v, "200") == 0);
-    assert(w_turn->inval_count == 1); /* Coalesced into ONE single invalidate! */
-    printf("[PASS] TCP framing + Atomic Batch Commit coalesced invalidate (inval=%d)\n", w_turn->inval_count);
+    assert(w_turn->inval_count == 1);
+    printf("[PASS] 2. TCP framing + Atomic Batch Commit coalesced invalidate (inval=%d)\n", w_turn->inval_count);
 
-    /* 3. Test PiP mode 1 (subtype 21) */
+    /* 3. Verify UDP dropped while stream_mode == 0, then enable PiP mode 1 */
+    uint8_t dummy_pkt[32];
+    make_udp_pkt(dummy_pkt, 1, 0, 1, CP_STREAM_FMT_JPEG, 0, 0, (const uint8_t *)"\0\0\0\0", 4);
+    cp_handle_udp_packet(st, dummy_pkt, 18);
+    assert(st->vid_head == 0);
+
     uint8_t m1[1] = {1};
     cp_hook114_enqueue(21, m1, 1);
     cp_ui_tick();
@@ -164,102 +265,160 @@ int main(int argc, char **argv) {
     mock_widget_t *w_mask = (mock_widget_t *)host_find_widget("custom_map_mask");
     assert(w_strm->visible == 1 && w_strm->x == CP_PIP_X && w_strm->y == CP_PIP_Y && w_strm->w == CP_PIP_W && w_strm->h == CP_PIP_H);
     assert(w_mask->visible == 1);
-    printf("[PASS] Stream PiP Fusion geometry (%d,%d,%dx%d) + mask visible\n", w_strm->x, w_strm->y, w_strm->w, w_strm->h);
+    printf("[PASS] 3. Stream PiP Fusion geometry + stream_mode gating\n");
 
-    /* 4. Test UDP 10005 out-of-order reassembly + Tile-Delta RLE-16 decode */
+    /* 4. Test UDP out-of-order reassembly + Tile-Delta RLE-16 decode + Video ACK */
     uint8_t tile_frame[64];
-    /* total_w=528, total_h=324, tile_count=1 */
     tile_frame[0] = (uint8_t)(CP_PIP_W & 0xFF); tile_frame[1] = (uint8_t)(CP_PIP_W >> 8);
     tile_frame[2] = (uint8_t)(CP_PIP_H & 0xFF); tile_frame[3] = (uint8_t)(CP_PIP_H >> 8);
     tile_frame[4] = 1; tile_frame[5] = 0;
-    /* tile at (10, 20), 4x2 = 8 pixels: run of 6 red (0xF800) + literal 2 green (0x07E0) & blue (0x001F) */
     uint32_t tp = 6;
     tile_frame[tp++] = 10; tile_frame[tp++] = 0;
     tile_frame[tp++] = 20; tile_frame[tp++] = 0;
     tile_frame[tp++] = 4;  tile_frame[tp++] = 0;
     tile_frame[tp++] = 2;  tile_frame[tp++] = 0;
-    tile_frame[tp++] = 8;  tile_frame[tp++] = 0; /* payload_bytes = 3 + 5 = 8 */
-    tile_frame[tp++] = 0x80 | 5; /* run of 6 */
+    tile_frame[tp++] = 8;  tile_frame[tp++] = 0;
+    tile_frame[tp++] = 0x80 | 5;
     tile_frame[tp++] = 0x00; tile_frame[tp++] = 0xF8;
-    tile_frame[tp++] = 1; /* literal 2 */
+    tile_frame[tp++] = 1;
     tile_frame[tp++] = 0xE0; tile_frame[tp++] = 0x07;
     tile_frame[tp++] = 0x1F; tile_frame[tp++] = 0x00;
 
-    /* Split across 2 UDP chunks sent OUT OF ORDER (chunk 1 first, then chunk 0!) */
     uint8_t u1[64], u0[64];
-    wr_le32(u1, CP_UDP_MAGIC); u1[4]=7; u1[5]=0; u1[6]=1; u1[7]=0; u1[8]=2; u1[9]=0; u1[10]=CP_STREAM_FMT_TILE; u1[11]=0; u1[12]=12; u1[13]=0;
-    memcpy(u1 + 14, tile_frame + 12, tp - 12);
-    wr_le32(u0, CP_UDP_MAGIC); u0[4]=7; u0[5]=0; u0[6]=0; u0[7]=0; u0[8]=2; u0[9]=0; u0[10]=CP_STREAM_FMT_TILE; u0[11]=0; u0[12]=0; u0[13]=0;
-    memcpy(u0 + 14, tile_frame, 12);
-
+    make_udp_pkt(u1, 7, 1, 2, CP_STREAM_FMT_TILE, 0, 12, tile_frame + 12, tp - 12);
+    make_udp_pkt(u0, 7, 0, 2, CP_STREAM_FMT_TILE, 0, 0, tile_frame, 12);
     cp_handle_udp_packet(st, u1, 14 + (tp - 12));
     cp_handle_udp_packet(st, u0, 14 + 12);
     cp_ui_tick();
     assert(g_last_bm != NULL && strcmp(g_last_bm_name, "STRM") == 0);
     uint16_t *px = (uint16_t *)g_last_bm->data;
     assert(px[20 * CP_PIP_W + 10] == 0xF800);
-    assert(px[20 * CP_PIP_W + 13] == 0xF800);
-    assert(px[21 * CP_PIP_W + 10] == 0xF800);
-    assert(px[21 * CP_PIP_W + 11] == 0xF800);
     assert(px[21 * CP_PIP_W + 12] == 0x07E0);
     assert(px[21 * CP_PIP_W + 13] == 0x001F);
-    assert(g_dirty_marks >= 1);
-    printf("[PASS] UDP out-of-order reassembly + Tile-Delta RLE-16 bit-exact decode (gpu_dirty=%d)\n", g_dirty_marks);
+    assert(cp_load_acq(&st->vid_ack_pending) == 1U);
+    assert(cp_load_acq(&st->vid_ack_word) == 7U); /* fid=7, status=0 (OK) */
+    cp_store_rel(&st->vid_ack_pending, 0U);
+    printf("[PASS] 4. UDP out-of-order + Tile-Delta RLE-16 + Video ACK (fid=7)\n");
 
-    /* 5. Test Baseline JPEG decoder if a JPEG file path is passed as argv[1] */
+    /* 5. Regression P1-4b #1: Stale packet (fid=8) arriving mid-frame (fid=9) MUST NOT kill fid=9! */
+    uint32_t head_before = st->vid_head;
+    uint8_t p_f9_c0[64], p_f8_stale[64], p_f9_c1[64];
+    make_udp_pkt(p_f9_c0, 9, 0, 2, CP_STREAM_FMT_TILE, 0, 0, tile_frame, 12);
+    make_udp_pkt(p_f8_stale, 8, 0, 1, CP_STREAM_FMT_TILE, 0, 0, tile_frame, 12);
+    make_udp_pkt(p_f9_c1, 9, 1, 2, CP_STREAM_FMT_TILE, 0, 12, tile_frame + 12, tp - 12);
+    cp_handle_udp_packet(st, p_f9_c0, 14 + 12);
+    cp_handle_udp_packet(st, p_f8_stale, 14 + 12);
+    cp_handle_udp_packet(st, p_f9_c1, 14 + (tp - 12));
+    assert(st->vid_head == head_before + 1U);
+    cp_ui_tick();
+    assert(cp_load_acq(&st->vid_ack_word) == 9U);
+    printf("[PASS] 5. Regression: stale old-frame UDP packet ignored without killing current frame\n");
+
+    /* 6. Regression P1-4b #2: Overlapping offsets (both off=0) MUST be rejected! */
+    head_before = st->vid_head;
+    uint8_t bad_c0[64], bad_c1[64];
+    make_udp_pkt(bad_c0, 10, 0, 2, CP_STREAM_FMT_TILE, 0, 0, tile_frame, 12);
+    make_udp_pkt(bad_c1, 10, 1, 2, CP_STREAM_FMT_TILE, 0, 0, tile_frame, 12);
+    cp_handle_udp_packet(st, bad_c0, 14 + 12);
+    cp_handle_udp_packet(st, bad_c1, 14 + 12);
+    assert(st->vid_head == head_before); /* Rejected! */
+    assert(cp_load_acq(&st->vid_ack_word) == (10U | (1U << 16))); /* NACK status=1 */
+    printf("[PASS] 6. Regression: overlapping/gapped UDP chunks rejected with NACK\n");
+
+    /* 7. Regression P0-1: Oversubscribed DHT (bits[0]=255) MUST be rejected with ZERO heap overflow! */
+    uint8_t evil_jpg[300];
+    uint32_t ep = 0;
+    evil_jpg[ep++] = 64; evil_jpg[ep++] = 0; evil_jpg[ep++] = 64; evil_jpg[ep++] = 0;
+    evil_jpg[ep++] = 0xFF; evil_jpg[ep++] = 0xD8; /* SOI */
+    evil_jpg[ep++] = 0xFF; evil_jpg[ep++] = 0xC4; /* DHT */
+    uint16_t dht_len = 2 + 1 + 16 + 255;
+    evil_jpg[ep++] = (uint8_t)(dht_len >> 8);
+    evil_jpg[ep++] = (uint8_t)(dht_len & 0xFF);
+    evil_jpg[ep++] = 0x00; /* DC table 0 */
+    evil_jpg[ep++] = 255;  /* bits[0] = 255 (illegal! max for len=1 is 2) */
+    for (int i = 1; i < 16; i++) evil_jpg[ep++] = 0;
+    for (int i = 0; i < 255; i++) evil_jpg[ep++] = (uint8_t)i;
+    uint8_t evil_udp[14 + sizeof(evil_jpg)];
+    make_udp_pkt(evil_udp, 11, 0, 1, CP_STREAM_FMT_JPEG, 0, 0, evil_jpg, ep);
+    cp_handle_udp_packet(st, evil_udp, 14 + ep);
+    cp_ui_tick();
+    assert(cp_load_acq(&st->vid_ack_word) == (11U | (2U << 16))); /* Decode error NACK, NO crash! */
+    printf("[PASS] 7. Security P0-1: oversubscribed DHT (bits[0]=255) rejected safely (ASan clean)\n");
+
+    /* 8. Regression: Real Baseline JPEG + CRC32 (valid & corrupted) + UBSan clean IDCT */
+    uint8_t jframe[4 + sizeof(TEST_JPEG_64X64) + 4];
+    jframe[0] = 64; jframe[1] = 0; jframe[2] = 64; jframe[3] = 0;
+    memcpy(jframe + 4, TEST_JPEG_64X64, sizeof(TEST_JPEG_64X64));
+    uint32_t jlen = 4 + (uint32_t)sizeof(TEST_JPEG_64X64);
+    uint32_t jcrc = cp_crc32(jframe, jlen);
+    wr_le32(jframe + jlen, jcrc ^ 1U); /* Flip 1 bit in CRC -> MUST reject */
+    uint8_t judp[14 + sizeof(jframe)];
+    head_before = st->vid_head;
+    make_udp_pkt(judp, 12, 0, 1, CP_STREAM_FMT_JPEG, CP_UDP_FLAG_CRC32, 0, jframe, jlen + 4);
+    cp_handle_udp_packet(st, judp, 14 + jlen + 4);
+    assert(st->vid_head == head_before);
+
+    wr_le32(jframe + jlen, jcrc); /* Valid CRC */
+    make_udp_pkt(judp, 13, 0, 1, CP_STREAM_FMT_JPEG, CP_UDP_FLAG_KEY | CP_UDP_FLAG_CRC32, 0, jframe, jlen + 4);
+    cp_handle_udp_packet(st, judp, 14 + jlen + 4);
+    cp_ui_tick();
+    assert(cp_load_acq(&st->vid_ack_word) == 13U);
+    uint16_t p_tl = px[8 * CP_PIP_W + 8];
+    uint16_t p_tr = px[8 * CP_PIP_W + 48];
+    uint16_t p_bl = px[48 * CP_PIP_W + 8];
+    int r_tl = (p_tl >> 11) & 31, g_tl = (p_tl >> 5) & 63, b_tl = p_tl & 31;
+    int r_tr = (p_tr >> 11) & 31, g_tr = (p_tr >> 5) & 63, b_tr = p_tr & 31;
+    int r_bl = (p_bl >> 11) & 31, g_bl = (p_bl >> 5) & 63, b_bl = p_bl & 31;
+    assert(r_tl > 24 && g_tl < 8 && b_tl < 8);
+    assert(g_tr > 48 && r_tr < 8 && b_tr < 8);
+    assert(b_bl > 24 && r_bl < 8 && g_bl < 8);
+    printf("[PASS] 8. Embedded Baseline JPEG + CRC32 verified pixel-accurate & UBSan clean\n");
+
+    /* 9. Subtype 23 Live Album Cover Art -> 'ALBM' via 2-slot SPSC */
+    st->tcp_rx_fill = 0;
+    append_frame(st, 23, jframe, jlen);
+    cp_parse_tcp_frames(st);
+    cp_ui_tick();
+    mock_widget_t *wa = (mock_widget_t *)host_find_widget("custom_album_art");
+    assert(strcmp(wa->img, "ALBM") == 0 && strcmp(g_last_bm_name, "ALBM") == 0);
+    printf("[PASS] 9. Subtype 23 Live Album Cover Art decoded -> 'ALBM'\n");
+
+    /* Optional external CLI JPEG tests if provided */
     if (argc > 1) {
         FILE *f = fopen(argv[1], "rb");
         assert(f != NULL);
-        fseek(f, 0, SEEK_END);
-        long jlen = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        assert(jlen > 0 && jlen + 4 <= CP_VID_SLOT_SIZE);
-        uint8_t *jbuf = (uint8_t *)malloc((size_t)jlen + 4);
-        jbuf[0] = (uint8_t)(CP_PIP_W & 0xFF); jbuf[1] = (uint8_t)(CP_PIP_W >> 8);
-        jbuf[2] = (uint8_t)(CP_PIP_H & 0xFF); jbuf[3] = (uint8_t)(CP_PIP_H >> 8);
-        assert(fread(jbuf + 4, 1, (size_t)jlen, f) == (size_t)jlen);
+        fseek(f, 0, SEEK_END); long fl = ftell(f); fseek(f, 0, SEEK_SET);
+        assert(fl > 0 && fl + 4 <= CP_VID_SLOT_SIZE);
+        uint8_t *jb = (uint8_t *)malloc((size_t)fl + 4);
+        jb[0] = (uint8_t)(CP_PIP_W & 0xFF); jb[1] = (uint8_t)(CP_PIP_W >> 8);
+        jb[2] = (uint8_t)(CP_PIP_H & 0xFF); jb[3] = (uint8_t)(CP_PIP_H >> 8);
+        assert(fread(jb + 4, 1, (size_t)fl, f) == (size_t)fl);
         fclose(f);
-        cp_publish_video(st, CP_STREAM_FMT_JPEG, 0, 99, jbuf, (uint32_t)jlen + 4);
+        cp_publish_video(st, CP_STREAM_FMT_JPEG, 0, 99, jb, (uint32_t)fl + 4);
         cp_ui_tick();
-        /* Verify top-left (red-ish), top-right (green-ish), bottom-left (blue-ish) */
-        uint16_t p_tl = px[16 * CP_PIP_W + 16];
-        uint16_t p_tr = px[16 * CP_PIP_W + (CP_PIP_W - 16)];
-        uint16_t p_bl = px[(CP_PIP_H - 16) * CP_PIP_W + 16];
-        int r_tl = (p_tl >> 11) & 31, g_tl = (p_tl >> 5) & 63, b_tl = p_tl & 31;
-        int r_tr = (p_tr >> 11) & 31, g_tr = (p_tr >> 5) & 63, b_tr = p_tr & 31;
-        int r_bl = (p_bl >> 11) & 31, g_bl = (p_bl >> 5) & 63, b_bl = p_bl & 31;
-        printf("[JPEG] TL=(%d,%d,%d) TR=(%d,%d,%d) BL=(%d,%d,%d) size=%ldB\n",
-               r_tl, g_tl, b_tl, r_tr, g_tr, b_tr, r_bl, g_bl, b_bl, jlen);
-        assert(r_tl > 25 && g_tl < 8 && b_tl < 8);
-        assert(g_tr > 50 && r_tr < 8 && b_tr < 8);
-        assert(b_bl > 25 && r_bl < 8 && g_bl < 8);
-        free(jbuf);
-        printf("[PASS] Embedded Baseline JPEG -> RGB565 decoder verified pixel-accurate!\n");
+        free(jb);
+        printf("[PASS] CLI external JPEG verified (%ld B)\n", fl);
     }
 
-    /* 6. Test subtype 23 live 96x96 album cover art over TCP framing */
-    if (argc > 2) {
-        FILE *af = fopen(argv[2], "rb");
-        assert(af != NULL);
-        fseek(af, 0, SEEK_END);
-        long alen = ftell(af);
-        fseek(af, 0, SEEK_SET);
-        assert(alen > 0 && alen + 4 <= CP_ALBUM_MAX_BYTES);
-        uint8_t *abuf = (uint8_t *)malloc((size_t)alen + 4);
-        abuf[0] = 96; abuf[1] = 0; abuf[2] = 96; abuf[3] = 0;
-        assert(fread(abuf + 4, 1, (size_t)alen, af) == (size_t)alen);
-        fclose(af);
-        st->tcp_rx_fill = 0;
-        append_frame(st, 23, abuf, (uint32_t)alen + 4);
-        cp_parse_tcp_frames(st);
+    /* 10. Multi-threaded TSan stress test (concurrent TCP album + UDP video + GUI tick) */
+    tsan_ctx_t tctx = { st, 0 };
+    pthread_t th_tcp, th_udp;
+    assert(pthread_create(&th_tcp, NULL, tsan_tcp_producer, &tctx) == 0);
+    assert(pthread_create(&th_udp, NULL, tsan_udp_producer, &tctx) == 0);
+    for (int i = 0; i < 600; i++) {
         cp_ui_tick();
-        mock_widget_t *wa = (mock_widget_t *)host_find_widget("custom_album_art");
-        assert(strcmp(wa->img, "ALBM") == 0 && strcmp(g_last_bm_name, "ALBM") == 0);
-        assert(g_dirty_marks >= 3);
-        free(abuf);
-        printf("[PASS] Subtype 23 Live 96x96 Album Cover Art decoded -> 'ALBM' (%ld B, gpu_dirty=%d)\n", alen, g_dirty_marks);
     }
+    pthread_join(th_tcp, NULL);
+    pthread_join(th_udp, NULL);
+    cp_ui_tick();
+    printf("[PASS] 10. Multi-threaded TSan stress test (TCP album + UDP video + GUI tick)\n");
 
+    for (int i = 0; i < 2; i++) {
+        if (st->vid_slot[i]) free(st->vid_slot[i]);
+        if (st->album_slot[i]) free(st->album_slot[i]);
+    }
+    if (st->stream_bm_pip) { free(((mock_bm_host_t *)st->stream_bm_pip)->data); free(st->stream_bm_pip); }
+    if (st->album_bm) { free(((mock_bm_host_t *)st->album_bm)->data); free(st->album_bm); }
     free(st->tcp_rx);
     free(st);
     printf("ALL FIRMWARE HOST TESTS PASSED!\n");

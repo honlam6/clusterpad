@@ -12,17 +12,22 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.text.TextUtils;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import java.io.OutputStream;
 
-/** Foreground service that validates and streams the firmware to the cluster. */
+/**
+ * Foreground service that stages, verifies, and streams firmware to the cluster.
+ *  - Stops live map/video streaming before FOTA to avoid CPU/UDP contention
+ *  - Copies external zip to private app-only staging file before SafetyGuard (eliminates TOCTOU)
+ *  - Enters Protocol.Sender exclusive mode ONLY after pre-validation passes
+ *  - Re-checks vehicle P-gear/speed immediately before 115/1 & 116/1
+ *  - Always releases exclusive mode & WakeLock in both finally and onDestroy
+ */
 public class UpgradeService extends Service {
     public static final String ACTION_UPGRADE = "com.clusterpad.action.UPGRADE";
     public static final String ACTION_ROLLBACK = "com.clusterpad.action.ROLLBACK";
@@ -37,16 +42,20 @@ public class UpgradeService extends Service {
     }
 
     private static volatile Listener listener;
+    private static volatile boolean active = false;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     public static void setListener(Listener l) { listener = l; }
+    public static boolean isRunning() { return active; }
 
     private static final String CHANNEL_ID = "clusterpad_upgrade";
     private static final int NOTIF_ID = 1001;
     private NotificationManager nm;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean running = false;
-    private final Handler ui = new Handler(Looper.getMainLooper());
+    private volatile boolean exclusiveAcquired = false;
+    private volatile FirmwareUpdater activeUpdater;
+    private int lastProgress = 0;
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
@@ -56,32 +65,41 @@ public class UpgradeService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "仪表固件升级",
                     NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("ClusterPad 固件传输进度");
+            ch.setDescription("ClusterPad 固件传输与安装进度");
             nm.createNotificationChannel(ch);
         }
     }
 
-    private Notification buildNotification(int percent, String msg, boolean done) {
-        Notification.Builder b;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            b = new Notification.Builder(this, CHANNEL_ID);
-        } else {
-            b = new Notification.Builder(this);
+    @Override public void onDestroy() {
+        FirmwareUpdater u = activeUpdater;
+        if (u != null) u.cancel();
+        if (exclusiveAcquired) {
+            exclusiveAcquired = false;
+            Protocol.Sender.endExclusive();
         }
+        releaseWakeLock();
+        running = false;
+        active = false;
+        super.onDestroy();
+    }
+
+    private Notification buildNotification(int percent, String msg, boolean done) {
+        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
         b.setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(done ? "仪表固件升级" : "仪表固件传输中")
+                .setContentTitle(done ? "仪表固件升级" : "仪表固件升级中")
                 .setContentText(msg == null ? "" : msg)
                 .setOnlyAlertOnce(true)
                 .setOngoing(!done);
-        if (!done) b.setProgress(100, Math.max(0, Math.min(100, percent)), false);
+        if (!done) b.setProgress(100, Math.max(0, Math.min(100, percent)), percent >= 85 && percent < 100);
         return b.build();
     }
 
     private void foreground(int percent, String msg) {
         try {
             startForeground(NOTIF_ID, buildNotification(percent, msg, false));
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -103,8 +121,7 @@ public class UpgradeService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
-        Protocol.Sender.beginExclusive();
-        AppLog.log(this, "UPGRADE", "已暂停自定义协议连接，独占仪表 10003 端口");
+        active = true;
         acquireWakeLock();
         new Thread(() -> runTask(action, zipPath, mode, confirmed), "clusterpad-upgrade").start();
         return START_NOT_STICKY;
@@ -115,9 +132,8 @@ public class UpgradeService extends Service {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ClusterPad:upgrade");
             wakeLock.setReferenceCounted(false);
-            wakeLock.acquire(20 * 60 * 1000L);
-        } catch (Exception ignored) {
-        }
+            wakeLock.acquire(25 * 60 * 1000L);
+        } catch (Exception ignored) {}
     }
 
     private void releaseWakeLock() {
@@ -132,13 +148,14 @@ public class UpgradeService extends Service {
             Listener l = listener;
             if (l != null) l.onServiceProgress(-1, msg);
         });
-        nm.notify(NOTIF_ID, buildNotification(0, msg, false));
+        try { nm.notify(NOTIF_ID, buildNotification(lastProgress, msg, false)); } catch (Exception ignored) {}
     }
 
     private int lastLoggedPct = -5;
 
     private void emitProgress(int p) {
         final int pct = p;
+        lastProgress = Math.max(0, Math.min(100, pct));
         if (pct >= 0 && (pct == 100 || pct - lastLoggedPct >= 5)) {
             lastLoggedPct = pct;
             AppLog.log(this, "UPGRADE", "进度 " + pct + "%");
@@ -147,26 +164,63 @@ public class UpgradeService extends Service {
             Listener l = listener;
             if (l != null) l.onServiceProgress(pct, null);
         });
-        nm.notify(NOTIF_ID, buildNotification(pct, "正在传输 " + pct + "%", false));
+        String phase = pct < 70 ? ("正在传输 " + pct + "%")
+                : pct < 85 ? ("仪表校验中 " + pct + "%")
+                : pct < 100 ? ("仪表安装中（请勿断电）")
+                : "安装完成";
+        try { nm.notify(NOTIF_ID, buildNotification(pct, phase, false)); } catch (Exception ignored) {}
+    }
+
+    private File stagePrivateZip(File src) throws IOException {
+        if (src == null || !src.isFile() || src.length() <= 0) {
+            throw new IOException("升级包不存在或为空");
+        }
+        if (src.length() > SafetyGuard.MAX_ZIP_SIZE) {
+            throw new IOException("升级包超过大小上限");
+        }
+        File staged = new File(getFilesDir(), "staged_upgrade_" + System.nanoTime() + ".zip");
+        byte[] buf = new byte[65536];
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(staged)) {
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        // Restrict to owner read/write only
+        //noinspection ResultOfMethodCallIgnored
+        staged.setReadable(false, false);
+        //noinspection ResultOfMethodCallIgnored
+        staged.setReadable(true, true);
+        //noinspection ResultOfMethodCallIgnored
+        staged.setWritable(false, false);
+        //noinspection ResultOfMethodCallIgnored
+        staged.setWritable(true, true);
+        return staged;
     }
 
     private void runTask(String action, String zipPath, String mode, boolean confirmed) {
         boolean ok = false;
         String resultMsg = "升级失败";
+        File stagedZip = null;
         try {
-            File zip = ACTION_ROLLBACK.equals(action) ? BackupManager.backupFile(this) : new File(zipPath == null ? "" : zipPath);
+            File srcZip = ACTION_ROLLBACK.equals(action)
+                    ? BackupManager.backupFile(this)
+                    : new File(zipPath == null ? "" : zipPath);
             String expectMode = ACTION_ROLLBACK.equals(action) ? "assets-only" : (mode == null ? "auto" : mode);
-            AppLog.log(this, "UPGRADE", "开始任务 action=" + action + " zip=" + zip.getAbsolutePath()
-                    + " size=" + zip.length() + " expectMode=" + expectMode + " confirmed=" + confirmed);
-            try {
-                AppLog.log(this, "UPGRADE", "zip SHA-256=" + BackupManager.sha256(zip)
-                        + " backupValid=" + BackupManager.hasValidBackup(this));
-            } catch (Exception ignored) {}
+            AppLog.log(this, "UPGRADE", "开始任务 action=" + action + " src=" + srcZip.getAbsolutePath()
+                    + " expectMode=" + expectMode + " confirmed=" + confirmed);
+
             if (ACTION_ROLLBACK.equals(action) && !BackupManager.hasValidBackup(this)) {
                 throw new IOException("原厂备份不存在或 SHA-256 校验失败");
             }
-            emitLog("执行刷前安全校验…");
-            SafetyGuard.Report report = SafetyGuard.inspect(this, zip, expectMode, confirmed);
+
+            // Stage into app-private directory BEFORE SafetyGuard to eliminate TOCTOU swaps
+            emitLog("复制升级包至私有安全暂存区…");
+            stagedZip = stagePrivateZip(srcZip);
+            final String stagedSha = BackupManager.sha256(stagedZip);
+            AppLog.log(this, "UPGRADE", "私有暂存 zip SHA-256=" + stagedSha + " size=" + stagedZip.length());
+
+            emitLog("执行刷前六重安全校验…");
+            SafetyGuard.Report report = SafetyGuard.inspect(this, stagedZip, expectMode, confirmed);
             for (String line : report.lines) {
                 AppLog.log(this, "SAFETY", line);
                 emitLog(line);
@@ -174,23 +228,43 @@ public class UpgradeService extends Service {
             if (!report.ok) {
                 throw new IOException("安全校验未通过，已拒绝刷写");
             }
-            // IMPORTANT: the cluster's 116 install handler is a zip installer
-            // (minizip: unzLocateFile "update.bin" + "mcuapp.bin"). Send the zip itself,
-            // NOT the extracted update.bin.
-            AppLog.log(this, "UPGRADE", "发送升级包 zip 本体 name=" + zip.getName()
-                    + " size=" + zip.length());
+
+            // Stop live map/video streaming BEFORE FOTA so UDP 10005 & capture threads are silent
+            if (StreamingController.isRunning()) {
+                emitLog("已自动停止实时地图推流，避免刷写干扰");
+                StreamingController.stop(this);
+            }
+
+            // Re-verify staged zip hash immediately before exclusive transfer
+            if (!stagedSha.equalsIgnoreCase(BackupManager.sha256(stagedZip))) {
+                throw new IOException("暂存升级包完整性变化，已中止");
+            }
+
+            // Acquire exclusive 10003 access ONLY after every safety gate passed
+            Protocol.Sender.beginExclusive();
+            exclusiveAcquired = true;
+            AppLog.log(this, "UPGRADE", "已暂停自定义协议连接，独占仪表 10003 端口");
+
             SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
             String host = sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST);
             int port = sp.getInt(ThemeState.KEY_PORT, Protocol.DEFAULT_PORT);
             String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP);
-            emitLog("开始向仪表发送升级包 zip (" + zip.length() + " B)");
+            emitLog("开始向仪表发送升级包 zip (" + stagedZip.length() + " B)");
+
             FirmwareUpdater updater = new FirmwareUpdater(host, port, src, new FirmwareUpdater.Listener() {
                 @Override public void onLog(String msg) { emitLog(msg); }
                 @Override public void onProgress(int percent) { emitProgress(percent); }
             });
-            updater.upgrade(zip);
+            updater.setPreInstallCheck(() -> {
+                VehicleState.Result vr = VehicleState.check(this);
+                if (vr.state == VehicleState.State.UNSAFE) {
+                    throw new IOException("安装前复查车辆状态不安全: " + vr.message);
+                }
+            });
+            activeUpdater = updater;
+            updater.upgrade(stagedZip);
             ok = true;
-            resultMsg = "升级包已发送，仪表将解压安装并重启";
+            resultMsg = "仪表已确认固件安装完成！";
             emitLog(resultMsg);
         } catch (Throwable t) {
             resultMsg = "升级失败: " + (t.getMessage() == null ? t.toString() : t.getMessage());
@@ -200,29 +274,28 @@ public class UpgradeService extends Service {
             }
             emitLog(resultMsg);
         } finally {
+            activeUpdater = null;
+            if (stagedZip != null) {
+                //noinspection ResultOfMethodCallIgnored
+                stagedZip.delete();
+            }
             finish(ok, resultMsg);
         }
-    }
-
-    private static void deleteTree(File f) {
-        if (f == null) return;
-        if (f.isDirectory()) {
-            File[] cs = f.listFiles();
-            if (cs != null) for (File c : cs) deleteTree(c);
-        }
-        //noinspection ResultOfMethodCallIgnored
-        f.delete();
     }
 
     private void finish(final boolean ok, final String msg) {
         AppLog.log(this, "UPGRADE", "任务结束 ok=" + ok + " msg=" + msg);
         getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
                 .edit().putString(KEY_LAST_RESULT, (ok ? "OK: " : "FAIL: ") + msg).apply();
-        try { nm.notify(NOTIF_ID, buildNotification(100, msg, true)); } catch (Exception ignored) {}
-        Protocol.Sender.endExclusive();
-        AppLog.log(this, "UPGRADE", "已恢复自定义协议连接");
+        try { nm.notify(NOTIF_ID, buildNotification(ok ? 100 : lastProgress, msg, true)); } catch (Exception ignored) {}
+        if (exclusiveAcquired) {
+            exclusiveAcquired = false;
+            Protocol.Sender.endExclusive();
+            AppLog.log(this, "UPGRADE", "已恢复自定义协议连接");
+        }
         releaseWakeLock();
         running = false;
+        active = false;
         MAIN.post(() -> {
             Listener l = listener;
             if (l != null) l.onServiceDone(ok, msg);

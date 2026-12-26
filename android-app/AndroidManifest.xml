@@ -1,16 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.clusterpad"
-    android:versionCode="32"
-    android:versionName="3.2">
+    android:versionCode="33"
+    android:versionName="3.3">
+    <permission
+        android:name="com.clusterpad.permission.NAVI_BRIDGE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.clusterpad.permission.NAVI_BRIDGE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.car.permission.CAR_INFO" />
+    <uses-permission android:name="android.car.permission.CAR_POWERTRAIN" />
+    <uses-permission android:name="android.car.permission.CAR_SPEED" />
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
     <application
         android:label="ClusterPad"
@@ -38,16 +46,13 @@
         </service>
         <service android:name=".UpgradeService"
             android:exported="false" />
+        <!-- OEM protected nav broadcasts only (custom bridge actions require signature permission) -->
         <receiver android:name=".AmapNavReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="AUTONAVI_STANDARD_BROADCAST_SEND" />
                 <action android:name="com.baidu.naviauto.action.send" />
                 <action android:name="com.autonavi.navigation.NAVIGATION_UPDATES" />
-                <action android:name="com.clusterpad.CARPLAY_NAVI" />
-                <action android:name="com.clusterpad.action.CARPLAY_NAVI" />
-                <action android:name="com.xiaoling.assistant.CARPLAY_NAVI" />
-                <action android:name="com.xiaoling.assistant.action.CARPLAY_NAVI" />
             </intent-filter>
         </receiver>
         <service android:name=".NavAccessibilityService"
@@ -61,7 +66,7 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
         <receiver android:name=".BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />

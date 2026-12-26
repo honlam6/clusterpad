@@ -127,7 +127,14 @@ public class NavNotificationService extends NotificationListenerService {
                 t.setDaemon(true);
                 return t;
             });
+    private final java.util.concurrent.ExecutorService artExec =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "clusterpad-art");
+                t.setDaemon(true);
+                return t;
+            });
     private final java.util.concurrent.atomic.AtomicInteger lrcGen = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger artGen = new java.util.concurrent.atomic.AtomicInteger();
 
     private void slog(String m) { AppLog.log(this, "MEDIA", m); }
 
@@ -172,10 +179,10 @@ public class NavNotificationService extends NotificationListenerService {
         }
     };
 
-    private static class LrcData {
+    public static class LrcData {
         static final LrcData EMPTY = new LrcData(new long[0], new String[0]);
-        final long[] times;
-        final String[] lines;
+        public final long[] times;
+        public final String[] lines;
         LrcData(long[] t, String[] l) { times = t; lines = l; }
         int lineAt(long pos) {
             int lo = 0, hi = times.length - 1, ans = -1;
@@ -881,16 +888,35 @@ public class NavNotificationService extends NotificationListenerService {
         });
     }
 
-    private static LrcData parseLrc(String text) {
+    private static final Pattern LRC_TAG = Pattern.compile("\\[(\\d+):(\\d+(?:[.:]\\d+)?)\\]");
+
+    /** Pure-Java multi-timestamp LRC parser (handles [00:12.00][00:45.00]Chorus cleanly). */
+    public static LrcData parseLrc(String text) {
+        if (text == null || text.isEmpty()) return new LrcData(new long[0], new String[0]);
         List<long[]> ts = new ArrayList<>();
         List<String> ls = new ArrayList<>();
         for (String raw : text.split("\\r?\\n")) {
-            Matcher m = LRC_LINE.matcher(raw.trim());
-            if (!m.matches()) continue;
-            long ms = Long.parseLong(m.group(1)) * 60000L
-                    + (long) (Double.parseDouble(m.group(2).replace(':', '.')) * 1000);
-            String t = m.group(3).trim();
-            if (!t.isEmpty() && !isCreditLine(t)) { ts.add(new long[]{ms}); ls.add(t); }
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            Matcher m = LRC_TAG.matcher(line);
+            List<Long> times = new ArrayList<>();
+            int lastEnd = 0;
+            while (m.find()) {
+                if (m.start() > lastEnd && !line.substring(lastEnd, m.start()).trim().isEmpty()) {
+                    break;
+                }
+                long ms = Long.parseLong(m.group(1)) * 60000L
+                        + (long) (Double.parseDouble(m.group(2).replace(':', '.')) * 1000);
+                times.add(ms);
+                lastEnd = m.end();
+            }
+            if (times.isEmpty()) continue;
+            String body = line.substring(lastEnd).trim();
+            if (body.isEmpty() || isCreditLine(body)) continue;
+            for (long ms : times) {
+                ts.add(new long[]{ms});
+                ls.add(body);
+            }
         }
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < ts.size(); i++) order.add(i);
@@ -1080,51 +1106,64 @@ public class NavNotificationService extends NotificationListenerService {
         final String fKey = curKey;
         final String fSong = lastSongTitle;
         final String fSinger = lastSongArtist;
+        final int myGen = artGen.incrementAndGet();
 
-        lrcExec.submit(() -> {
+        artExec.submit(() -> {
             try {
+                if (myGen != artGen.get()) return;
                 // Fast path: in-memory cache hit
                 byte[] cached = memArtCache.get(fKey);
                 if (cached != null) {
-                    deliverAlbumJpeg(cached, fSong);
+                    if (myGen == artGen.get() && fKey.equals(curKey)) {
+                        deliverAlbumJpeg(cached, fSong);
+                    }
                     return;
                 }
                 android.graphics.Bitmap src = fLocal;
                 boolean ownSrc = false;
                 if ((src == null || src.isRecycled()) && fUri != null && !fUri.isEmpty()) {
                     try {
-                        if (fUri.startsWith("http")) {
+                        if (fUri.startsWith("https://") && LyricProviders.isAllowedCoverUrl(fUri)) {
                             byte[] raw = LyricProviders.httpGetBytes(fUri, null, 512 * 1024);
-                            src = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                            src = decodeSampledBytes(raw, 192);
                             ownSrc = (src != null);
                         } else if (fUri.startsWith("content://") || fUri.startsWith("file://")) {
-                            try (InputStream is = getContentResolver().openInputStream(android.net.Uri.parse(fUri))) {
-                                if (is != null) {
-                                    src = android.graphics.BitmapFactory.decodeStream(is);
-                                    ownSrc = (src != null);
-                                }
+                            byte[] raw = readUriLimited(android.net.Uri.parse(fUri), 2 * 1024 * 1024);
+                            if (raw != null) {
+                                src = decodeSampledBytes(raw, 192);
+                                ownSrc = (src != null);
                             }
                         }
                     } catch (Throwable ignored) {}
                 }
+                if (myGen != artGen.get()) {
+                    if (ownSrc && src != null) src.recycle();
+                    return;
+                }
                 // Online album cover lookup (NetEase / QQ / iTunes) for Bluetooth AVRCP tracks!
                 if ((src == null || src.isRecycled()) && !isVideoMode && !fSong.isEmpty()) {
                     String url = LyricProviders.fetchAlbumCoverUrl(fSong, fSinger);
-                    if (url != null) {
+                    if (url != null && myGen == artGen.get()) {
                         try {
                             byte[] raw = LyricProviders.httpGetBytes(url, null, 512 * 1024);
-                            src = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                            src = decodeSampledBytes(raw, 192);
                             ownSrc = (src != null);
                         } catch (Throwable ignored) {}
                     }
                 }
+                if (myGen != artGen.get()) {
+                    if (ownSrc && src != null) src.recycle();
+                    return;
+                }
                 if (src == null || src.isRecycled() || src.getWidth() <= 0 || src.getHeight() <= 0) {
-                    lastAlbumHash = 0;
-                    lastAlbumThumb = null;
-                    lastAlbumWrappedJpeg = null;
-                    if (ReverseChannel.get().supportsV3()) {
-                        Protocol.fromPrefs(getApplicationContext())
-                                .sendForce(Protocol.setImage(Protocol.ID_ALBUM_ART, "AlbumDefault"));
+                    if (myGen == artGen.get() && fKey.equals(curKey)) {
+                        lastAlbumHash = 0;
+                        lastAlbumThumb = null;
+                        lastAlbumWrappedJpeg = null;
+                        if (ReverseChannel.get().supportsV3()) {
+                            Protocol.fromPrefs(getApplicationContext())
+                                    .sendForce(Protocol.setImage(Protocol.ID_ALBUM_ART, "AlbumDefault"));
+                        }
                     }
                     return;
                 }
@@ -1140,16 +1179,54 @@ public class NavNotificationService extends NotificationListenerService {
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
                 sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos);
                 byte[] jb = bos.toByteArray();
-                lastAlbumThumb = sq;
                 byte[] wrapped = VideoEncoderV3.wrapJpegFrame(96, 96, jb);
                 if (wrapped != null && wrapped.length <= 16384) {
                     memArtCache.put(fKey, wrapped);
-                    if (fKey.equals(curKey)) deliverAlbumJpeg(wrapped, fSong);
+                    if (myGen == artGen.get() && fKey.equals(curKey)) {
+                        lastAlbumThumb = sq;
+                        deliverAlbumJpeg(wrapped, fSong);
+                    } else {
+                        sq.recycle();
+                    }
+                } else {
+                    sq.recycle();
                 }
             } catch (Throwable t) {
                 slog("专辑封面处理失败: " + t.getMessage());
             }
         });
+    }
+
+    private static android.graphics.Bitmap decodeSampledBytes(byte[] raw, int reqMinSide) {
+        if (raw == null || raw.length < 16) return null;
+        android.graphics.BitmapFactory.Options b = new android.graphics.BitmapFactory.Options();
+        b.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length, b);
+        int ow = b.outWidth, oh = b.outHeight;
+        if (ow <= 0 || oh <= 0 || (long) ow * oh > 16_000_000L) return null;
+        int sample = 1;
+        int shortSide = Math.min(ow, oh);
+        while (shortSide / (sample * 2) >= reqMinSide) sample *= 2;
+        android.graphics.BitmapFactory.Options opt = new android.graphics.BitmapFactory.Options();
+        opt.inSampleSize = sample;
+        opt.inPreferredConfig = android.graphics.Bitmap.Config.RGB_565;
+        return android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.length, opt);
+    }
+
+    private byte[] readUriLimited(android.net.Uri uri, int maxBytes) {
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is == null) return null;
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(8192);
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                if (bos.size() + n > maxBytes) return null;
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private void deliverAlbumJpeg(byte[] wrapped, String title) {

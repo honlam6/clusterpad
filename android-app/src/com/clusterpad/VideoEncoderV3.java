@@ -3,27 +3,19 @@ package com.clusterpad;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.CRC32;
 
 /**
- * Pure-Java ClusterPad v3.0 video encoder & UDP chunker (host-testable, zero Android deps).
- *
- * Wire formats matching firmware/cp_firmware.c byte-for-byte:
- *  - fmt 6 (Tile-Delta RLE-16 RGB565):
- *      [u16 w][u16 h][u16 tileCount]
- *      tile: [u16 tx][u16 ty][u16 tw][u16 th][u16 payloadBytes][rle16 stream...]
- *      rle16 token:
- *        (tag & 0x80) != 0 -> repeat (tag & 0x7F)+1 of next LE u16 pixel
- *        (tag & 0x80) == 0 -> literal (tag+1) LE u16 pixels
- *  - fmt 7 (Baseline JPEG -> RGB565):
- *      [u16 w][u16 h][jpeg bytes...]
- *  - UDP 10005 datagram packet (CPV3):
- *      [u32 magic 0x33565043][u16 frameId][u16 chunkIdx][u16 totalChunks]
- *      [u8 fmt][u8 flags][u16 byteOffset][payload <= 1380 B]
+ * Pure-Java ClusterPad v3.3 video encoder & UDP chunker (host-testable, zero Android deps).
+ * Uses bounded reusable Scratch buffers to eliminate per-tile/per-frame GC churn.
  */
 public final class VideoEncoderV3 {
     public static final int FMT_RAW  = 5;
     public static final int FMT_TILE = 6;
     public static final int FMT_JPEG = 7;
+
+    public static final int FLAG_KEYFRAME = 0x01;
+    public static final int FLAG_CRC32    = 0x04;
 
     public static final int PIP_W = 480;
     public static final int PIP_H = 320;
@@ -37,22 +29,51 @@ public final class VideoEncoderV3 {
     public static final int MAX_CHUNKS = 64;
     public static final int TILE_SIZE = 32;
 
+    /** Reusable per-encoder scratch state (guarded by caller's lock) for bounded/zero-churn encoding. */
+    public static final class Scratch {
+        final short[] tileFlat = new short[TILE_SIZE * TILE_SIZE];
+        final byte[] tileBuf = new byte[TILE_SIZE * TILE_SIZE * 3 + 16];
+        final byte[] outBuf = new byte[MAX_SLOT_BYTES];
+        final CRC32 crc32 = new CRC32();
+    }
+
     private VideoEncoderV3() {}
+
+    /** Backward-compatible convenience overload. */
+    public static byte[] encodeTileDeltaRle16(short[] curr, short[] prev, int w, int h, boolean forceFull) {
+        return encodeTileDeltaRle16(curr, prev, w, h, forceFull, new Scratch());
+    }
 
     /**
      * Encode dirty 32x32 tiles between prevRgb565 (may be null for keyframe) and currRgb565.
-     * Returns null if encoded size exceeds MAX_SLOT_BYTES (caller should fall back to JPEG).
+     * Returns empty byte[0] if identical, or null if encoded size exceeds maxAllowedBytes.
      */
-    public static byte[] encodeTileDeltaRle16(short[] curr, short[] prev, int w, int h, boolean forceFull) {
-        if (curr == null || curr.length < w * h || w <= 0 || h <= 0) return null;
-        ByteArrayOutputStream out = new ByteArrayOutputStream(16384);
-        // Reserve 6-byte header
-        out.write(w & 0xFF); out.write((w >> 8) & 0xFF);
-        out.write(h & 0xFF); out.write((h >> 8) & 0xFF);
-        out.write(0); out.write(0); // placeholder for tileCount
+    public static byte[] encodeTileDeltaRle16(short[] curr, short[] prev, int w, int h,
+                                              boolean forceFull, Scratch sc) {
+        int len = encodeTileDeltaInto(curr, prev, w, h, forceFull, sc, MAX_SLOT_BYTES - 4);
+        if (len < 0) return null;
+        if (len == 0) return new byte[0];
+        byte[] res = new byte[len];
+        System.arraycopy(sc.outBuf, 0, res, 0, len);
+        return res;
+    }
 
+    /**
+     * Encode directly into sc.outBuf with zero heap allocations.
+     * Returns: 0 = identical frame, >0 = encoded byte length in sc.outBuf, -1 = too large (use JPEG).
+     */
+    public static int encodeTileDeltaInto(short[] curr, short[] prev, int w, int h,
+                                          boolean forceFull, Scratch sc, int maxBytes) {
+        if (curr == null || sc == null || curr.length < w * h || w <= 0 || h <= 0) return -1;
+        int limit = Math.min(maxBytes, sc.outBuf.length);
+        byte[] out = sc.outBuf;
+        out[0] = (byte) (w & 0xFF);
+        out[1] = (byte) ((w >> 8) & 0xFF);
+        out[2] = (byte) (h & 0xFF);
+        out[3] = (byte) ((h >> 8) & 0xFF);
+        int pos = 6;
         int tileCount = 0;
-        byte[] tileBuf = new byte[TILE_SIZE * TILE_SIZE * 3 + 16];
+
         for (int ty = 0; ty < h; ty += TILE_SIZE) {
             int th = Math.min(TILE_SIZE, h - ty);
             for (int tx = 0; tx < w; tx += TILE_SIZE) {
@@ -61,24 +82,24 @@ public final class VideoEncoderV3 {
                         && tileEquals(curr, prev, w, tx, ty, tw, th)) {
                     continue;
                 }
-                int plen = rle16Tile(curr, w, tx, ty, tw, th, tileBuf);
-                if (out.size() + 10 + plen > MAX_SLOT_BYTES) {
-                    return null; // Too busy for lossless tile delta -> use JPEG!
+                int plen = rle16Tile(curr, w, tx, ty, tw, th, sc.tileFlat, sc.tileBuf);
+                if (pos + 10 + plen > limit) {
+                    return -1; // Too busy for lossless tile delta -> use JPEG!
                 }
-                out.write(tx & 0xFF); out.write((tx >> 8) & 0xFF);
-                out.write(ty & 0xFF); out.write((ty >> 8) & 0xFF);
-                out.write(tw & 0xFF); out.write((tw >> 8) & 0xFF);
-                out.write(th & 0xFF); out.write((th >> 8) & 0xFF);
-                out.write(plen & 0xFF); out.write((plen >> 8) & 0xFF);
-                out.write(tileBuf, 0, plen);
+                out[pos++] = (byte) (tx & 0xFF); out[pos++] = (byte) ((tx >> 8) & 0xFF);
+                out[pos++] = (byte) (ty & 0xFF); out[pos++] = (byte) ((ty >> 8) & 0xFF);
+                out[pos++] = (byte) (tw & 0xFF); out[pos++] = (byte) ((tw >> 8) & 0xFF);
+                out[pos++] = (byte) (th & 0xFF); out[pos++] = (byte) ((th >> 8) & 0xFF);
+                out[pos++] = (byte) (plen & 0xFF); out[pos++] = (byte) ((plen >> 8) & 0xFF);
+                System.arraycopy(sc.tileBuf, 0, out, pos, plen);
+                pos += plen;
                 tileCount++;
             }
         }
-        if (tileCount == 0) return new byte[0]; // Identical frame -> skip network send!
-        byte[] res = out.toByteArray();
-        res[4] = (byte) (tileCount & 0xFF);
-        res[5] = (byte) ((tileCount >> 8) & 0xFF);
-        return res;
+        if (tileCount == 0) return 0;
+        out[4] = (byte) (tileCount & 0xFF);
+        out[5] = (byte) ((tileCount >> 8) & 0xFF);
+        return pos;
     }
 
     private static boolean tileEquals(short[] a, short[] b, int stride, int tx, int ty, int tw, int th) {
@@ -91,9 +112,9 @@ public final class VideoEncoderV3 {
         return true;
     }
 
-    private static int rle16Tile(short[] img, int stride, int tx, int ty, int tw, int th, byte[] dst) {
+    private static int rle16Tile(short[] img, int stride, int tx, int ty, int tw, int th,
+                                 short[] flat, byte[] dst) {
         int n = tw * th;
-        short[] flat = new short[n];
         int k = 0;
         for (int y = 0; y < th; y++) {
             int row = (ty + y) * stride + tx;
@@ -143,6 +164,19 @@ public final class VideoEncoderV3 {
         return out;
     }
 
+    /** Append 4-byte LE IEEE CRC32 in-place inside buf[0..len+4). Returns len+4, or -1 if out of room. */
+    public static int appendCrc32InPlace(byte[] buf, int len, CRC32 crc) {
+        if (buf == null || len < 4 || len + 4 > MAX_SLOT_BYTES || len + 4 > buf.length) return -1;
+        crc.reset();
+        crc.update(buf, 0, len);
+        int v = (int) crc.getValue();
+        buf[len]     = (byte) (v & 0xFF);
+        buf[len + 1] = (byte) ((v >>> 8) & 0xFF);
+        buf[len + 2] = (byte) ((v >>> 16) & 0xFF);
+        buf[len + 3] = (byte) ((v >>> 24) & 0xFF);
+        return len + 4;
+    }
+
     /** Split a compressed frame payload (<= 64 KB) into CPV3 UDP 10005 datagrams. */
     public static List<byte[]> chunkUdp(int frameId, int fmt, int flags, byte[] framePayload) {
         if (framePayload == null || framePayload.length == 0 || framePayload.length > MAX_SLOT_BYTES) return null;
@@ -153,24 +187,29 @@ public final class VideoEncoderV3 {
         for (int c = 0; c < totalChunks; c++) {
             int len = Math.min(UDP_MAX_PAYLOAD, framePayload.length - off);
             byte[] pkt = new byte[UDP_HDR_BYTES + len];
-            pkt[0] = (byte) (UDP_MAGIC & 0xFF);
-            pkt[1] = (byte) ((UDP_MAGIC >> 8) & 0xFF);
-            pkt[2] = (byte) ((UDP_MAGIC >> 16) & 0xFF);
-            pkt[3] = (byte) ((UDP_MAGIC >> 24) & 0xFF);
-            pkt[4] = (byte) (frameId & 0xFF);
-            pkt[5] = (byte) ((frameId >> 8) & 0xFF);
-            pkt[6] = (byte) (c & 0xFF);
-            pkt[7] = (byte) ((c >> 8) & 0xFF);
-            pkt[8] = (byte) (totalChunks & 0xFF);
-            pkt[9] = (byte) ((totalChunks >> 8) & 0xFF);
-            pkt[10] = (byte) (fmt & 0xFF);
-            pkt[11] = (byte) (flags & 0xFF);
-            pkt[12] = (byte) (off & 0xFF);
-            pkt[13] = (byte) ((off >> 8) & 0xFF);
+            writeUdpHeader(pkt, frameId, c, totalChunks, fmt, flags, off);
             System.arraycopy(framePayload, off, pkt, UDP_HDR_BYTES, len);
             pkts.add(pkt);
             off += len;
         }
         return pkts;
+    }
+
+    public static void writeUdpHeader(byte[] pkt, int frameId, int chunkIdx, int totalChunks,
+                                      int fmt, int flags, int byteOffset) {
+        pkt[0] = (byte) (UDP_MAGIC & 0xFF);
+        pkt[1] = (byte) ((UDP_MAGIC >> 8) & 0xFF);
+        pkt[2] = (byte) ((UDP_MAGIC >> 16) & 0xFF);
+        pkt[3] = (byte) ((UDP_MAGIC >> 24) & 0xFF);
+        pkt[4] = (byte) (frameId & 0xFF);
+        pkt[5] = (byte) ((frameId >> 8) & 0xFF);
+        pkt[6] = (byte) (chunkIdx & 0xFF);
+        pkt[7] = (byte) ((chunkIdx >> 8) & 0xFF);
+        pkt[8] = (byte) (totalChunks & 0xFF);
+        pkt[9] = (byte) ((totalChunks >> 8) & 0xFF);
+        pkt[10] = (byte) (fmt & 0xFF);
+        pkt[11] = (byte) (flags & 0xFF);
+        pkt[12] = (byte) (byteOffset & 0xFF);
+        pkt[13] = (byte) ((byteOffset >> 8) & 0xFF);
     }
 }

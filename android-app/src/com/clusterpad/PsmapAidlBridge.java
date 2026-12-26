@@ -91,13 +91,11 @@ public class PsmapAidlBridge {
                     case CB_ON_STOP_NAVI: {
                         data.readString();
                         if (reply != null) reply.writeNoException();
-                        AppLog.log(ctx, "PSMAP", "onWidgetStopNavi -> 隐藏导航卡");
-                        NavController.hideCard(ctx);
+                        AppLog.log(ctx, "PSMAP", "onWidgetStopNavi -> 清除 psmap 导航源");
+                        NavController.clearSource(ctx, NavController.SRC_PSMAP, "onWidgetStopNavi");
                         return true;
                     }
                     default: {
-                        // Acknowledge other callbacks (lane/bitmap/exit/baojun) cleanly and
-                        // also parse any JSON string containing TBT keys in case a ROM shifts the code!
                         if (code >= FIRST_CALL_TRANSACTION && code <= 20) {
                             String desc = null, payload = null;
                             try { desc = data.readString(); } catch (Throwable ignored) {}
@@ -105,7 +103,9 @@ public class PsmapAidlBridge {
                             if (reply != null) reply.writeNoException();
                             String p = (payload != null && payload.trim().startsWith("{")) ? payload
                                     : ((desc != null && desc.trim().startsWith("{")) ? desc : (payload != null ? payload : desc));
-                            if (p != null && p.trim().startsWith("{")) {
+                            // Only treat unknown codes as TBT if they explicitly carry structured TBT keys
+                            if (p != null && p.trim().startsWith("{")
+                                    && (p.contains("distanceNextRoad") || p.contains("routeRemainDis") || p.contains("maneuverIcon"))) {
                                 lastCallbackAt = SystemClock.elapsedRealtime();
                                 handleTbtJson(p.trim());
                             }

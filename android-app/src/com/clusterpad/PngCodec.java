@@ -8,11 +8,8 @@ import java.util.zip.Deflater;
 
 /**
  * Pure-Java PNG codec for the exact format the cluster firmware renders reliably:
- * 8-bit RGBA (color type 6, bit depth 8), non-interlaced, with valid chunk CRCs.
- *
- * Android's Bitmap.compress(PNG) may emit palette/RGB/16-bit variants depending on
- * the source bitmap; this encoder always writes RGBA8 so palette PNGs or gray images
- * can never break the cluster renderer. No Android dependencies -> host-testable.
+ * 8-bit RGBA (color type 6, bit depth 8), compression 0, filter 0, non-interlaced,
+ * with at least one non-empty IDAT chunk and valid chunk CRCs.
  */
 public final class PngCodec {
     private PngCodec() {}
@@ -20,17 +17,29 @@ public final class PngCodec {
     private static final byte[] SIG = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 
     public static final class Info {
-        public int width, height, bitDepth, colorType, interlace;
+        public int width, height, bitDepth, colorType, compressionMethod, filterMethod, interlace;
+        public int idatCount;
+        public long idatBytes;
         public String error;
 
         public boolean ok() { return error == null; }
-        public boolean isRgba8() { return error == null && bitDepth == 8 && colorType == 6; }
+        public boolean isRgba8() {
+            return error == null
+                    && bitDepth == 8
+                    && colorType == 6
+                    && compressionMethod == 0
+                    && filterMethod == 0
+                    && interlace == 0
+                    && idatCount > 0
+                    && idatBytes > 0;
+        }
         public boolean isPalette() { return error == null && colorType == 3; }
 
         @Override public String toString() {
             if (!ok()) return "invalid(" + error + ")";
             return width + "x" + height + " depth=" + bitDepth + " colorType=" + colorType
-                    + (colorType == 6 ? "(RGBA)" : colorType == 2 ? "(RGB)" : colorType == 3 ? "(PALETTE)" : "");
+                    + " comp=" + compressionMethod + " flt=" + filterMethod + " ilace=" + interlace
+                    + " idat=" + idatCount + "(" + idatBytes + "B)";
         }
     }
 
@@ -42,7 +51,7 @@ public final class PngCodec {
         b[p] = (byte) (v >>> 24); b[p + 1] = (byte) (v >>> 16); b[p + 2] = (byte) (v >>> 8); b[p + 3] = (byte) v;
     }
 
-    /** Parse and fully validate PNG structure + chunk CRCs. */
+    /** Parse and strictly validate PNG structure + IHDR fields + IDAT presence + chunk CRCs. */
     public static Info inspect(byte[] png) {
         Info info = new Info();
         if (png == null || png.length < 8) { info.error = "PNG 数据为空"; return info; }
@@ -74,13 +83,24 @@ public final class PngCodec {
                 info.height = be32(png, dataOff + 4);
                 info.bitDepth = png[dataOff + 8] & 0xFF;
                 info.colorType = png[dataOff + 9] & 0xFF;
+                info.compressionMethod = png[dataOff + 10] & 0xFF;
+                info.filterMethod = png[dataOff + 11] & 0xFF;
                 info.interlace = png[dataOff + 12] & 0xFF;
                 gotIhdr = true;
                 if (info.width <= 0 || info.height <= 0 || info.width > 16384 || info.height > 16384) {
                     info.error = "PNG 尺寸异常 " + info.width + "x" + info.height;
                     return info;
                 }
+                if (info.compressionMethod != 0 || info.filterMethod != 0 || info.interlace > 1) {
+                    info.error = "PNG IHDR 参数非法 (comp=" + info.compressionMethod
+                            + " flt=" + info.filterMethod + " ilace=" + info.interlace + ")";
+                    return info;
+                }
+            } else if ("IDAT".equals(type)) {
+                info.idatCount++;
+                info.idatBytes += dataLen;
             } else if ("IEND".equals(type)) {
+                if (dataLen != 0) { info.error = "PNG IEND 长度非零"; return info; }
                 gotIend = true;
                 p += 12 + dataLen;
                 break;
@@ -88,6 +108,7 @@ public final class PngCodec {
             p += 12 + dataLen;
         }
         if (!gotIhdr) info.error = "PNG 缺少 IHDR";
+        else if (info.idatCount == 0 || info.idatBytes <= 0) info.error = "PNG 缺少有效 IDAT 像素块";
         else if (!gotIend) info.error = "PNG 缺少 IEND";
         else if (p != png.length) info.error = "PNG 尾部有多余数据";
         return info;

@@ -45,10 +45,13 @@ public class NavController {
         f.addAction(AMAP_ACTION);
         f.addAction(BAIDU_ACTION);
         f.addAction(AUTONAVI_UPDATE_ACTION);
+        return f;
+    }
+
+    public static IntentFilter customCarPlayIntentFilter() {
+        IntentFilter f = new IntentFilter();
         f.addAction(CARPLAY_ACTION);
         f.addAction(CARPLAY_ACTION_2);
-        f.addAction(XIAOLING_CARPLAY_ACTION);
-        f.addAction(XIAOLING_CARPLAY_ACTION_2);
         return f;
     }
 
@@ -64,11 +67,11 @@ public class NavController {
 
     private static final Map<String, Integer> PRIORITY = new HashMap<>();
     static {
-        PRIORITY.put(SRC_PSMAP, 4);
-        PRIORITY.put(SRC_AMAP, 4);
-        PRIORITY.put(SRC_OTHER, 4);
-        PRIORITY.put(SRC_A11Y, 3);
-        PRIORITY.put(SRC_NOTIF, 2);
+        PRIORITY.put(SRC_PSMAP, 5);
+        PRIORITY.put(SRC_AMAP, 5);
+        PRIORITY.put(SRC_OTHER, 3);
+        PRIORITY.put(SRC_A11Y, 2);
+        PRIORITY.put(SRC_NOTIF, 1);
     }
     private static final Map<String, Long> SOURCE_AT = new HashMap<>();
     private static volatile String displayedSource = "";
@@ -301,9 +304,8 @@ public class NavController {
         return sb.toString();
     }
 
-    private static synchronized boolean acceptSource(String source, long now) {
-        Long prev = SOURCE_AT.get(source);
-        boolean wasActive = prev != null && now - prev < NAV_TIMEOUT_MS;
+    /** Package/test-visible arbiter: higher priority or expired current wins; equal priority never steals! */
+    static synchronized boolean acceptSource(String source, long now) {
         SOURCE_AT.put(source, now);
         String cur = displayedSource;
         boolean curActive = false;
@@ -313,13 +315,23 @@ public class NavController {
         }
         int ps = PRIORITY.containsKey(source) ? PRIORITY.get(source) : 0;
         int pc = cur != null && PRIORITY.containsKey(cur) ? PRIORITY.get(cur) : -1;
-        if (cur == null || cur.isEmpty() || cur.equals(source) || !curActive
-                || ps > pc || (!wasActive && ps >= pc)) {
+        if (cur == null || cur.isEmpty() || cur.equals(source) || !curActive || ps > pc) {
             displayedSource = source;
             lastAnyNavAt = now;
             return true;
         }
         return false;
+    }
+
+    static synchronized void resetArbiterForTest() {
+        SOURCE_AT.clear();
+        displayedSource = "";
+        lastAnyNavAt = 0;
+        cardVisible = false;
+    }
+
+    static synchronized String currentDisplayedSource() {
+        return displayedSource;
     }
 
     public static synchronized void clearSource(Context ctx, String source, String reason) {
@@ -786,6 +798,10 @@ public class NavController {
                 }
                 return;
             }
+            // Only accept known guide/TBT/traffic protocolIds (or legacy payloads without protocolId)
+            boolean allowedPid = (pid == -1 || pid == 10001 || pid == 10029 || pid == 10054
+                    || pid == 30401 || pid == 30402 || pid == 30403 || pid == 30404 || pid == 30405);
+            if (!allowedPid) return;
             String lightsRaw = data.optString("lightsData", data.optString("trafficLightInfos", ""));
             if (!lightsRaw.isEmpty()) {
                 List<TrafficLights.DirLight> lights = TrafficLights.parse(lightsRaw);
@@ -851,13 +867,15 @@ public class NavController {
         String[][] words = {
                 {"掉头", "NavTurn_Uturn"}, {"调头", "NavTurn_Uturn"},
                 {"到达目的地", "NavTurn_Arrive"}, {"目的地在", "NavTurn_Arrive"}, {"终点", "NavTurn_Arrive"},
-                {"环岛", "NavTurn_Uturn"},
                 {"左前方", "NavTurn_SlightLeft"}, {"左前", "NavTurn_SlightLeft"},
                 {"右前方", "NavTurn_SlightRight"}, {"右前", "NavTurn_SlightRight"},
                 {"左后方", "NavTurn_Uturn"}, {"左后", "NavTurn_Uturn"},
                 {"右后方", "NavTurn_Uturn"}, {"右后", "NavTurn_Uturn"},
-                {"靠左", "NavTurn_Left"}, {"左转", "NavTurn_Left"}, {"向左", "NavTurn_Left"}, {"左侧行驶", "NavTurn_Left"},
-                {"靠右", "NavTurn_Right"}, {"右转", "NavTurn_Right"}, {"向右", "NavTurn_Right"}, {"右侧行驶", "NavTurn_Right"},
+                {"靠左", "NavTurn_SlightLeft"}, {"左侧行驶", "NavTurn_SlightLeft"},
+                {"靠右", "NavTurn_SlightRight"}, {"右侧行驶", "NavTurn_SlightRight"},
+                {"左转", "NavTurn_Left"}, {"向左", "NavTurn_Left"},
+                {"右转", "NavTurn_Right"}, {"向右", "NavTurn_Right"},
+                {"环岛", "NavTurn_Straight"},
                 {"直行", "NavTurn_Straight"}, {"继续前行", "NavTurn_Straight"}, {"继续行驶", "NavTurn_Straight"}
         };
         int bestPos = Integer.MAX_VALUE;

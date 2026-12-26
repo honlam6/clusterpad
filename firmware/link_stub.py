@@ -7,12 +7,15 @@ Outputs:
   - flat binary bytes
   - symbol address dict (must contain hook114 == STUB_VA, rev_init, awtk_step_hook)
 """
+import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+BUILD_DIR = os.path.join(HERE, "build")
 STUB_VA = 0x20289700
 
 SHF_ALLOC = 0x2
@@ -34,19 +37,37 @@ R_ARM_MOVW_ABS_NC = 43
 R_ARM_MOVT_ABS = 44
 
 
-def compile_objects():
-    tramp_s = os.path.join(HERE, "cp_trampoline.s")
-    tramp_o = os.path.join(HERE, "cp_trampoline.o")
-    fw_c = os.path.join(HERE, "cp_firmware.c")
-    fw_o = os.path.join(HERE, "cp_firmware.o")
-
-    common = [
-        "xcrun", "clang",
+def _arm_clang_cmd():
+    if sys.platform == "darwin" and shutil.which("xcrun"):
+        base = ["xcrun", "clang"]
+    else:
+        base = [shutil.which("clang") or "clang"]
+    return base + [
         "--target=arm-none-eabi",
         "-march=armv7-a",
         "-marm",
         "-mfloat-abi=soft",
     ]
+
+
+def assemble_recovery():
+    os.makedirs(BUILD_DIR, exist_ok=True)
+    rec_s = os.path.join(HERE, "stub_recovery.s")
+    rec_o = os.path.join(BUILD_DIR, "stub_recovery.o")
+    r = subprocess.run(_arm_clang_cmd() + ["-c", rec_s, "-o", rec_o], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("assemble stub_recovery.s failed:\n" + r.stderr)
+    return rec_o
+
+
+def compile_objects():
+    os.makedirs(BUILD_DIR, exist_ok=True)
+    tramp_s = os.path.join(HERE, "cp_trampoline.s")
+    tramp_o = os.path.join(BUILD_DIR, "cp_trampoline.o")
+    fw_c = os.path.join(HERE, "cp_firmware.c")
+    fw_o = os.path.join(BUILD_DIR, "cp_firmware.o")
+
+    common = _arm_clang_cmd()
     r1 = subprocess.run(common + ["-c", tramp_s, "-o", tramp_o], capture_output=True, text=True)
     if r1.returncode != 0:
         raise RuntimeError("assemble cp_trampoline.s failed:\n" + r1.stderr)
@@ -249,7 +270,16 @@ def link_flat(obj_paths, base_va=STUB_VA):
 
 def build_stub(base_va=STUB_VA):
     objs = compile_objects()
-    return link_flat(objs, base_va)
+    blob, syms = link_flat(objs, base_va)
+    os.makedirs(BUILD_DIR, exist_ok=True)
+    sym_path = os.path.join(BUILD_DIR, "stub_symbols.json")
+    with open(sym_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "base_va": base_va,
+            "size": len(blob),
+            "symbols": syms,
+        }, f, indent=2, sort_keys=True)
+    return blob, syms
 
 
 if __name__ == "__main__":

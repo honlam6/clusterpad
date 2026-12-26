@@ -44,21 +44,28 @@ public class ClusterBridgeService extends Service {
     private boolean lastAutoLayout = false;
     private boolean listenersAttached = false;
 
-    private final ReverseChannel.Listener revListener = (connected, endpoint) -> {
-        if (connected) {
-            ui.post(() -> {
-                if (ReverseChannel.get().isPrimaryReady()) {
-                    AppLog.log(this, "BRIDGE", "反向通道重连，执行全量状态重放: " + endpoint);
-                    forceReplayAll("rev-connect");
-                }
-                // Only push custom reverse target over the ACTIVE reverse channel when non-default
-                SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
-                String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP).trim();
-                int rport = ReverseChannel.get().getPort();
-                if (!Protocol.DEFAULT_SRC_IP.equals(src) || rport != ReverseChannel.DEFAULT_PORT) {
-                    Protocol.fromPrefs(this).send(Protocol.setReverseTarget(src, rport));
-                }
-            });
+    private final ReverseChannel.Listener revListener = new ReverseChannel.Listener() {
+        @Override public void onConnectionChanged(boolean connected, String endpoint) {
+            if (connected) {
+                ui.post(() -> {
+                    SharedPreferences sp = getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+                    String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP).trim();
+                    int rport = ReverseChannel.get().getPort();
+                    if (!Protocol.DEFAULT_SRC_IP.equals(src) || rport != ReverseChannel.DEFAULT_PORT) {
+                        Protocol.fromPrefs(ClusterBridgeService.this).send(Protocol.setReverseTarget(src, rport));
+                    }
+                });
+            }
+        }
+
+        @Override public void onReadyChanged(boolean ready, String endpoint) {
+            if (ready) {
+                ui.post(() -> {
+                    AppLog.log(ClusterBridgeService.this, "BRIDGE",
+                            "反向通道就绪(" + ReverseChannel.get().firmwareVersionLabel() + ")，执行全量状态重放: " + endpoint);
+                    forceReplayAll("rev-ready");
+                });
+            }
         }
     };
 

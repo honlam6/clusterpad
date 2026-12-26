@@ -1,0 +1,368 @@
+package com.clusterpad;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.CRC32;
+
+/**
+ * Comprehensive JVM regression test suite verifying every P0/P1/P2 Java fix:
+ *  - P1-1 SafetyGuard code-region SHA-256 verification (blocks tampered hook3/.text with recomputed CRC)
+ *  - P1-3 VehicleState.evaluate (gear, handbrake, negative reverse speed, NaN, missing sensors)
+ *  - P1   Protocol.Sender.frameKey (streamControl/reverseEnable coalescing) & packAtomicBatches
+ *  - P1   NavController priority arbiter (prevents SRC_OTHER stealing SRC_AMAP) & roundabout icon
+ *  - P1   NavNotificationService multi-timestamp LRC parsing
+ *  - P1   FirmwareUpdater non-consecutive retry recovery & immediate abort on DeviceException BREAK
+ *  - P2   PngCodec strict IHDR + IDAT validation (rejects interlace=99 / no-IDAT PNGs)
+ *  - P2   LyricProviders SSRF URL filter
+ *  - NEW  QrCode pure-Java ISO/IEC 18004 encoder verification
+ */
+public class TestSecurityAndProtocol {
+    private static void check(boolean ok, String msg) {
+        if (!ok) throw new RuntimeException("FAIL: " + msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        testPngStrictValidation();
+        testSafetyGuardCodeHash();
+        testVehicleStatePolicy();
+        testProtocolKeysAndBatches();
+        testNavArbiterAndIcons();
+        testMultiTimestampLrc();
+        testFirmwareUpdaterMockServer();
+        testQrCodeEncoder();
+        testSsrfFilter();
+        System.out.println("ALL SECURITY & PROTOCOL JVM TESTS PASSED!");
+    }
+
+    private static void putBe32(byte[] b, int p, int v) {
+        b[p] = (byte) (v >>> 24); b[p + 1] = (byte) (v >>> 16);
+        b[p + 2] = (byte) (v >>> 8); b[p + 3] = (byte) v;
+    }
+
+    private static void writeChunk(ByteArrayOutputStream out, String type, byte[] data) throws Exception {
+        byte[] hdr = new byte[8];
+        putBe32(hdr, 0, data.length);
+        byte[] t = type.getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(t, 0, hdr, 4, 4);
+        out.write(hdr);
+        out.write(data);
+        CRC32 crc = new CRC32();
+        crc.update(t);
+        crc.update(data);
+        byte[] c = new byte[4];
+        putBe32(c, 0, (int) crc.getValue());
+        out.write(c);
+    }
+
+    private static void testPngStrictValidation() throws Exception {
+        // Construct malformed PNG with valid CRCs: interlace=99, comp=99, filter=99, NO IDAT
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        bos.write(new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A});
+        byte[] ihdr = new byte[13];
+        putBe32(ihdr, 0, 16);
+        putBe32(ihdr, 4, 16);
+        ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 99; ihdr[11] = 99; ihdr[12] = 99;
+        writeChunk(bos, "IHDR", ihdr);
+        writeChunk(bos, "IEND", new byte[0]);
+        PngCodec.Info info = PngCodec.inspect(bos.toByteArray());
+        check(!info.ok() && !info.isRgba8(), "malformed IHDR + missing IDAT must be rejected");
+
+        // Valid IHDR but NO IDAT
+        bos.reset();
+        bos.write(new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A});
+        ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+        writeChunk(bos, "IHDR", ihdr);
+        writeChunk(bos, "IEND", new byte[0]);
+        info = PngCodec.inspect(bos.toByteArray());
+        check(!info.ok() && !info.isRgba8(), "missing IDAT must be rejected");
+        System.out.println("[PASS] PngCodec strict IHDR + IDAT validation");
+    }
+
+    private static void testSafetyGuardCodeHash() throws Exception {
+        File manifestFile = new File("android-app/assets/firmware_manifest.properties");
+        if (!manifestFile.isFile()) manifestFile = new File("assets/firmware_manifest.properties");
+        check(manifestFile.isFile(), "firmware_manifest.properties missing");
+
+        SafetyGuard.Manifest manifest;
+        try (FileInputStream fis = new FileInputStream(manifestFile)) {
+            manifest = SafetyGuard.Manifest.parse(fis);
+        }
+
+        File fwDir = new File("firmware");
+        if (!fwDir.isDirectory()) fwDir = new File("../firmware");
+
+        // 1. Official full, recovery, assets-only must all pass with exact mode
+        SafetyGuard.Report rf = new SafetyGuard.Report();
+        SafetyGuard.inspectFirmwareFile(new File(fwDir, "update_final.bin"), manifest, rf);
+        check(rf.structureOk && rf.crcOk && rf.boundaryOk && "full".equals(rf.detectedMode),
+                "official full must pass: " + rf.summary());
+
+        SafetyGuard.Report rr = new SafetyGuard.Report();
+        SafetyGuard.inspectFirmwareFile(new File(fwDir, "update_recovery.bin"), manifest, rr);
+        check(rr.structureOk && rr.crcOk && rr.boundaryOk && "recovery".equals(rr.detectedMode),
+                "official recovery must pass: " + rr.summary());
+
+        SafetyGuard.Report ra = new SafetyGuard.Report();
+        SafetyGuard.inspectFirmwareFile(new File(fwDir, "update_assets.bin"), manifest, ra);
+        check(ra.structureOk && ra.crcOk && ra.boundaryOk && "assets-only".equals(ra.detectedMode),
+                "official assets-only must pass: " + ra.summary());
+
+        // 2. Tamper hook3 + 1 byte of .text and recompute UPDF CRC -> MUST FAIL!
+        byte[] stock = java.nio.file.Files.readAllBytes(new File(fwDir, "update_assets.bin").toPath());
+        int hook3Off = (int) SafetyGuard.HOOK3_FILE_OFF;
+        stock[hook3Off] = 0x00; stock[hook3Off + 1] = 0x01; stock[hook3Off + 2] = 0x00; stock[hook3Off + 3] = (byte) 0xEB;
+        stock[0x40100] ^= 0x55;
+        // Recompute header CRC
+        stock[0x0C] = stock[0x0D] = stock[0x0E] = stock[0x0F] = 0;
+        int newCrc = FirmwarePacker.crcMpeg2(stock, 0, stock.length, 0xFFFFFFFF);
+        stock[0x0C] = (byte) newCrc; stock[0x0D] = (byte) (newCrc >>> 8);
+        stock[0x0E] = (byte) (newCrc >>> 16); stock[0x0F] = (byte) (newCrc >>> 24);
+
+        File tampered = File.createTempFile("tampered_fw_", ".bin");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tampered)) { fos.write(stock); }
+            String stockErr = SafetyGuard.validateStockUpdateFile(tampered, manifest);
+            check(stockErr != null, "tampered firmware MUST NOT validate as stock!");
+            SafetyGuard.Report rt = new SafetyGuard.Report();
+            SafetyGuard.inspectFirmwareFile(tampered, manifest, rt);
+            check(rt.structureOk && rt.crcOk && !rt.boundaryOk && "tampered".equals(rt.detectedMode),
+                    "tampered firmware must fail code hash gate: " + rt.summary());
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tampered.delete();
+        }
+        System.out.println("[PASS] SafetyGuard code-region SHA-256 verification & tamper rejection");
+    }
+
+    private static void testVehicleStatePolicy() {
+        check(VehicleState.evaluate(4, true, 0.0f).state == VehicleState.State.SAFE, "P+brake+0=SAFE");
+        check(VehicleState.evaluate(4, false, 0.0f).state == VehicleState.State.UNSAFE, "brake off=UNSAFE");
+        check(VehicleState.evaluate(4, null, 0.0f).state == VehicleState.State.UNKNOWN, "missing brake=UNKNOWN");
+        check(VehicleState.evaluate(4, true, -1.5f).state == VehicleState.State.UNSAFE, "reverse speed=UNSAFE");
+        check(VehicleState.evaluate(4, true, Float.NaN).state == VehicleState.State.UNKNOWN, "NaN speed=UNKNOWN");
+        check(VehicleState.evaluate(8, true, 0.0f).state == VehicleState.State.UNSAFE, "D gear=UNSAFE");
+        System.out.println("[PASS] VehicleState safety policy (gear/handbrake/reverse/NaN)");
+    }
+
+    private static void testProtocolKeysAndBatches() {
+        long k0 = Protocol.Sender.frameKey(Protocol.streamControl(0));
+        long k1 = Protocol.Sender.frameKey(Protocol.streamControl(1));
+        long k2 = Protocol.Sender.frameKey(Protocol.streamControl(2));
+        check(k0 == k1 && k1 == k2, "streamControl(0/1/2) must share identical coalescing key");
+
+        long r0 = Protocol.Sender.frameKey(Protocol.reverseEnable(false));
+        long r1 = Protocol.Sender.frameKey(Protocol.reverseEnable(true));
+        check(r0 == r1, "reverseEnable(false/true) must share identical coalescing key");
+
+        long t1 = Protocol.Sender.frameKey(Protocol.setText(1, "A"));
+        long t2 = Protocol.Sender.frameKey(Protocol.setText(2, "B"));
+        check(t1 != t2, "distinct widgets must have distinct keys");
+
+        List<byte[]> mixed = Arrays.asList(
+                Protocol.setText(Protocol.ID_NAV_TURN, "200m"),
+                Protocol.setColor(Protocol.ID_NAV_TURN, "#FFFFFF"),
+                Protocol.albumArt(new byte[]{96, 0, 96, 0, (byte) 0xFF, (byte) 0xD8}),
+                Protocol.setVisible(Protocol.ID_NAV_CARD, true)
+        );
+        List<byte[]> packed = Protocol.packAtomicBatches(mixed);
+        check(packed.size() == 3, "expected [batch(2), albumArt, visible], got " + packed.size());
+        check((packed.get(0)[8] & 0xFF) == 22, "first entry must be atomic batch (sub 22)");
+        check((packed.get(1)[8] & 0xFF) == 23, "second entry must be albumArt (sub 23)");
+        check((packed.get(2)[8] & 0xFF) == 2, "third entry must be setVisible (sub 2)");
+        System.out.println("[PASS] Protocol.Sender semantic frameKey & packAtomicBatches");
+    }
+
+    private static void testNavArbiterAndIcons() {
+        NavController.resetArbiterForTest();
+        long t = 10_000L;
+        check(NavController.acceptSource(NavController.SRC_AMAP, t), "AMAP initial acquire");
+        check(!NavController.acceptSource(NavController.SRC_OTHER, t + 1000), "OTHER must NOT steal active AMAP");
+        check(NavController.SRC_AMAP.equals(NavController.currentDisplayedSource()), "AMAP remains displayed");
+        check(NavController.acceptSource(NavController.SRC_AMAP, t + 2000), "AMAP continues updating");
+        // After AMAP expires (>120s), OTHER can take over, then AMAP can reclaim immediately!
+        check(NavController.acceptSource(NavController.SRC_OTHER, t + 200_000L), "OTHER acquires after expiry");
+        check(NavController.acceptSource(NavController.SRC_AMAP, t + 201_000L), "AMAP reclaims immediately over OTHER");
+        check(!"NavTurn_Uturn".equals(NavController.iconName(-1, 100, "进入环岛第2出口")),
+                "roundabout must not map to U-turn");
+        System.out.println("[PASS] NavController priority arbiter & icon mapping");
+    }
+
+    private static void testMultiTimestampLrc() {
+        String sample = "[00:12.00][00:45.50]副歌第一句\n[00:20.10]主歌第二句\n[00:05.00]作词：某某\n";
+        NavNotificationService.LrcData d = NavNotificationService.parseLrc(sample);
+        check(d.lines.length == 3, "expected 3 parsed lines, got " + d.lines.length);
+        check(d.times[0] == 12000L && "副歌第一句".equals(d.lines[0]), "line 0 mismatch: " + d.lines[0]);
+        check(d.times[1] == 20100L && "主歌第二句".equals(d.lines[1]), "line 1 mismatch: " + d.lines[1]);
+        check(d.times[2] == 45500L && "副歌第一句".equals(d.lines[2]), "line 2 mismatch: " + d.lines[2]);
+        System.out.println("[PASS] Multi-timestamp LRC parser");
+    }
+
+    private static void sendFotaReply(OutputStream out, int cmd, int sub, boolean isBreak, int extraWord) throws Exception {
+        byte[] HEAD = {(byte) 0xFF, 0x5A, (byte) 0xFF, (byte) 0xA5};
+        byte[] TAIL = {(byte) 0xFF, (byte) 0xA5, (byte) 0xFF, 0x5A};
+        out.write(HEAD);
+        out.write(FirmwareUpdater.le(cmd));
+        out.write(FirmwareUpdater.le(sub));
+        out.write(FirmwareUpdater.le(isBreak ? 0 : 1));
+        out.write(FirmwareUpdater.le(4));
+        out.write(FirmwareUpdater.le(extraWord));
+        out.write(TAIL);
+        out.flush();
+    }
+
+    private static int readFotaFrameCmd(DataInputStream in) throws Exception {
+        byte[] w = new byte[4];
+        in.readFully(w); // HEAD
+        in.readFully(w); int cmd = (w[0] & 0xFF) | ((w[1] & 0xFF) << 8);
+        in.readFully(w); // sub
+        in.readFully(w); int arg = (w[0] & 0xFF) | ((w[1] & 0xFF) << 8) | ((w[2] & 0xFF) << 16) | ((w[3] & 0xFF) << 24);
+        if (arg > 0) {
+            byte[] skip = new byte[arg];
+            in.readFully(skip);
+        }
+        in.readFully(w); // TAIL
+        return cmd;
+    }
+
+    private static void testFirmwareUpdaterMockServer() throws Exception {
+        // Create a 4.5 MB dummy zip (5 chunks of 1,024,000 B)
+        File dummy = File.createTempFile("fota_test_", ".zip");
+        byte[] data = new byte[4_500_000];
+        Arrays.fill(data, (byte) 0x5A);
+        try (FileOutputStream fos = new FileOutputStream(dummy)) { fos.write(data); }
+
+        // Case A: 4 NON-CONSECUTIVE socket drops across 5 chunks -> MUST SUCCEED (reconnectCount resets!)
+        try (ServerSocket ss = new ServerSocket(0)) {
+            int port = ss.getLocalPort();
+            AtomicInteger acceptedBytes = new AtomicInteger(0);
+            AtomicInteger dropCounter = new AtomicInteger(0);
+            Thread srv = new Thread(() -> {
+                try {
+                    while (true) {
+                        Socket s = ss.accept();
+                        try (DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+                             OutputStream out = s.getOutputStream()) {
+                            while (true) {
+                                byte[] h = new byte[4];
+                                in.readFully(h);
+                                byte[] cw = new byte[4]; in.readFully(cw);
+                                byte[] sw = new byte[4]; in.readFully(sw);
+                                byte[] aw = new byte[4]; in.readFully(aw);
+                                int cmd = (cw[0] & 0xFF) | ((cw[1] & 0xFF) << 8);
+                                int sub = (sw[0] & 0xFF) | ((sw[1] & 0xFF) << 8);
+                                int arg = (aw[0] & 0xFF) | ((aw[1] & 0xFF) << 8)
+                                        | ((aw[2] & 0xFF) << 16) | ((aw[3] & 0xFF) << 24);
+                                byte[] pay = new byte[Math.max(0, arg)];
+                                if (arg > 0) in.readFully(pay);
+                                byte[] t = new byte[4]; in.readFully(t);
+                                if (cmd == 112) {
+                                    sendFotaReply(out, 112, 1, false, 0);
+                                } else if (cmd == 113 && sub == 1) {
+                                    sendFotaReply(out, 113, 1, false, acceptedBytes.get());
+                                } else if (cmd == 113 && sub == 2) {
+                                    int chunkDataLen = arg - 140;
+                                    // Drop connection on first try of chunks 1,2,3,4 (4 non-consecutive drops!)
+                                    if (dropCounter.getAndIncrement() % 2 == 0 && dropCounter.get() <= 8) {
+                                        s.close();
+                                        break;
+                                    }
+                                    acceptedBytes.addAndGet(chunkDataLen);
+                                    sendFotaReply(out, 113, 2, false, acceptedBytes.get());
+                                } else if (cmd == 113 && (sub == 3 || sub == 4)) {
+                                    sendFotaReply(out, 113, sub, false, 0);
+                                } else if (cmd == 115) {
+                                    sendFotaReply(out, 115, 1, false, 0);
+                                } else if (cmd == 116) {
+                                    sendFotaReply(out, 116, 1, false, 0);
+                                    s.close();
+                                    return;
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                } catch (Exception ignored) {}
+            });
+            srv.setDaemon(true);
+            srv.start();
+
+            FirmwareUpdater u = new FirmwareUpdater("127.0.0.1", port, "", null);
+            u.upgrade(dummy);
+            check(acceptedBytes.get() == data.length, "expected full transfer, got " + acceptedBytes.get());
+        }
+
+        // Case B: Device BREAK error code 42 -> MUST fail immediately with DeviceException (0 retries!)
+        try (ServerSocket ss = new ServerSocket(0)) {
+            int port = ss.getLocalPort();
+            AtomicInteger tries = new AtomicInteger(0);
+            Thread srv = new Thread(() -> {
+                try (Socket s = ss.accept();
+                     DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+                     OutputStream out = s.getOutputStream()) {
+                    while (true) {
+                        int cmd = readFotaFrameCmd(in);
+                        if (cmd == 112) sendFotaReply(out, 112, 1, false, 0);
+                        else if (cmd == 113) {
+                            int t = tries.incrementAndGet();
+                            if (t == 1) sendFotaReply(out, 113, 1, false, 0);
+                            else {
+                                sendFotaReply(out, 113, 2, true, 42); // Explicit BREAK errorCode=42
+                                return;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            });
+            srv.setDaemon(true);
+            srv.start();
+
+            FirmwareUpdater u = new FirmwareUpdater("127.0.0.1", port, "", null);
+            boolean gotDeviceEx = false;
+            try {
+                u.upgrade(dummy);
+            } catch (FirmwareUpdater.DeviceException de) {
+                gotDeviceEx = (de.errorCode == 42);
+            }
+            check(gotDeviceEx && tries.get() == 2, "DeviceException must abort immediately without retry");
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            dummy.delete();
+        }
+        System.out.println("[PASS] FirmwareUpdater mock FOTA server (non-consecutive recovery + DeviceException abort)");
+    }
+
+    private static void testQrCodeEncoder() {
+        QrCode qr = QrCode.encodeText("http://172.20.10.6:18080/?t=abcd1234");
+        check(qr.size == 29, "expected Version 3 (29x29), got " + qr.size);
+        // Check top-left 7x7 finder center & outer ring
+        check(qr.get(0, 0) && qr.get(6, 0) && qr.get(0, 6) && qr.get(6, 6), "TL finder outer");
+        check(!qr.get(1, 1) && qr.get(3, 3), "TL finder ring & center");
+        // Dark module at (8, size - 8)
+        check(qr.get(8, qr.size - 8), "dark module missing");
+        // Timing pattern
+        check(qr.get(8, 6) && !qr.get(9, 6) && qr.get(10, 6), "timing pattern");
+        int dark = 0;
+        for (int y = 0; y < qr.size; y++) for (int x = 0; x < qr.size; x++) if (qr.get(x, y)) dark++;
+        check(dark > 200 && dark < 650, "QR dark ratio sane: " + dark);
+        System.out.println("[PASS] QrCode pure-Java encoder (v3 29x29, dark=" + dark + ")");
+    }
+
+    private static void testSsrfFilter() {
+        check(!LyricProviders.isAllowedCoverUrl("http://p1.music.126.net/a.jpg"), "HTTP rejected");
+        check(!LyricProviders.isAllowedCoverUrl("https://127.0.0.1/a.jpg"), "loopback rejected");
+        check(!LyricProviders.isAllowedCoverUrl("https://192.168.2.100/a.jpg"), "private 192.168 rejected");
+        check(!LyricProviders.isAllowedCoverUrl("https://10.0.0.1/a.jpg"), "private 10.x rejected");
+        check(LyricProviders.isAllowedCoverUrl("https://p1.music.126.net/cover.jpg"), "HTTPS CDN allowed");
+        System.out.println("[PASS] LyricProviders cover URL SSRF guard");
+    }
+}

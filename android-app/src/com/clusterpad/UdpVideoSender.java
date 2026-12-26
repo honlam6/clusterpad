@@ -7,13 +7,11 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Dedicated zero-HOL-blocking UDP 10005 sender for ClusterPad v3.0 compressed video frames.
- * Physically decoupled from TCP 10004 control frames so map streaming can never delay
- * navigation cues, lyrics, or theme changes.
+ * Dedicated zero-HOL-blocking UDP 10005 sender for ClusterPad v3.x compressed video frames.
+ * Reuses a single packet buffer + DatagramPacket under LOCK to avoid per-packet GC churn.
  */
 public final class UdpVideoSender {
     public static final int DEFAULT_UDP_PORT = 10005;
@@ -24,15 +22,29 @@ public final class UdpVideoSender {
     private static String boundSrc = "";
     private static String dstHost = "";
     private static final AtomicInteger FRAME_SEQ = new AtomicInteger(1);
+    private static final byte[] PKT_BUF = new byte[VideoEncoderV3.UDP_HDR_BYTES + VideoEncoderV3.UDP_MAX_PAYLOAD];
+    private static final DatagramPacket DP = new DatagramPacket(PKT_BUF, PKT_BUF.length);
 
     private UdpVideoSender() {}
 
     public static boolean sendFrame(Context ctx, int fmt, byte[] payload) {
-        if (ctx == null || payload == null || payload.length == 0) return false;
+        return sendFrameWithFlags(ctx, fmt, 0, payload, payload == null ? 0 : payload.length) > 0;
+    }
+
+    /**
+     * Sends framePayload[0..payloadLen) in CPV3 UDP chunks using reusable buffers.
+     * Returns the assigned 16-bit frameId (1..65535) on success, or -1 on error.
+     */
+    public static int sendFrameWithFlags(Context ctx, int fmt, int flags, byte[] framePayload, int payloadLen) {
+        if (ctx == null || framePayload == null || payloadLen <= 0
+                || payloadLen > VideoEncoderV3.MAX_SLOT_BYTES || payloadLen > framePayload.length) {
+            return -1;
+        }
+        int totalChunks = (payloadLen + VideoEncoderV3.UDP_MAX_PAYLOAD - 1) / VideoEncoderV3.UDP_MAX_PAYLOAD;
+        if (totalChunks < 1 || totalChunks > VideoEncoderV3.MAX_CHUNKS) return -1;
+
         int fid = FRAME_SEQ.getAndIncrement() & 0xFFFF;
         if (fid == 0) fid = FRAME_SEQ.getAndIncrement() & 0xFFFF;
-        List<byte[]> pkts = VideoEncoderV3.chunkUdp(fid, fmt, 0, payload);
-        if (pkts == null || pkts.isEmpty()) return false;
 
         SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
         String host = sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST).trim();
@@ -55,14 +67,21 @@ public final class UdpVideoSender {
                     boundSrc = src;
                     dstHost = host;
                 }
-                for (byte[] p : pkts) {
-                    DatagramPacket dp = new DatagramPacket(p, p.length, dstAddr, DEFAULT_UDP_PORT);
-                    sock.send(dp);
+                DP.setAddress(dstAddr);
+                DP.setPort(DEFAULT_UDP_PORT);
+                int off = 0;
+                for (int c = 0; c < totalChunks; c++) {
+                    int len = Math.min(VideoEncoderV3.UDP_MAX_PAYLOAD, payloadLen - off);
+                    VideoEncoderV3.writeUdpHeader(PKT_BUF, fid, c, totalChunks, fmt, flags, off);
+                    System.arraycopy(framePayload, off, PKT_BUF, VideoEncoderV3.UDP_HDR_BYTES, len);
+                    DP.setData(PKT_BUF, 0, VideoEncoderV3.UDP_HDR_BYTES + len);
+                    sock.send(DP);
+                    off += len;
                 }
-                return true;
+                return fid;
             } catch (Throwable t) {
                 closeLocked();
-                return false;
+                return -1;
             }
         }
     }

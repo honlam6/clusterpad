@@ -18,30 +18,43 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Hardened reverse control channel:
- *  - Listens on TCP rev_port (default 10004) and ONLY accepts the configured cluster IP
- *    (plus loopback 127.0.0.1 for local diagnostics).
- *  - Strict connection locking: conn/connOut updates, atomic sendIfActive(), and queue
- *    clearing on disconnect prevent stale replay or dropped-frame state desync.
- *  - Separate non-blocking control queue vs bounded video mirror writeDirect() so a slow
- *    video frame never starves date/nav/lyric updates.
- *  - Atomic health counters & heartbeat watchdog (45s timeout matching firmware 3s probe).
+ * Hardened reverse control channel (TCP 10004):
+ *  - Binds specifically to src_ip (USB cluster interface, default 192.168.2.99) when available
+ *    so external Wi-Fi (wlan0) never exposes the cluster control port.
+ *  - Strict exact peer IP allowlist (allowedIp only; no /24 or 192.168.2.* wildcard).
+ *  - Candidate handshake protection: a new TCP connection CANNOT evict an active healthy
+ *    cluster connection until it proves itself with a valid 0x4350 heartbeat frame.
+ *  - Explicit onReadyChanged(true) event fired when isPrimaryReady() transitions false -> true
+ *    so full state replay is never missed.
+ *  - Guards handleFrame() with (conn == s) to eliminate stale-socket pollution.
+ *  - True non-blocking ReentrantLock.tryLock() for writeDirect(), bounded 16 KB writer batches,
+ *    and Video ACK/NACK (subtype 24) routing to StreamingController.
  */
 public final class ReverseChannel {
     public interface Listener {
         void onConnectionChanged(boolean connected, String endpoint);
 
-        /** Received subtype 12 createAck; default no-op so plain connection listeners suffice. */
+        /** Fired when the link transitions to/from primary-ready (first valid heartbeat received). */
+        default void onReadyChanged(boolean ready, String endpoint) {}
+
+        /** Received subtype 12 createAck. */
         default void onCreateAck(int reqId, int status, int widgetId) {}
+
+        /** Received subtype 24 Video ACK/NACK from v3.3+ firmware. */
+        default void onVideoAck(int frameId, int status) {}
     }
 
     public static final int DEFAULT_PORT = 10004;
     private static final int MAX_PAYLOAD = 4096;
+    private static final int MAX_TX_FRAME = 24576;
+    private static final int MAX_BATCH_BYTES = 16384;
     private static final int MAX_QUEUE = 512;
     private static final long HEARTBEAT_TIMEOUT_MS = 45_000L;
     private static final int SO_TIMEOUT_MS = 50_000;
+    private static final int CANDIDATE_TIMEOUT_MS = 3_500;
 
     private static final ReverseChannel INSTANCE = new ReverseChannel();
 
@@ -49,7 +62,7 @@ public final class ReverseChannel {
 
     private final Object connLock = new Object();
     private final Object queueLock = new Object();
-    private final Object writeLock = new Object();
+    private final ReentrantLock writeLock = new ReentrantLock();
     private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     private final Set<Integer> unknownLogged = Collections.synchronizedSet(new HashSet<Integer>());
@@ -68,6 +81,7 @@ public final class ReverseChannel {
     private volatile ServerSocket server;
     private volatile Socket conn;
     private volatile OutputStream connOut;
+    private volatile boolean primaryReadyNotified = false;
     private volatile boolean controlPending = false;
     private volatile String endpoint = "";
     private volatile long lastBeatAt;
@@ -75,7 +89,9 @@ public final class ReverseChannel {
     private volatile int ackReqId = -1, ackStatus = -1, ackWidgetId = -1;
     private volatile long ackAt = 0;
     private volatile int listenPort = DEFAULT_PORT;
+    private volatile String boundIp = "";
     private volatile String allowedIp = Protocol.DEFAULT_HOST;
+    private volatile boolean allowLoopback = false;
     private Context appCtx;
 
     private ReverseChannel() {}
@@ -87,17 +103,31 @@ public final class ReverseChannel {
         SharedPreferences sp = appCtx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
         preferReverse = sp.getBoolean("prefer_reverse", false);
         allowedIp = sp.getString(ThemeState.KEY_HOST, Protocol.DEFAULT_HOST).trim();
+        String srcIp = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP).trim();
         int port = sp.getInt("rev_port", DEFAULT_PORT);
         if (port < 1024 || port > 65535) port = DEFAULT_PORT;
-        if (started && server != null && !server.isClosed() && listenPort == port) return;
+        if (started && server != null && !server.isClosed() && listenPort == port && srcIp.equals(boundIp)) return;
         if (started) stopLocked();
 
         listenPort = port;
+        String actualBind = "0.0.0.0";
         try {
             ServerSocket ss = new ServerSocket();
             ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(port));
+            if (!srcIp.isEmpty()) {
+                try {
+                    ss.bind(new InetSocketAddress(srcIp, port));
+                    actualBind = srcIp;
+                } catch (IOException bindErr) {
+                    AppLog.log(appCtx, "REV", "绑定指定网卡 " + srcIp + ":" + port + " 失败(" + bindErr.getMessage()
+                            + ")，回退至 0.0.0.0:" + port + " (严格白名单生效)");
+                    ss.bind(new InetSocketAddress(port));
+                }
+            } else {
+                ss.bind(new InetSocketAddress(port));
+            }
             server = ss;
+            boundIp = srcIp;
         } catch (IOException e) {
             AppLog.log(appCtx, "REV", "反向通道监听失败 port=" + port + ": " + e.getMessage());
             return;
@@ -112,7 +142,7 @@ public final class ReverseChannel {
         Thread watchdog = new Thread(this::watchdogLoop, "clusterpad-rev-watchdog");
         watchdog.setDaemon(true);
         watchdog.start();
-        AppLog.log(appCtx, "REV", "反向通道已监听 0.0.0.0:" + port + " (允许来源: " + allowedIp + ")");
+        AppLog.log(appCtx, "REV", "反向通道已监听 " + actualBind + ":" + port + " (严格允许来源: " + allowedIp + ")");
     }
 
     public synchronized void updateAllowedHost(String host) {
@@ -120,6 +150,8 @@ public final class ReverseChannel {
             allowedIp = host.trim();
         }
     }
+
+    public void setAllowLoopbackForTest(boolean on) { allowLoopback = on; }
 
     private synchronized void stopLocked() {
         started = false;
@@ -134,6 +166,7 @@ public final class ReverseChannel {
             conn = null;
             connOut = null;
             endpoint = "";
+            primaryReadyNotified = false;
         }
         if (c != null) closeQuietly(c);
         clearQueue();
@@ -158,7 +191,7 @@ public final class ReverseChannel {
         int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
         return "v" + major + "." + minor;
     }
-    /** v2.16+ reports its version and is safe for subtype-8 geometry (fixed widget offsets + old-rect invalidation). */
+
     public boolean supportsGeometryFix() {
         int v = fwVersion;
         if (v <= 0) return false;
@@ -166,12 +199,19 @@ public final class ReverseChannel {
         return major > 2 || (major == 2 && minor >= 16);
     }
 
-    /** v3.0+ runs our C engine with AWTK main-thread SPSC dispatch, atomic batching, and UDP 10005 JPEG/Tile video. */
     public boolean supportsV3() {
         int v = fwVersion;
         if (v <= 0) return false;
         int major = (v >> 16) & 0xFFFF;
         return major >= 3;
+    }
+
+    /** v3.3+ supports UDP CRC32 verification + subtype 24 Video ACK/NACK feedback. */
+    public boolean supportsVideoAck() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return major > 3 || (major == 3 && minor >= 3);
     }
 
     // ------------------------------------------------------------ health / ack accessors
@@ -183,16 +223,12 @@ public final class ReverseChannel {
     public long getAcceptCount() { return accepts.get(); }
     public long getRejectedPeers() { return rejectedPeers.get(); }
     public String getLastRejectedPeer() { return lastRejectedPeer; }
-    /**
-     * Primary routing readiness:
-     *  - v3.0+ firmware is 100% AWTK main-thread-safe, so reverse channel is ALWAYS preferred
-     *    once a real heartbeat arrives (completely avoiding risky OEM port 10003).
-     *  - Legacy v2.x firmware requires explicit user opt-in.
-     */
+
     public boolean isPrimaryReady() {
         if (!isActive() || connBeats.get() <= 0) return false;
         return supportsV3() || preferReverse;
     }
+
     public boolean isPreferReverse() { return preferReverse; }
     public void setPreferReverse(boolean on) { preferReverse = on; }
     private volatile boolean preferReverse = false;
@@ -216,9 +252,8 @@ public final class ReverseChannel {
     public void addListener(Listener l) { if (l != null) listeners.addIfAbsent(l); }
     public void removeListener(Listener l) { if (l != null) listeners.remove(l); }
 
-    /** Non-blocking send; returns false if no active cluster link exists. */
     public boolean send(byte[] frame) {
-        if (frame == null || !started) return false;
+        if (frame == null || frame.length > MAX_TX_FRAME || !started) return false;
         synchronized (connLock) {
             if (conn == null || connOut == null || conn.isClosed()) return false;
         }
@@ -234,14 +269,13 @@ public final class ReverseChannel {
         return true;
     }
 
-    /** Atomically enqueue a batch ONLY if the reverse link is currently active. */
     public boolean sendBatchIfActive(Collection<byte[]> frames) {
         if (frames == null || frames.isEmpty() || !started) return false;
         synchronized (connLock) {
             if (conn == null || connOut == null || conn.isClosed()) return false;
             synchronized (queueLock) {
                 for (byte[] f : frames) {
-                    if (f == null) continue;
+                    if (f == null || f.length > MAX_TX_FRAME) continue;
                     queue.addLast(f);
                     while (queue.size() > MAX_QUEUE) {
                         queue.pollFirst();
@@ -262,18 +296,16 @@ public final class ReverseChannel {
         }
     }
 
-    private boolean isPeerAllowed(InetAddress addr) {
+    /** Strict peer allowlist: exact configured cluster IP only (no /24 wildcard!). */
+    public boolean isPeerAllowed(InetAddress addr) {
         if (addr == null) return false;
-        if (addr.isLoopbackAddress()) return true;
+        if (addr.isLoopbackAddress()) return allowLoopback;
         String ip = addr.getHostAddress();
         if (ip == null) return false;
         if (ip.startsWith("::ffff:")) ip = ip.substring(7);
         String allow = allowedIp;
-        if (allow == null || allow.isEmpty()) return true;
-        if (ip.equals(allow) || ip.equals(Protocol.DEFAULT_HOST)) return true;
-        int dot = allow.lastIndexOf('.');
-        if (dot > 0 && ip.startsWith(allow.substring(0, dot + 1))) return true;
-        return ip.startsWith("192.168.2.");
+        if (allow == null || allow.isEmpty()) allow = Protocol.DEFAULT_HOST;
+        return ip.equals(allow);
     }
 
     // ------------------------------------------------------------ threads
@@ -302,17 +334,82 @@ public final class ReverseChannel {
             try {
                 s.setTcpNoDelay(true);
                 s.setKeepAlive(true);
-                s.setSoTimeout(SO_TIMEOUT_MS);
+                s.setSoTimeout(CANDIDATE_TIMEOUT_MS);
             } catch (Exception ignored) {}
-            String peer = String.valueOf(s.getRemoteSocketAddress());
-            if (peer.startsWith("/")) peer = peer.substring(1);
-            replaceConnection(s, peer);
+            String peerRaw = String.valueOf(s.getRemoteSocketAddress());
+            final String peer = peerRaw.startsWith("/") ? peerRaw.substring(1) : peerRaw;
+
+            // Never evict a healthy active connection until the newcomer proves a valid heartbeat!
+            boolean hasHealthy;
+            synchronized (connLock) {
+                hasHealthy = (conn != null && !conn.isClosed() && connBeats.get() > 0);
+            }
+            if (hasHealthy) {
+                Thread candidate = new Thread(() -> verifyCandidateAndPromote(s, peer), "clusterpad-rev-cand");
+                candidate.setDaemon(true);
+                candidate.start();
+            } else {
+                promoteConnection(s, peer, 0, false);
+            }
         }
     }
 
-    private void replaceConnection(Socket s, String peer) {
+    private void verifyCandidateAndPromote(Socket s, String peer) {
+        try {
+            InputStream in = s.getInputStream();
+            byte[] buf = new byte[256];
+            int fill = 0;
+            long deadline = SystemClock.elapsedRealtime() + CANDIDATE_TIMEOUT_MS;
+            while (started && SystemClock.elapsedRealtime() < deadline) {
+                int n = in.read(buf, fill, buf.length - fill);
+                if (n <= 0) break;
+                fill += n;
+                int ver = extractHandshakeHeartbeatVersion(buf, fill);
+                if (ver >= 0) {
+                    s.setSoTimeout(SO_TIMEOUT_MS);
+                    promoteConnection(s, peer, ver, true);
+                    return;
+                }
+                if (fill >= buf.length) break;
+            }
+            AppLog.log(appCtx, "REV", "候选连接未通过心跳握手，保留现有健康连接: " + peer);
+            closeQuietly(s);
+        } catch (Exception e) {
+            closeQuietly(s);
+        }
+    }
+
+    /** Returns parsed fwVersion (>=0; 0 for legacy heartbeat without magic) if a valid subtype-13 frame is found, else -1. */
+    private static int extractHandshakeHeartbeatVersion(byte[] data, int len) {
+        int pos = 0;
+        while (pos + 24 <= len) {
+            int head = indexOfHead(data, pos, len);
+            if (head < 0 || head + 24 > len) return -1;
+            int type = (data[head + 4] & 0xFF) | ((data[head + 5] & 0xFF) << 8)
+                    | ((data[head + 6] & 0xFF) << 16) | ((data[head + 7] & 0xFF) << 24);
+            int sub = (data[head + 8] & 0xFF) | ((data[head + 9] & 0xFF) << 8);
+            int plen = (data[head + 12] & 0xFF) | ((data[head + 13] & 0xFF) << 8)
+                    | ((data[head + 14] & 0xFF) << 16) | ((data[head + 15] & 0xFF) << 24);
+            if (type == Protocol.TYPE_CUSTOM && sub == 13 && plen == 4
+                    && data[head + 20] == (byte) 0xFF && data[head + 21] == (byte) 0xA5
+                    && data[head + 22] == (byte) 0xFF && data[head + 23] == (byte) 0x5A) {
+                int v = (data[head + 16] & 0xFF) | ((data[head + 17] & 0xFF) << 8)
+                        | ((data[head + 18] & 0xFF) << 16) | ((data[head + 19] & 0xFF) << 24);
+                if ((v & 0xFFFF0000) == 0x43500000) {
+                    int major = (v >> 8) & 0xFF, minor = v & 0xFF;
+                    return (major << 16) | minor;
+                }
+                return 0;
+            }
+            pos = head + 4;
+        }
+        return -1;
+    }
+
+    private void promoteConnection(Socket s, String peer, int initialVersion, boolean hasInitialBeat) {
         OutputStream out;
         try {
+            s.setSoTimeout(SO_TIMEOUT_MS);
             out = s.getOutputStream();
         } catch (IOException e) {
             AppLog.log(appCtx, "REV", "连接不可用 " + peer + ": " + e.getMessage());
@@ -320,25 +417,33 @@ public final class ReverseChannel {
             return;
         }
         Socket old;
+        boolean becameReady = false;
         synchronized (connLock) {
             old = conn;
             conn = s;
             connOut = out;
             endpoint = peer;
             lastBeatAt = SystemClock.elapsedRealtime();
-            connBeats.set(0);
+            connBeats.set(hasInitialBeat ? 1 : 0);
+            if (hasInitialBeat) heartbeats.incrementAndGet();
             connTxBytes.set(0);
             connRxBytes.set(0);
-            fwVersion = 0;
+            fwVersion = initialVersion;
+            primaryReadyNotified = false;
             unknownLogged.clear();
+            if (isPrimaryReady()) {
+                primaryReadyNotified = true;
+                becameReady = true;
+            }
         }
-        clearQueue(); // avoid replaying stale frames queued for the previous socket
+        clearQueue();
         if (old != null) closeQuietly(old);
         Thread reader = new Thread(() -> readLoop(s), "clusterpad-rev-read");
         reader.setDaemon(true);
         reader.start();
-        AppLog.log(appCtx, "REV", "反向通道已连接: " + peer + (old != null ? " (替换旧连接)" : ""));
+        AppLog.log(appCtx, "REV", "反向通道已连接: " + peer + (old != null ? " (握手通过替换旧连接)" : ""));
         fireListeners(true, peer);
+        if (becameReady) fireReadyListeners(true, peer);
     }
 
     private void readLoop(Socket s) {
@@ -376,19 +481,24 @@ public final class ReverseChannel {
                     try { queueLock.wait(1000); } catch (InterruptedException e) { return; }
                 }
                 if (!queue.isEmpty()) {
+                    ArrayDeque<byte[]> batch = new ArrayDeque<>();
                     int n = 0;
-                    int count = 0;
-                    for (byte[] f : queue) n += f.length;
+                    while (!queue.isEmpty()) {
+                        byte[] next = queue.peekFirst();
+                        if (next == null) { queue.pollFirst(); continue; }
+                        if (!batch.isEmpty() && n + next.length > MAX_BATCH_BYTES) break;
+                        queue.pollFirst();
+                        batch.addLast(next);
+                        n += next.length;
+                    }
                     chunk = new byte[n];
                     int p = 0;
-                    byte[] f;
-                    while ((f = queue.pollFirst()) != null) {
+                    for (byte[] f : batch) {
                         System.arraycopy(f, 0, chunk, p, f.length);
                         p += f.length;
-                        count++;
                     }
-                    framesInChunk = count;
-                    controlPending = false;
+                    framesInChunk = batch.size();
+                    controlPending = !queue.isEmpty();
                 }
             }
             if (chunk == null) continue;
@@ -402,22 +512,23 @@ public final class ReverseChannel {
                 framesDropped.addAndGet(framesInChunk);
                 continue;
             }
+            writeLock.lock();
             try {
-                synchronized (writeLock) {
-                    out.write(chunk);
-                    out.flush();
-                }
+                out.write(chunk);
+                out.flush();
                 connTxBytes.addAndGet(chunk.length);
             } catch (IOException e) {
                 framesDropped.addAndGet(framesInChunk);
                 closeConnection(c);
+            } finally {
+                writeLock.unlock();
             }
         }
     }
 
     /**
-     * Best-effort direct write for video mirror frames.
-     * Immediately drops the frame if control frames are queued (keeps UI responsive).
+     * Truly non-blocking direct write for legacy video frames:
+     * uses tryLock() so a stalled TCP write NEVER blocks the video capture thread.
      */
     public boolean writeDirect(byte[] data) {
         if (!started || data == null || controlPending) return false;
@@ -428,17 +539,18 @@ public final class ReverseChannel {
             o = connOut;
         }
         if (c == null || o == null || c.isClosed()) return false;
-        synchronized (writeLock) {
+        if (!writeLock.tryLock()) return false;
+        try {
             if (controlPending) return false;
-            try {
-                o.write(data);
-                o.flush();
-                connTxBytes.addAndGet(data.length);
-                return true;
-            } catch (IOException e) {
-                closeConnection(c);
-                return false;
-            }
+            o.write(data);
+            o.flush();
+            connTxBytes.addAndGet(data.length);
+            return true;
+        } catch (IOException e) {
+            closeConnection(c);
+            return false;
+        } finally {
+            writeLock.unlock();
         }
     }
 
@@ -478,15 +590,18 @@ public final class ReverseChannel {
             int subtype = (data[pos + 8] & 0xFF) | ((data[pos + 9] & 0xFF) << 8);
             int plen = (data[pos + 12] & 0xFF) | ((data[pos + 13] & 0xFF) << 8)
                     | ((data[pos + 14] & 0xFF) << 16) | ((data[pos + 15] & 0xFF) << 24);
-            if (plen < 0 || plen > MAX_PAYLOAD) { pos++; continue; }
+            if (plen < 0 || plen > MAX_PAYLOAD) { pos += 4; continue; }
             int total = 16 + plen + 4;
             if (end - pos < total) break;
             boolean tailOk = data[pos + 16 + plen] == (byte) 0xFF && data[pos + 17 + plen] == (byte) 0xA5
                     && data[pos + 18 + plen] == (byte) 0xFF && data[pos + 19 + plen] == (byte) 0x5A;
             if (tailOk) {
                 handleFrame(s, subtype, data, pos + 16, plen);
+                pos += total;
+            } else {
+                // Bad tail: only skip the false 4-byte head so a valid frame inside isn't lost!
+                pos += 4;
             }
-            pos += total;
         }
         if (pos > 0) System.arraycopy(data, pos, data, 0, end - pos);
         return end - pos;
@@ -501,6 +616,9 @@ public final class ReverseChannel {
     }
 
     private void handleFrame(Socket s, int subtype, byte[] data, int off, int plen) {
+        synchronized (connLock) {
+            if (conn != s) return; // Reject late frames from an already-replaced socket!
+        }
         switch (subtype) {
             case 12: {
                 if (plen >= 4) {
@@ -519,25 +637,50 @@ public final class ReverseChannel {
                 break;
             }
             case 13: {
-                lastBeatAt = SystemClock.elapsedRealtime();
-                heartbeats.incrementAndGet();
-                connBeats.incrementAndGet();
-                if (plen >= 4) {
+                if (plen != 4) break;
+                boolean becameReady = false;
+                String ep;
+                synchronized (connLock) {
+                    if (conn != s) return;
+                    ep = endpoint;
+                    lastBeatAt = SystemClock.elapsedRealtime();
+                    heartbeats.incrementAndGet();
+                    connBeats.incrementAndGet();
                     int v = (data[off] & 0xFF) | ((data[off + 1] & 0xFF) << 8)
                             | ((data[off + 2] & 0xFF) << 16) | ((data[off + 3] & 0xFF) << 24);
-                    // Magic 0x4350 ('CP') + major + minor. Legacy firmware sent an incrementing
-                    // sequence number here, so requiring the magic avoids any false positive.
                     if ((v & 0xFFFF0000) == 0x43500000) {
                         int major = (v >> 8) & 0xFF, minor = v & 0xFF;
                         int full = (major << 16) | minor;
                         if (full != fwVersion) {
                             fwVersion = full;
-                            String cap = supportsV3()
-                                    ? " (v3.0 C引擎·主线程安全·原子批处理·UDP极速视频)"
+                            String cap = supportsVideoAck()
+                                    ? " (v3.3 C引擎·安全JPEG·可靠UDP+ACK·双缓冲封面)"
+                                    : supportsV3()
+                                    ? " (v3.x C引擎·主线程安全·原子批处理·UDP视频)"
                                     : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
                             AppLog.log(appCtx, "REV", "仪表固件版本: " + firmwareVersionLabel() + cap);
                         }
                     }
+                    if (!primaryReadyNotified && isPrimaryReady()) {
+                        primaryReadyNotified = true;
+                        becameReady = true;
+                    }
+                }
+                if (becameReady) {
+                    fireReadyListeners(true, ep);
+                }
+                break;
+            }
+            case 24: {
+                if (plen >= 4) {
+                    int word = (data[off] & 0xFF) | ((data[off + 1] & 0xFF) << 8)
+                            | ((data[off + 2] & 0xFF) << 16) | ((data[off + 3] & 0xFF) << 24);
+                    int fid = word & 0xFFFF;
+                    int status = (word >>> 16) & 0xFFFF;
+                    StreamingController.onVideoAck(fid, status);
+                    Listener pl = primaryListener;
+                    if (pl != null) pl.onVideoAck(fid, status);
+                    for (Listener l : listeners) l.onVideoAck(fid, status);
                 }
                 break;
             }
@@ -554,17 +697,21 @@ public final class ReverseChannel {
 
     private void closeConnection(Socket expected) {
         String oldEp;
+        boolean wasReady;
         synchronized (connLock) {
             if (conn != expected) return;
             oldEp = endpoint;
+            wasReady = primaryReadyNotified;
             conn = null;
             connOut = null;
             endpoint = "";
+            primaryReadyNotified = false;
         }
         clearQueue();
         closeQuietly(expected);
         AppLog.log(appCtx, "REV", "反向通道连接断开，等待仪表重连: " + oldEp
                 + " beats=" + connBeats.get() + " tx=" + connTxBytes.get() + " rx=" + connRxBytes.get());
+        if (wasReady) fireReadyListeners(false, oldEp);
         fireListeners(false, oldEp);
     }
 
@@ -578,6 +725,18 @@ public final class ReverseChannel {
         Listener pl = primaryListener;
         if (pl != null) pl.onConnectionChanged(connected, ep);
         for (Listener l : listeners) l.onConnectionChanged(connected, ep);
+    }
+
+    private void fireReadyListeners(boolean ready, String ep) {
+        if (ready) {
+            try {
+                Context c = appCtx;
+                if (c != null) Protocol.fromPrefs(c).invalidateCache();
+            } catch (Throwable ignored) {}
+        }
+        Listener pl = primaryListener;
+        if (pl != null) pl.onReadyChanged(ready, ep);
+        for (Listener l : listeners) l.onReadyChanged(ready, ep);
     }
 
     private static void closeQuietly(Socket s) {

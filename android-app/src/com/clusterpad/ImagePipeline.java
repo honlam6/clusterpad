@@ -160,10 +160,9 @@ public final class ImagePipeline {
         if (ow <= 0 || oh <= 0) throw new IOException("图片损坏或无法解码: " + f.getName());
         if ((long) ow * oh > MAX_SOURCE_PIXELS) throw new IOException("图片分辨率过大: " + ow + "x" + oh);
 
+        int effectiveMax = maxDim > 0 ? maxDim : 4096;
         int sample = 1;
-        if (maxDim > 0) {
-            while (ow / sample > maxDim || oh / sample > maxDim) sample *= 2;
-        }
+        while (ow / sample > effectiveMax || oh / sample > effectiveMax) sample *= 2;
         BitmapFactory.Options opt = new BitmapFactory.Options();
         opt.inSampleSize = sample;
         opt.inPreferredConfig = Bitmap.Config.ARGB_8888;
@@ -279,7 +278,15 @@ public final class ImagePipeline {
 
     /** Normalize a drive-mode icon: EXIF-oriented, center-square cover, 256x256 RGBA, alpha preserved. */
     public static Bitmap normalizeIcon(File src, int size) throws IOException {
-        Bitmap in = decodeOriented(src, Math.max(size * 4, 512));
+        // Sample based on SHORT edge so wide/tall banner logos don't lose center-crop detail
+        int[] dims = imageSize(src);
+        int shortEdge = Math.min(dims[0], dims[1]);
+        int longEdge = Math.max(dims[0], dims[1]);
+        int targetMin = Math.max(size * 2, 512);
+        int maxDim = shortEdge > targetMin
+                ? Math.min(4096, Math.max(targetMin, (int) ((long) longEdge * targetMin / Math.max(1, shortEdge))))
+                : Math.min(4096, Math.max(longEdge, targetMin));
+        Bitmap in = decodeOriented(src, maxDim);
         try {
             int sw = in.getWidth(), sh = in.getHeight();
             int s = Math.min(sw, sh);
@@ -354,24 +361,18 @@ public final class ImagePipeline {
 
     public static void atomicWrite(File dst, byte[] data) throws IOException {
         File target = dst.getAbsoluteFile();
-        File parent = target.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            throw new IOException("无法创建目录: " + parent.getAbsolutePath());
-        }
-        File tmp = new File(parent, target.getName() + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(data);
-            out.flush();
-            try { out.getFD().sync(); } catch (Exception ignored) {}
-        }
-        if (!tmp.renameTo(target)) {
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            if (!tmp.renameTo(target)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                throw new IOException("写入文件失败: " + target.getAbsolutePath());
+        File tmp = AtomicFiles.createSiblingTemp(target, "img");
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(data);
+                out.flush();
+                try { out.getFD().sync(); } catch (Exception ignored) {}
             }
+            AtomicFiles.moveReplace(tmp, target);
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw e;
         }
     }
 

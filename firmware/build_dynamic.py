@@ -72,8 +72,12 @@ def enc_bl(src_va, dst_va):
     return 0xEB000000 | (delta & 0xFFFFFF)
 
 
-def load_recovery_stub(obj="stub_recovery.o"):
-    o = open(os.path.join(HERE, obj), "rb").read()
+def load_recovery_stub(obj_path=None):
+    if obj_path is None:
+        obj_path = link_stub.assemble_recovery()
+    elif not os.path.isabs(obj_path):
+        obj_path = os.path.join(HERE, obj_path)
+    o = open(obj_path, "rb").read()
     e_shoff = struct.unpack_from("<I", o, 0x20)[0]
     e_shentsize = struct.unpack_from("<H", o, 0x2E)[0]
     e_shnum = struct.unpack_from("<H", o, 0x30)[0]
@@ -361,54 +365,65 @@ def replace_existing(fw, name, path, check_dims=True):
 
 
 def apply_assets(fw, full):
-    n = 0
+    replaced = 0
+    added = 0
+    total_bytes = 0
     # 1. Preserve user's original high-res custom wallpapers in firmware/custom_assets/!
     for fn in ("Bg_2.png", "Bg_1.png"):
         p = os.path.join(ASSETS_DIR, fn)
         if not os.path.exists(p):
             p = os.path.join(V3_DIR, fn)
-        n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
+        total_bytes += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
+        replaced += 1
 
     # 2. Noise-reduced OEM adornments & luminous perspective lane
     for fn in ADORN_ASSETS:
         p = os.path.join(V3_DIR, fn)
         if os.path.exists(p):
-            n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
+            total_bytes += replace_existing(fw, "assets/default/raw/images/xx/" + fn, p)
+            replaced += 1
 
     # 3. 16 drive-mode badges — ALWAYS preserve user's custom anime/star/mushroom/flame badges!
     dm_dir = os.path.join(ASSETS_DIR, "drive_modes")
     if not os.path.isdir(dm_dir):
         dm_dir = os.path.join(V3_DIR, "drive_modes")
     for fn in sorted(f for f in os.listdir(dm_dir) if f.endswith(".png")):
-        n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(dm_dir, fn))
+        total_bytes += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(dm_dir, fn))
+        replaced += 1
 
     # 4. 30 car-model layers (preserve user's custom 30-layer car model)
     nc_dir = os.path.join(ASSETS_DIR, "nomcar")
     for fn in sorted(f for f in os.listdir(nc_dir) if f.endswith(".png")):
-        n += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(nc_dir, fn))
+        total_bytes += replace_existing(fw, "assets/default/raw/images/xx/" + fn, os.path.join(nc_dir, fn))
+        replaced += 1
 
     # 5. Subsetted + Hangul default.ttf
     custom_font = os.path.join(ASSETS_DIR, "font_default.ttf")
     if os.path.exists(custom_font):
-        fw.set_asset("assets/default/raw/fonts/default.ttf", _read(custom_font))
-        n += 1
+        fb = _read(custom_font)
+        fw.set_asset("assets/default/raw/fonts/default.ttf", fb)
+        replaced += 1
+        total_bytes += len(fb)
 
     if full:
         for fn in V3_EXTRA_ASSETS:
             p = os.path.join(V3_DIR, fn)
             if not os.path.exists(p):
                 p = os.path.join(ASSETS_DIR, fn)
-            upsert_asset(fw, "assets/default/raw/images/xx/" + fn, _read(p))
-            n += 1
+            b = _read(p)
+            upsert_asset(fw, "assets/default/raw/images/xx/" + fn, b)
+            added += 1
+            total_bytes += len(b)
 
         nav_dir = os.path.join(V3_DIR, "nav_icons")
         if not os.path.isdir(nav_dir):
             nav_dir = os.path.join(ASSETS_DIR, "nav_icons")
         for nm in NAV_ICONS:
-            upsert_asset(fw, "assets/default/raw/images/xx/" + nm + ".png",
-                         _read(os.path.join(nav_dir, nm + ".png")))
-            n += 1
-    print("assets replaced/added:", n)
+            b = _read(os.path.join(nav_dir, nm + ".png"))
+            upsert_asset(fw, "assets/default/raw/images/xx/" + nm + ".png", b)
+            added += 1
+            total_bytes += len(b)
+    print(f"assets: replaced={replaced}, added={added}, total_bytes={total_bytes}")
 
 
 def verify(out, fw, stub_len=0):
@@ -431,17 +446,29 @@ def verify(out, fw, stub_len=0):
     return hcrc, rc, bc
 
 
-def main():
-    mode = "full"
-    for a in sys.argv[1:]:
-        if a.startswith("--mode="):
-            mode = a.split("=", 1)[1]
-    if mode not in ("full", "assets-only", "recovery"):
-        raise SystemExit("mode must be full, assets-only or recovery")
+def write_deterministic_zip(zp, entries):
+    """Write a bit-for-bit reproducible ZIP with fixed DOS timestamp (1980-01-01 00:00:00)."""
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for name, data in entries:
+            zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = 3
+            zi.external_attr = 0o100644 << 16
+            z.writestr(zi, data)
 
+
+def code_region_sha256(fw_bytes):
+    return hashlib.sha256(fw_bytes[0x40:repack.ROMA_OFF]).hexdigest()
+
+
+def read_u32(b, off):
+    return struct.unpack_from("<I", b, off)[0]
+
+
+def build_one(mode):
     blob = bytearray(_read(os.path.join(HERE, "update.bin")))
     if mode == "recovery":
-        stub, syms = load_recovery_stub("stub_recovery.o")
+        stub, syms = load_recovery_stub()
         stub_len = patch_code(blob, stub, syms)
         fw = repack.Firmware(bytes(blob))
         build_ui(fw)
@@ -466,13 +493,68 @@ def main():
     open(os.path.join(HERE, bin_name), "wb").write(out)
     mcu = _read(os.path.join(HERE, "mcuapp.bin"))
     zp = os.path.join(HERE, zip_name)
-    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("mcuapp.bin", mcu)
-        z.writestr("update.bin", out)
+    write_deterministic_zip(zp, [("mcuapp.bin", mcu), ("update.bin", out)])
     zb = _read(zp)
-    print("%s: %d B  assets=%d  hdr=0x%08x roma=0x%08x bani=0x%08x"
-          % (bin_name, len(out), len(fw.assets), hcrc, rcrc, bcrc))
-    print("%s: %d B md5=%s" % (zip_name, len(zb), hashlib.md5(zb).hexdigest()))
+    print("%s: %d B  assets=%d  hdr=0x%08x roma=0x%08x bani=0x%08x code_sha=%s"
+          % (bin_name, len(out), len(fw.assets), hcrc, rcrc, bcrc, code_region_sha256(out)[:16]))
+    print("%s: %d B md5=%s sha256=%s"
+          % (zip_name, len(zb), hashlib.md5(zb).hexdigest(), hashlib.sha256(zb).hexdigest()[:16]))
+    return out
+
+
+def sync_android_assets(stock_bytes, full_bytes, recovery_bytes, assets_bytes):
+    app_assets = os.path.normpath(os.path.join(HERE, "..", "android-app", "assets"))
+    os.makedirs(app_assets, exist_ok=True)
+    mcu = _read(os.path.join(HERE, "mcuapp.bin"))
+
+    open(os.path.join(app_assets, "base_full_update.bin"), "wb").write(full_bytes)
+    open(os.path.join(app_assets, "base_assets_update.bin"), "wb").write(assets_bytes)
+    open(os.path.join(app_assets, "mcuapp.bin"), "wb").write(mcu)
+    # base_stock_update.bin stays synchronized with stock firmware/update.bin (or trimmed assets-only stock)
+    stock_dst = os.path.join(app_assets, "base_stock_update.bin")
+    if not os.path.exists(stock_dst):
+        open(stock_dst, "wb").write(stock_bytes)
+    else:
+        existing_stock = _read(stock_dst)
+        assert code_region_sha256(existing_stock) == code_region_sha256(stock_bytes), (
+            "base_stock_update.bin code region diverges from firmware/update.bin!"
+        )
+
+    manifest = "\n".join([
+        "# Auto-generated by firmware/build_dynamic.py — DO NOT EDIT BY HAND",
+        "version=3.3",
+        f"stock_code_sha256={code_region_sha256(stock_bytes)}",
+        f"full_code_sha256={code_region_sha256(full_bytes)}",
+        f"recovery_code_sha256={code_region_sha256(recovery_bytes)}",
+        f"mcuapp_sha256={hashlib.sha256(mcu).hexdigest()}",
+        f"mcuapp_size={len(mcu)}",
+        f"full_hook1=0x{read_u32(full_bytes, HOOK1_OFF):08x}",
+        f"full_hook2=0x{read_u32(full_bytes, HOOK2_OFF):08x}",
+        f"full_hook3=0x{read_u32(full_bytes, HOOK3_OFF):08x}",
+        f"recovery_hook1=0x{read_u32(recovery_bytes, HOOK1_OFF):08x}",
+        f"recovery_hook2=0x{read_u32(recovery_bytes, HOOK2_OFF):08x}",
+        f"recovery_hook3=0x{read_u32(recovery_bytes, HOOK3_OFF):08x}",
+        "",
+    ])
+    open(os.path.join(app_assets, "firmware_manifest.properties"), "w", encoding="utf-8").write(manifest)
+    print("Synced android-app/assets/ + firmware_manifest.properties")
+
+
+def main():
+    mode = "full"
+    for a in sys.argv[1:]:
+        if a.startswith("--mode="):
+            mode = a.split("=", 1)[1]
+    if mode == "all":
+        stock_bytes = _read(os.path.join(HERE, "update.bin"))
+        full_bytes = build_one("full")
+        rec_bytes = build_one("recovery")
+        assets_bytes = build_one("assets-only")
+        sync_android_assets(stock_bytes, full_bytes, rec_bytes, assets_bytes)
+        return
+    if mode not in ("full", "assets-only", "recovery"):
+        raise SystemExit("mode must be full, assets-only, recovery or all")
+    build_one(mode)
 
 
 if __name__ == "__main__":

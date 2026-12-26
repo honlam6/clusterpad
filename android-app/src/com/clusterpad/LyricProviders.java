@@ -351,39 +351,84 @@ public class LyricProviders {
         return r;
     }
 
-    /** Fetch official square album cover URL (NetEase -> QQ Music -> iTunes) for tracks without local BT AVRCP artwork. */
+    private static String joinArtists(JSONArray arr) {
+        if (arr == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject a = arr.optJSONObject(i);
+            String n = a != null ? a.optString("name", "") : arr.optString(i, "");
+            if (!n.isEmpty()) {
+                if (sb.length() > 0) sb.append("/");
+                sb.append(n);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Reject private/loopback SSRF targets for untrusted MediaMetadata cover URIs. */
+    public static boolean isAllowedCoverUrl(String url) {
+        if (url == null || !url.startsWith("https://")) return false;
+        try {
+            String host = new URL(url).getHost();
+            if (host == null || host.isEmpty()) return false;
+            String low = host.toLowerCase(java.util.Locale.ROOT);
+            if ("localhost".equals(low) || low.endsWith(".local") || low.startsWith("127.")
+                    || low.startsWith("10.") || low.startsWith("192.168.") || low.startsWith("169.254.")
+                    || low.startsWith("172.16.") || low.startsWith("172.17.") || low.startsWith("172.18.")
+                    || low.startsWith("172.19.") || low.startsWith("172.2") || low.startsWith("172.30.")
+                    || low.startsWith("172.31.") || low.contains(":")) {
+                return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Fetch official square album cover URL (NetEase -> QQ Music -> iTunes) scored by title/artist match. */
     public static String fetchAlbumCoverUrl(String title, String artist) {
         String clean = cleanSongTitle(title);
         if (clean.isEmpty()) return null;
         String bare = stripParen(clean);
-        // 1. NetEase Cloud Music
+        String wantArt = artist == null ? "" : artist;
+        // 1. NetEase Cloud Music (pick highest title+artist similarity score)
         try {
-            String q = URLEncoder.encode((bare + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
+            String q = URLEncoder.encode((bare + " " + wantArt).trim(), "UTF-8");
             JSONObject sr = new JSONObject(httpGet("https://music.163.com/api/search/get/web?s=" + q + "&type=1&limit=5", "https://music.163.com/"));
             JSONObject res = sr.optJSONObject("result");
             JSONArray songs = res != null ? res.optJSONArray("songs") : null;
             if (songs != null) {
+                String bestUrl = null;
+                int bestScore = -1;
                 for (int i = 0; i < songs.length(); i++) {
                     JSONObject so = songs.optJSONObject(i);
                     if (so == null) continue;
                     JSONObject alb = so.optJSONObject("album");
                     if (alb == null) alb = so.optJSONObject("al");
                     String pic = alb == null ? "" : alb.optString("picUrl", "");
-                    if (!pic.isEmpty() && pic.startsWith("http")) {
-                        return pic.replace("http://", "https://") + "?param=160y160";
+                    if (pic.isEmpty() || !pic.startsWith("http")) continue;
+                    String candTitle = so.optString("name", "");
+                    String candArt = joinArtists(so.optJSONArray("artists"));
+                    int sc = score(bare, wantArt, 0L, candTitle, candArt, 0L);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestUrl = pic.replace("http://", "https://") + "?param=160y160";
                     }
                 }
+                if (bestUrl != null) return bestUrl;
             }
         } catch (Throwable ignored) {}
         // 2. QQ Music album mid -> gtimg 150x150 jpg
         try {
-            String q = URLEncoder.encode((bare + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
+            String q = URLEncoder.encode((bare + " " + wantArt).trim(), "UTF-8");
             String resp = httpGet("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=5&w=" + q + "&cr=1&g_tk=5381", "https://y.qq.com/");
             JSONObject root = new JSONObject(jsonBody(resp));
             JSONObject data = root.optJSONObject("data");
             JSONObject songObj = data != null ? data.optJSONObject("song") : null;
             JSONArray list = songObj != null ? songObj.optJSONArray("list") : null;
             if (list != null) {
+                String bestUrl = null;
+                int bestScore = -1;
                 for (int i = 0; i < list.length(); i++) {
                     JSONObject so = list.optJSONObject(i);
                     if (so == null) continue;
@@ -392,15 +437,21 @@ public class LyricProviders {
                         JSONObject alb = so.optJSONObject("album");
                         if (alb != null) amid = alb.optString("mid", "");
                     }
-                    if (!amid.isEmpty()) {
-                        return "https://y.gtimg.cn/music/photo_new/T002R150x150M000" + amid + ".jpg";
+                    if (amid.isEmpty()) continue;
+                    String candTitle = so.optString("songname", "");
+                    String candArt = joinArtists(so.optJSONArray("singer"));
+                    int sc = score(bare, wantArt, 0L, candTitle, candArt, 0L);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestUrl = "https://y.gtimg.cn/music/photo_new/T002R150x150M000" + amid + ".jpg";
                     }
                 }
+                if (bestUrl != null) return bestUrl;
             }
         } catch (Throwable ignored) {}
         // 3. iTunes Search API fallback
         try {
-            String q = URLEncoder.encode((bare + " " + (artist == null ? "" : artist)).trim(), "UTF-8");
+            String q = URLEncoder.encode((bare + " " + wantArt).trim(), "UTF-8");
             JSONObject root = new JSONObject(httpGet("https://itunes.apple.com/search?term=" + q + "&media=music&limit=3", null));
             JSONArray results = root.optJSONArray("results");
             if (results != null && results.length() > 0) {
@@ -421,12 +472,16 @@ public class LyricProviders {
         try {
             int code = c.getResponseCode();
             if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code);
+            long contentLen = c.getContentLengthLong();
+            if (contentLen > maxBytes) throw new java.io.IOException("响应超过大小上限: " + contentLen);
             try (InputStream is = c.getInputStream()) {
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(8192);
                 byte[] buf = new byte[4096];
                 int n;
                 while ((n = is.read(buf)) > 0) {
-                    if (bos.size() + n > maxBytes) break;
+                    if (bos.size() + n > maxBytes) {
+                        throw new java.io.IOException("响应流超过大小上限: " + maxBytes);
+                    }
                     bos.write(buf, 0, n);
                 }
                 return bos.toByteArray();

@@ -8,6 +8,9 @@ firmware/stock_original_*.zip
 # build outputs & transient
 android-app/build/
 android-app/ClusterPad.apk
+android-app/ClusterPad.apk.idsig
+firmware/build/
+*.o
 __pycache__/
 .DS_Store
 *.log

@@ -407,17 +407,24 @@ public class FirmwarePacker {
         return out;
     }
 
+    private static final long FIXED_ZIP_TIME = 315532800000L; // 1980-01-01 00:00:00 UTC
+
+    private static ZipEntry fixedEntry(String name) {
+        ZipEntry e = new ZipEntry(name);
+        e.setTime(FIXED_ZIP_TIME);
+        return e;
+    }
+
     public static void writeUpdateZip(File updateBin, InputStream mcuapp, File zipFile) throws IOException {
         File parent = zipFile.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
             byte[] buf = new byte[65536];
-            // update.bin first (large), mcuapp.bin second
-            zos.putNextEntry(new ZipEntry("mcuapp.bin"));
+            zos.putNextEntry(fixedEntry("mcuapp.bin"));
             int n;
             while ((n = mcuapp.read(buf)) > 0) zos.write(buf, 0, n);
             zos.closeEntry();
-            zos.putNextEntry(new ZipEntry("update.bin"));
+            zos.putNextEntry(fixedEntry("update.bin"));
             try (FileInputStream fis = new FileInputStream(updateBin)) {
                 while ((n = fis.read(buf)) > 0) zos.write(buf, 0, n);
             }
@@ -433,11 +440,11 @@ public class FirmwarePacker {
         if (parent != null && !parent.exists()) parent.mkdirs();
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
             byte[] buf = new byte[65536];
-            zos.putNextEntry(new ZipEntry("mcuapp.bin"));
+            zos.putNextEntry(fixedEntry("mcuapp.bin"));
             int n;
             while ((n = mcuapp.read(buf)) > 0) zos.write(buf, 0, n);
             zos.closeEntry();
-            zos.putNextEntry(new ZipEntry("update.bin"));
+            zos.putNextEntry(fixedEntry("update.bin"));
             ByteArrayInputStream bis = new ByteArrayInputStream(updateBytes);
             while ((n = bis.read(buf)) > 0) zos.write(buf, 0, n);
             zos.closeEntry();

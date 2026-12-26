@@ -71,26 +71,29 @@ static inline uint16_t jdec_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
-static void jdec_build_huff(jdec_huff_t *ht) {
+static int jdec_build_huff(jdec_huff_t *ht) {
     uint32_t code = 0;
-    uint16_t idx = 0;
+    uint32_t idx = 0;
     for (int i = 0; i < 256; i++) {
         ht->fast_len[i] = 0;
         ht->fast_sym[i] = 0;
     }
     for (int l = 1; l <= 16; l++) {
-        uint8_t cnt = ht->bits[l - 1];
-        if (cnt == 0) {
+        uint32_t cnt = ht->bits[l - 1];
+        if ((uint64_t)code + (uint64_t)cnt > (1ULL << l)) return -1;
+        if (idx + cnt > 256U) return -1;
+        if (cnt == 0U) {
             ht->maxcode[l] = -1;
             ht->mincode[l] = 0;
-            ht->valptr[l] = idx;
+            ht->valptr[l] = (uint16_t)idx;
         } else {
-            ht->valptr[l] = idx;
+            ht->valptr[l] = (uint16_t)idx;
             ht->mincode[l] = (uint16_t)code;
-            for (int j = 0; j < cnt; j++) {
+            for (uint32_t j = 0; j < cnt; j++) {
                 if (l <= 8) {
                     uint32_t fill = 1U << (8 - l);
                     uint32_t base = code << (8 - l);
+                    if (base + fill > 256U) return -1;
                     uint8_t sym = ht->hval[idx];
                     for (uint32_t k = 0; k < fill; k++) {
                         ht->fast_sym[base + k] = sym;
@@ -100,10 +103,11 @@ static void jdec_build_huff(jdec_huff_t *ht) {
                 code++;
                 idx++;
             }
-            ht->maxcode[l] = (int32_t)(code - 1);
+            ht->maxcode[l] = (int32_t)(code - 1U);
         }
         code <<= 1;
     }
+    return 0;
 }
 
 static inline void jdec_refill(jdec_ctx_t *j) {
@@ -171,6 +175,12 @@ static inline int32_t jdec_decode_huff(jdec_ctx_t *j, const jdec_huff_t *ht) {
     return -1;
 }
 
+static inline int32_t jdec_clamp16(int32_t x) {
+    if (x > 32767) return 32767;
+    if (x < -32768) return -32768;
+    return x;
+}
+
 /* Fast Loeffler integer 8x8 IDCT (12-bit fixed point, exact JPEG Annex A precision) */
 static void jdec_idct8x8(const int16_t *in, uint8_t *out) {
     int32_t ws[64];
@@ -181,7 +191,7 @@ static void jdec_idct8x8(const int16_t *in, uint8_t *out) {
     for (int i = 0; i < 8; i++, ip++, wp++) {
         if (ip[8] == 0 && ip[16] == 0 && ip[24] == 0 &&
             ip[32] == 0 && ip[40] == 0 && ip[48] == 0 && ip[56] == 0) {
-            int32_t dc = (int32_t)ip[0] << 2;
+            int32_t dc = jdec_clamp16((int32_t)ip[0] * 4);
             wp[0] = wp[8] = wp[16] = wp[24] = wp[32] = wp[40] = wp[48] = wp[56] = dc;
             continue;
         }
@@ -190,8 +200,8 @@ static void jdec_idct8x8(const int16_t *in, uint8_t *out) {
         int32_t t2 = p1 + p3 * -7567;
         int32_t t3 = p1 + p2 * 3135;
         p2 = ip[0]; p3 = ip[32];
-        int32_t t0 = (p2 + p3) << 12;
-        int32_t t1 = (p2 - p3) << 12;
+        int32_t t0 = (p2 + p3) * 4096;
+        int32_t t1 = (p2 - p3) * 4096;
         int32_t x0 = t0 + t3 + 512;
         int32_t x3 = t0 - t3 + 512;
         int32_t x1 = t1 + t2 + 512;
@@ -216,14 +226,14 @@ static void jdec_idct8x8(const int16_t *in, uint8_t *out) {
         t1 += p2 + p4;
         t0 += p1 + p3;
 
-        wp[0]  = (x0 + t3) >> 10;
-        wp[56] = (x0 - t3) >> 10;
-        wp[8]  = (x1 + t2) >> 10;
-        wp[48] = (x1 - t2) >> 10;
-        wp[16] = (x2 + t1) >> 10;
-        wp[40] = (x2 - t1) >> 10;
-        wp[24] = (x3 + t0) >> 10;
-        wp[32] = (x3 - t0) >> 10;
+        wp[0]  = jdec_clamp16((x0 + t3) >> 10);
+        wp[56] = jdec_clamp16((x0 - t3) >> 10);
+        wp[8]  = jdec_clamp16((x1 + t2) >> 10);
+        wp[48] = jdec_clamp16((x1 - t2) >> 10);
+        wp[16] = jdec_clamp16((x2 + t1) >> 10);
+        wp[40] = jdec_clamp16((x2 - t1) >> 10);
+        wp[24] = jdec_clamp16((x3 + t0) >> 10);
+        wp[32] = jdec_clamp16((x3 - t0) >> 10);
     }
 
     /* Rows */
@@ -240,12 +250,12 @@ static void jdec_idct8x8(const int16_t *in, uint8_t *out) {
         int32_t p1 = (p2 + p3) * 2217;
         int32_t t2 = p1 + p3 * -7567;
         int32_t t3 = p1 + p2 * 3135;
-        int32_t t0 = (wp[0] + wp[4]) << 12;
-        int32_t t1 = (wp[0] - wp[4]) << 12;
-        int32_t x0 = t0 + t3 + 65536 + (128 << 17);
-        int32_t x3 = t0 - t3 + 65536 + (128 << 17);
-        int32_t x1 = t1 + t2 + 65536 + (128 << 17);
-        int32_t x2 = t1 - t2 + 65536 + (128 << 17);
+        int32_t t0 = (wp[0] + wp[4]) * 4096;
+        int32_t t1 = (wp[0] - wp[4]) * 4096;
+        int32_t x0 = t0 + t3 + 65536 + (128 * 131072);
+        int32_t x3 = t0 - t3 + 65536 + (128 * 131072);
+        int32_t x1 = t1 + t2 + 65536 + (128 * 131072);
+        int32_t x2 = t1 - t2 + 65536 + (128 * 131072);
 
         t0 = wp[7]; t1 = wp[5]; t2 = wp[3]; t3 = wp[1];
         p3 = t0 + t2;
@@ -285,8 +295,8 @@ static int jdec_decode_block(jdec_ctx_t *j, int comp, uint8_t *out8x8) {
     int32_t s = jdec_decode_huff(j, &j->dc_ht[j->dcsel[comp]]);
     if (s < 0 || s > 15) return -1;
     int32_t diff = s ? jdec_extend(jdec_get_bits(j, s), s) : 0;
-    j->dc_pred[comp] += diff;
-    blk[0] = (int16_t)(j->dc_pred[comp] * qt[0]);
+    j->dc_pred[comp] = jdec_clamp16(j->dc_pred[comp] + diff);
+    blk[0] = (int16_t)jdec_clamp16(j->dc_pred[comp] * qt[0]);
 
     const jdec_huff_t *ac = &j->ac_ht[j->acsel[comp]];
     int k = 1;
@@ -303,7 +313,7 @@ static int jdec_decode_block(jdec_ctx_t *j, int comp, uint8_t *out8x8) {
         k += run;
         if (k >= 64) break;
         int32_t v = jdec_extend(jdec_get_bits(j, sz), sz);
-        blk[JDEC_ZIGZAG[k]] = (int16_t)(v * qt[k]);
+        blk[JDEC_ZIGZAG[k]] = (int16_t)jdec_clamp16(v * qt[k]);
         k++;
     }
     jdec_idct8x8(blk, out8x8);
@@ -344,6 +354,10 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
     j->rst_interval = 0;
     j->dc_pred[0] = j->dc_pred[1] = j->dc_pred[2] = 0;
 
+    uint8_t dqt_seen[4] = {0, 0, 0, 0};
+    uint8_t dc_seen[2]  = {0, 0};
+    uint8_t ac_seen[2]  = {0, 0};
+
     int sos_found = 0;
     while (j->pos + 2 <= len) {
         if (data[j->pos] != 0xFF) { j->pos++; continue; }
@@ -366,6 +380,7 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
                 uint8_t prec = pq_tq >> 4;
                 uint8_t tq = pq_tq & 0x0F;
                 if (tq > 3) return -5;
+                dqt_seen[tq] = 1;
                 if (prec == 0) {
                     if (p + 64 > e) return -5;
                     for (int i = 0; i < 64; i++) j->qt[tq][i] = p[i];
@@ -402,7 +417,8 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
         } else if (marker == 0xC4) { /* DHT */
             const uint8_t *p = seg;
             const uint8_t *e = data + segoff_end;
-            while (p + 17 <= e) {
+            while (p < e) {
+                if (p + 17 > e) return -10;
                 uint8_t tc_th = *p++;
                 uint8_t tc = tc_th >> 4;
                 uint8_t th = tc_th & 0x0F;
@@ -414,7 +430,8 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
                 if (tot > 256 || p + tot > e) return -10;
                 for (uint32_t i = 0; i < tot; i++) ht->hval[i] = p[i];
                 p += tot;
-                jdec_build_huff(ht);
+                if (jdec_build_huff(ht) != 0) return -10;
+                if (tc) ac_seen[th] = 1; else dc_seen[th] = 1;
             }
         } else if (marker == 0xDD) { /* DRI */
             if (seglen >= 4) j->rst_interval = jdec_be16(seg);
@@ -429,6 +446,11 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
                 for (int k = 0; k < j->ncomp; k++) if (j->comp_id[k] == cid) { idx = k; break; }
                 j->dcsel[idx] = (td_ta >> 4) & 1;
                 j->acsel[idx] = td_ta & 1;
+            }
+            for (int c = 0; c < j->ncomp; c++) {
+                if (!dqt_seen[j->qsel[c]] || !dc_seen[j->dcsel[c]] || !ac_seen[j->acsel[c]]) {
+                    return -11;
+                }
             }
             j->pos = segoff_end;
             sos_found = 1;

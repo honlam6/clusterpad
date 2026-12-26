@@ -153,15 +153,68 @@ public class Protocol {
         int count = 0;
         for (byte[] f : frames) {
             if (f == null || f.length < 20) continue;
-            int sub = (f[8] & 0xFF) | ((f[9] & 0xFF) << 8);
+            if (!isBatchableControlFrame(f)) return null;
             int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8)
                     | ((f[14] & 0xFF) << 16) | ((f[15] & 0xFF) << 24);
-            if (sub <= 0 || sub == 20 || sub == 22 || sub == 23 || plen < 0 || plen + 20 != f.length) return null;
             if (total + 3 + plen > 1900) return null; // Keep well under 2048B firmware message buffer
             total += 3 + plen;
             count++;
         }
         if (count < 2) return null;
+        return buildBatchFrame(frames, total);
+    }
+
+    /**
+     * Splits an arbitrary collection of frames into atomic batches for batchable control frames
+     * while preserving non-batchable frames (e.g. albumArt sub 23) as standalone frames in order.
+     */
+    public static List<byte[]> packAtomicBatches(java.util.Collection<byte[]> frames) {
+        List<byte[]> out = new ArrayList<>();
+        if (frames == null || frames.isEmpty()) return out;
+        List<byte[]> acc = new ArrayList<>();
+        int accBytes = 0;
+        for (byte[] f : frames) {
+            if (f == null || f.length < 20) continue;
+            if (!isBatchableControlFrame(f)) {
+                flushBatchAcc(acc, accBytes, out);
+                acc.clear();
+                accBytes = 0;
+                out.add(f);
+                continue;
+            }
+            int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8);
+            int entryLen = 3 + plen;
+            if (!acc.isEmpty() && accBytes + entryLen > 1900) {
+                flushBatchAcc(acc, accBytes, out);
+                acc.clear();
+                accBytes = 0;
+            }
+            acc.add(f);
+            accBytes += entryLen;
+        }
+        flushBatchAcc(acc, accBytes, out);
+        return out;
+    }
+
+    private static boolean isBatchableControlFrame(byte[] f) {
+        if (f == null || f.length < 20) return false;
+        int sub = (f[8] & 0xFF) | ((f[9] & 0xFF) << 8);
+        int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8)
+                | ((f[14] & 0xFF) << 16) | ((f[15] & 0xFF) << 24);
+        if (sub <= 0 || sub == 10 || sub == 11 || sub == 20 || sub == 22 || sub == 23) return false;
+        return plen >= 0 && plen <= 1850 && plen + 20 == f.length;
+    }
+
+    private static void flushBatchAcc(List<byte[]> acc, int accBytes, List<byte[]> out) {
+        if (acc.isEmpty()) return;
+        if (acc.size() == 1) {
+            out.add(acc.get(0));
+        } else {
+            out.add(buildBatchFrame(acc, accBytes));
+        }
+    }
+
+    private static byte[] buildBatchFrame(java.util.Collection<byte[]> frames, int total) {
         byte[] payload = new byte[total];
         int p = 0;
         for (byte[] f : frames) {
@@ -200,15 +253,20 @@ public class Protocol {
         private static final int MAX_RETRIES = 3;
         private static volatile boolean PAUSED = false;
 
+        /** Non-destructive exclusive pause: closes legacy sockets while preserving lastState & listeners! */
         public static synchronized void beginExclusive() {
             PAUSED = true;
-            List<Sender> list = new ArrayList<>(POOL.values());
-            POOL.clear();
-            for (Sender s : list) s.shutdownInternal();
+            for (Sender s : POOL.values()) {
+                s.pauseInternal();
+            }
         }
 
+        /** Resume all pooled Senders and replay their preserved state on reconnect. */
         public static synchronized void endExclusive() {
             PAUSED = false;
+            for (Sender s : POOL.values()) {
+                s.resumeInternal();
+            }
         }
 
         private final String host, srcIp;
@@ -270,14 +328,23 @@ public class Protocol {
         public long getWriteErrors() { return writeErrors.get(); }
 
         /**
-         * Stable coalescing key:
+         * Semantic coalescing key (public for unit testing):
+         *  - Global singleton commands (10 setReverseTarget, 11 reverseEnable, 21 streamControl, 23 albumArt):
+         *    keyed ONLY by subtype so latest state ALWAYS overwrites older state cleanly!
+         *  - subtype 9 (createWidget): keyed by full 16-bit reqId so distinct requests never collide.
          *  - subtype 7 (setStyle): (subtype << 40) | (widgetId << 32) | styleKeyHash
-         *    so "font_size" and "opacity" on the same widget NEVER overwrite each other!
-         *  - all others: (subtype << 40) | (widgetId << 32)
+         *  - Widget-addressed commands (1..6, 8, 14, 15): (subtype << 40) | (widgetId << 32)
          */
-        private static long frameKey(byte[] data) {
+        public static long frameKey(byte[] data) {
             if (data == null || data.length < 21) return System.identityHashCode(data) & 0xFFFFFFFFL;
             long subtype = (data[8] & 0xFFL) | ((data[9] & 0xFFL) << 8);
+            if (subtype == 10 || subtype == 11 || subtype == 21 || subtype == 23) {
+                return (subtype << 40);
+            }
+            if (subtype == 9 && data.length >= 22) {
+                long reqId = (data[16] & 0xFFL) | ((data[17] & 0xFFL) << 8);
+                return (subtype << 40) | reqId;
+            }
             long widgetId = data[16] & 0xFFL;
             long subKey = 0;
             if (subtype == 7 && data.length > 22) {
@@ -406,8 +473,7 @@ public class Protocol {
                 ReverseChannel rev = ReverseChannel.get();
                 java.util.Collection<byte[]> toSend = batch.values();
                 if (rev.supportsV3() && batch.size() >= 2) {
-                    byte[] atomic = packAtomicBatch(toSend);
-                    if (atomic != null) toSend = java.util.Collections.singletonList(atomic);
+                    toSend = packAtomicBatches(toSend);
                 }
                 if (rev.isPrimaryReady() && rev.sendBatchIfActive(toSend)) {
                     framesSent.addAndGet(batch.size());
@@ -559,6 +625,26 @@ public class Protocol {
             }
             sock = null;
             out = null;
+        }
+
+        private void pauseInternal() {
+            closeSocket();
+            synchronized (lock) {
+                confirmedState.clear();
+                lock.notifyAll();
+            }
+        }
+
+        private void resumeInternal() {
+            synchronized (lock) {
+                nextLegacyAttemptAt = 0;
+                legacyBackoffMs = 1000;
+                confirmedState.clear();
+                for (Map.Entry<Long, byte[]> e : lastState.entrySet()) {
+                    pending.putIfAbsent(e.getKey(), e.getValue());
+                }
+                lock.notifyAll();
+            }
         }
 
         public void shutdown() {

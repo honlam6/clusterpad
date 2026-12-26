@@ -28,16 +28,20 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500302U /* 'CP' + v3.2 (GPU dirty upload + lock-free video + zero-clutter) */
+#define CP_FW_VER           0x43500303U /* 'CP' + v3.3 (Hardened JPEG, SPSC album/video, UDP ACK+CRC32) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
+#define CP_UDP_FLAG_KEY     0x01U
+#define CP_UDP_FLAG_CRC32   0x04U
+#define CP_FRT_EAGAIN       (-11)       /* Verified in app_cluster.bin @ 0x200b5118 (mvn r8, #0xa) */
 
 #define CP_DEF_IP           0x6302A8C0U /* 192.168.2.99 in LE memory bytes */
 #define CP_DEF_TCP_PORT     10004U
 #define CP_DEF_UDP_PORT     10005U
 
 #define CP_INIT_DELAY_MS    1500U
-#define CP_RCV_TMO_MS       3000U
+#define CP_RCV_TMO_MS       200U        /* Fast 200ms poll for prompt ACK/NACK flush; heartbeat every 15 timeouts (3s) */
+#define CP_HB_IDLE_TICKS    15U
 #define CP_SND_TMO_MS       3000U
 #define CP_BACKOFF_MIN      500U
 #define CP_BACKOFF_MAX      4000U
@@ -73,12 +77,22 @@ extern void  host_widget_set_style(void *w, const char *key, const char *val);
 extern void  host_image_set(void *w, const char *name);
 extern void  host_widget_invalidate(void *w);
 extern void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
+extern uint8_t *host_bitmap_get_pixels(void *bm);
 extern void *host_image_mgr_get(void);
 extern void  host_image_mgr_add(void *m, const char *name, void *bm);
 extern void  host_bitmap_mark_dirty(void *bm);
 extern void *host_malloc(uint32_t sz);
 extern void  host_free(void *p);
-#define BARRIER() __sync_synchronize()
+#define BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+static inline uint32_t cp_load_acq(const volatile uint32_t *p) {
+    return __atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE);
+}
+static inline void cp_store_rel(volatile uint32_t *p, uint32_t v) {
+    __atomic_store_n((uint32_t *)p, v, __ATOMIC_RELEASE);
+}
+static inline uint8_t *cp_bm_pixels(void *bm) {
+    return host_bitmap_get_pixels(bm);
+}
 #else
 
 typedef void *(*fn_look_a_t)(void);
@@ -141,6 +155,18 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_FRT_SETSOPT  ((fn_frt_setsopt_t)0x200b5690U)
 
 #define BARRIER() __asm__ volatile("dmb sy" ::: "memory")
+static inline uint32_t cp_load_acq(const volatile uint32_t *p) {
+    uint32_t v = *p;
+    BARRIER();
+    return v;
+}
+static inline void cp_store_rel(volatile uint32_t *p, uint32_t v) {
+    BARRIER();
+    *p = v;
+}
+static inline uint8_t *cp_bm_pixels(void *bm) {
+    return *(uint8_t **)((uint8_t *)bm + 0x14);
+}
 #endif
 
 /* =====================================================================
@@ -200,6 +226,18 @@ static inline void wr_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24);
 }
 
+static uint32_t cp_crc32(const uint8_t *data, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1U));
+            crc = (crc >> 1) ^ (0xEDB88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
 /* =====================================================================
  * Widget Name Table (IDs 1..27; 1..24 100% compatible with v2.17)
  * ===================================================================== */
@@ -256,11 +294,11 @@ static void spsc_init(spsc_q_t *q, uint8_t *buf, uint32_t size_pow2) {
 }
 
 static inline uint32_t spsc_used(const spsc_q_t *q) {
-    return q->head - q->tail;
+    return cp_load_acq(&q->head) - cp_load_acq(&q->tail);
 }
 
 static inline uint32_t spsc_free(const spsc_q_t *q) {
-    return (q->mask + 1U) - (q->head - q->tail);
+    return (q->mask + 1U) - (cp_load_acq(&q->head) - cp_load_acq(&q->tail));
 }
 
 static void spsc_write_bytes(spsc_q_t *q, uint32_t pos, const uint8_t *src, uint32_t n) {
@@ -289,25 +327,25 @@ static void spsc_read_bytes(spsc_q_t *q, uint32_t pos, uint8_t *dst, uint32_t n)
 
 static int spsc_push(spsc_q_t *q, uint8_t subtype, const uint8_t *payload, uint16_t len) {
     uint32_t rec_len = (4U + (uint32_t)len + 3U) & ~3U;
-    if (rec_len > q->mask + 1U || spsc_free(q) < rec_len) return 0;
+    uint32_t h = q->head;
+    uint32_t t = cp_load_acq(&q->tail);
+    if (rec_len > q->mask + 1U || ((q->mask + 1U) - (h - t)) < rec_len) return 0;
     uint8_t hdr[4];
     hdr[0] = subtype;
     hdr[1] = 0;
     hdr[2] = (uint8_t)(len & 0xFFU);
     hdr[3] = (uint8_t)(len >> 8);
-    uint32_t h = q->head;
     spsc_write_bytes(q, h, hdr, 4U);
     if (len > 0) spsc_write_bytes(q, h + 4U, payload, len);
-    BARRIER();
-    q->head = h + rec_len;
+    cp_store_rel(&q->head, h + rec_len);
     return 1;
 }
 
 static int spsc_pop(spsc_q_t *q, uint8_t *subtype, uint8_t *dst, uint16_t max_len, uint16_t *out_len) {
-    uint32_t avail = spsc_used(q);
-    if (avail < 4U) return 0;
-    BARRIER();
     uint32_t t = q->tail;
+    uint32_t h = cp_load_acq(&q->head);
+    uint32_t avail = h - t;
+    if (avail < 4U) return 0;
     uint8_t hdr[4];
     spsc_read_bytes(q, t, hdr, 4U);
     uint16_t len = (uint16_t)((uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8));
@@ -317,13 +355,12 @@ static int spsc_pop(spsc_q_t *q, uint8_t *subtype, uint8_t *dst, uint16_t max_le
     uint16_t copy_n = len <= max_len ? len : max_len;
     if (copy_n > 0) spsc_read_bytes(q, t + 4U, dst, copy_n);
     *out_len = copy_n;
-    BARRIER();
-    q->tail = t + rec_len;
+    cp_store_rel(&q->tail, t + rec_len);
     return 1;
 }
 
 /* =====================================================================
- * Double-Buffered Compressed Video Slot + UDP Reassembly State
+ * Lock-Free 2-Slot SPSC Compressed Video & Album Art Buffers
  * ===================================================================== */
 typedef struct {
     uint8_t  fmt;
@@ -334,6 +371,11 @@ typedef struct {
 } cp_vid_slot_t;
 
 typedef struct {
+    uint32_t len;
+    uint8_t  data[CP_ALBUM_MAX_BYTES];
+} cp_album_slot_t;
+
+typedef struct {
     /* Network config & sockets */
     void    *tcp_sock;
     volatile uint32_t rev_enabled;
@@ -342,11 +384,18 @@ typedef struct {
     uint32_t backoff_ms;
     uint32_t rx_pkt_cnt;
     uint32_t hb_cnt;
+    uint32_t idle_ticks;
 
-    /* Pending ACK from UI thread back to rev_task */
+    /* Pending createWidget ACK from UI thread back to rev_task */
     volatile uint32_t ack_pending;
     uint8_t  ack_frame[24];
     uint8_t  hb_frame[24];
+
+    /* Pending Video ACK/NACK (subtype 24) back to rev_task:
+     * low 16 bits = frame_id, high 16 bits = status (0=OK, 1=UDP drop/CRC, 2=decode err) */
+    volatile uint32_t vid_ack_pending;
+    volatile uint32_t vid_ack_word;
+    uint8_t  vid_ack_frame[24];
 
     /* SPSC queues (producer -> AWTK main thread) */
     spsc_q_t ctrl_q;
@@ -359,27 +408,30 @@ typedef struct {
     uint32_t tcp_rx_cap;
     uint32_t tcp_rx_fill;
 
-    /* Double-buffered video slots (lazily allocated ONLY when video streaming starts!) */
+    /* Lock-free 2-slot SPSC video queue (ONLY cp_udp_task produces, ONLY cp_ui_tick consumes) */
     cp_vid_slot_t *vid_slot[2];
-    volatile uint32_t vid_ready_seq;   /* Incremented when a new frame is ready */
-    volatile uint32_t vid_ready_idx;   /* 0 or 1: front slot ready for consumer */
-    volatile uint32_t vid_consumed_seq;/* Last seq consumed by AWTK thread */
-    volatile uint32_t vid_lock_idx;    /* 0 or 1 while AWTK is decoding that slot; 0xFF when idle */
-    uint32_t vid_write_idx;            /* Owned by UDP task (or TCP fallback) */
+    volatile uint32_t vid_head;        /* Written only by cp_udp_task */
+    volatile uint32_t vid_tail;        /* Written only by cp_ui_tick */
 
-    /* Live album cover art slot (subtype 23 -> AWTK main thread JPEG decode) */
-    uint8_t  album_buf[CP_ALBUM_MAX_BYTES];
-    uint32_t album_len;
-    volatile uint32_t album_ready_seq;
-    volatile uint32_t album_consumed_seq;
+    /* Lock-free 2-slot SPSC album cover queue (ONLY cp_rev_task produces, ONLY cp_ui_tick consumes) */
+    cp_album_slot_t *album_slot[2];
+    volatile uint32_t album_head;      /* Written only by cp_rev_task */
+    volatile uint32_t album_tail;      /* Written only by cp_ui_tick */
     void    *album_bm;
 
     /* UDP reassembly tracking (owned exclusively by udp_task) */
+    uint8_t  udp_has_fid;
+    uint8_t  udp_frame_done;
+    uint8_t  udp_frame_fmt;
+    uint8_t  udp_frame_flags;
     uint16_t udp_cur_fid;
     uint16_t udp_total_chunks;
     uint16_t udp_got_chunks;
     uint32_t udp_max_end;
-    uint8_t  udp_chunk_mask[64];       /* Up to 64 chunks * 1024..1400 B = 64+ KB */
+    uint8_t  udp_chunk_mask[64];
+    uint16_t udp_chunk_off[64];
+    uint16_t udp_chunk_len[64];
+    volatile uint32_t udp_reset_req;   /* Set by UI thread when stream_mode -> 0 */
 
     /* AWTK main-thread-only state */
     void    *last_root_win;
@@ -387,7 +439,7 @@ typedef struct {
     uint32_t dyn_alloc_mask;
     char     dyn_names[8][24];
     void    *stream_bm_pip;            /* Single shared 480x320 RGB565 GPU bitmap (307 KB) for PiP & Fullscreen */
-    uint8_t  stream_mode;              /* 0=off, 1=PiP, 2=fullscreen */
+    volatile uint32_t stream_mode;     /* 0=off, 1=PiP, 2=fullscreen */
     jdec_ctx_t jdec;
     uint8_t  ui_scratch[512];
     uint8_t  ui_msg_buf[2048];
@@ -612,7 +664,7 @@ static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *
         if (bm && mgr) OEM_MGR_ADD(mgr, "STRM", bm);
 #endif
         if (bm) {
-            uint8_t *px = *(uint8_t **)((uint8_t *)bm + 0x14);
+            uint8_t *px = cp_bm_pixels(bm);
             if (px) cp_memset(px, 0, CP_PIP_W * CP_PIP_H * 2U);
             st->stream_bm_pip = bm;
         }
@@ -622,14 +674,19 @@ static void *ui_ensure_stream_bitmap(cp_state_t *st, uint32_t *out_w, uint32_t *
     return st->stream_bm_pip;
 }
 
-static void ui_process_video(cp_state_t *st, uint8_t fmt, const uint8_t *payload, uint32_t len) {
+static inline void cp_signal_vid_ack(cp_state_t *st, uint16_t fid, uint16_t status) {
+    uint32_t w = (uint32_t)fid | ((uint32_t)status << 16);
+    cp_store_rel(&st->vid_ack_word, w);
+    cp_store_rel(&st->vid_ack_pending, 1U);
+}
+
+static void ui_process_video(cp_state_t *st, uint8_t fmt, uint16_t fid, const uint8_t *payload, uint32_t len) {
     if (len < 4U) return;
     uint32_t bw = 0, bh = 0;
     void *bm = ui_ensure_stream_bitmap(st, &bw, &bh);
     if (!bm) return;
 
-    /* Verified in ANALYSIS.md: AWTK bitmap pixel data pointer is @ bm + 0x14 */
-    uint8_t *pixels = *(uint8_t **)((uint8_t *)bm + 0x14);
+    uint8_t *pixels = cp_bm_pixels(bm);
     if (!pixels) return;
 
     int ok = -1;
@@ -652,6 +709,9 @@ static void ui_process_video(cp_state_t *st, uint8_t fmt, const uint8_t *payload
             ui_set_img(sw, "STRM");
             ui_inval(sw);
         }
+        if (fid != 0U) cp_signal_vid_ack(st, fid, 0U);
+    } else if (fid != 0U) {
+        cp_signal_vid_ack(st, fid, 2U); /* Decode error -> request clean keyframe */
     }
 }
 
@@ -743,8 +803,7 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
         uint32_t ack_word = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
                           | ((uint32_t)status << 16) | ((uint32_t)chosen << 24);
         cp_mkframe24(st->ack_frame, 12U, ack_word);
-        BARRIER();
-        st->ack_pending = 1U;
+        cp_store_rel(&st->ack_pending, 1U);
         return w;
     }
 
@@ -787,7 +846,8 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
     if (sub == 21U) { /* stream surface control: 0=off, 1=PiP Fusion, 2=Fullscreen */
         if (len < 1U) return (void *)0;
         uint8_t mode = p[0];
-        st->stream_mode = mode;
+        cp_store_rel(&st->stream_mode, (uint32_t)mode);
+        if (mode == 0U) cp_store_rel(&st->udp_reset_req, 1U);
         void *sw = ui_find_widget(st, 24U);
         void *mw = ui_find_widget(st, 26U); /* custom_map_mask */
         void *lb = ui_find_widget(st, 12U); /* custom_lyric_box */
@@ -877,7 +937,7 @@ static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_
         st->album_bm = bm;
     }
     if (!st->album_bm) return;
-    uint8_t *pixels = *(uint8_t **)((uint8_t *)st->album_bm + 0x14);
+    uint8_t *pixels = cp_bm_pixels(st->album_bm);
     if (!pixels) return;
     /* Payload: [u16 w][u16 h][Baseline JPEG bytes] */
     if (jdec_decode_rgb565(&st->jdec, payload + 4U, len - 4U,
@@ -914,27 +974,27 @@ void cp_ui_tick(void) {
         ui_exec_one(st, sub, msg_buf, mlen, 0);
     }
 
-    /* 3. Consume latest live album art JPEG (subtype 23 -> 96x96 RGB565 "ALBM") */
-    uint32_t aseq = st->album_ready_seq;
-    if (aseq != st->album_consumed_seq) {
-        BARRIER();
-        ui_process_album_art(st, st->album_buf, st->album_len);
-        st->album_consumed_seq = aseq;
+    /* 3. Consume latest live album art JPEG from lock-free 2-slot SPSC ring */
+    {
+        uint32_t at = st->album_tail;
+        uint32_t ah = cp_load_acq(&st->album_head);
+        if (at != ah) {
+            /* If 2 are queued, skip directly to the latest album cover */
+            if (ah - at > 1U) at = ah - 1U;
+            cp_album_slot_t *aslot = st->album_slot[at & 1U];
+            if (aslot) ui_process_album_art(st, aslot->data, aslot->len);
+            cp_store_rel(&st->album_tail, ah);
+        }
     }
 
-    /* 4. Consume latest ready video frame (lock-free slot ownership prevents UDP overwrite race!) */
-    uint32_t seq = st->vid_ready_seq;
-    if (seq != st->vid_consumed_seq) {
-        uint32_t idx = st->vid_ready_idx & 1U;
-        st->vid_lock_idx = idx;
-        BARRIER();
-        if ((st->vid_ready_idx & 1U) == idx) {
-            cp_vid_slot_t *slot = st->vid_slot[idx];
-            if (slot) ui_process_video(st, slot->fmt, slot->data, slot->len);
-            st->vid_consumed_seq = seq;
-        }
-        BARRIER();
-        st->vid_lock_idx = 0xFFU;
+    /* 4. Consume ready video frames in order from lock-free 2-slot SPSC ring */
+    for (uint32_t processed = 0; processed < 2U; processed++) {
+        uint32_t vt = st->vid_tail;
+        uint32_t vh = cp_load_acq(&st->vid_head);
+        if (vt == vh) break;
+        cp_vid_slot_t *slot = st->vid_slot[vt & 1U];
+        if (slot) ui_process_video(st, slot->fmt, slot->frame_id, slot->data, slot->len);
+        cp_store_rel(&st->vid_tail, vt + 1U);
     }
 }
 
@@ -972,8 +1032,8 @@ static void cp_parse_ipport(cp_state_t *st, const uint8_t *p, uint32_t len) {
         }
     }
     if (dots == 4U && in_port && part >= 1U && part <= 65535U) {
-        st->target_ip = ip;
-        st->target_port = part;
+        cp_store_rel(&st->target_ip, ip);
+        cp_store_rel(&st->target_port, part);
     }
 }
 
@@ -993,42 +1053,64 @@ static cp_vid_slot_t *cp_ensure_vid_slot(cp_state_t *st, uint32_t idx) {
     return st->vid_slot[idx];
 }
 
+static cp_album_slot_t *cp_ensure_album_slot(cp_state_t *st, uint32_t idx) {
+    idx &= 1U;
+    if (!st->album_slot[idx]) {
+#ifdef HOST_TEST
+        cp_album_slot_t *s = (cp_album_slot_t *)host_malloc(sizeof(cp_album_slot_t));
+#else
+        cp_album_slot_t *s = (cp_album_slot_t *)OEM_PVMALLOC(sizeof(cp_album_slot_t));
+#endif
+        if (!s) return (cp_album_slot_t *)0;
+        cp_memset(s, 0, sizeof(cp_album_slot_t));
+        BARRIER();
+        st->album_slot[idx] = s;
+    }
+    return st->album_slot[idx];
+}
+
 /* =====================================================================
- * Video Slot Publisher (Shared by UDP 10005 & TCP subtype 20)
+ * Video Slot Publisher (Single Producer: cp_udp_task -> SPSC 2-slot ring)
  * ===================================================================== */
 static void cp_publish_video(cp_state_t *st, uint8_t fmt, uint8_t flags,
                              uint16_t fid, const uint8_t *data, uint32_t len) {
     if (len < 4U || len > CP_VID_SLOT_SIZE) return;
-    uint32_t widx = (st->vid_ready_idx ^ 1U) & 1U;
-    if (widx == st->vid_lock_idx) return; /* Consumer decoding this slot: never overwrite! */
-    cp_vid_slot_t *slot = cp_ensure_vid_slot(st, widx);
+    uint32_t vh = st->vid_head;
+    uint32_t vt = cp_load_acq(&st->vid_tail);
+    if ((vh - vt) >= 2U) return; /* Both slots owned by consumer; drop safely */
+    cp_vid_slot_t *slot = cp_ensure_vid_slot(st, vh & 1U);
     if (!slot) return;
     slot->fmt = fmt;
     slot->flags = flags;
     slot->frame_id = fid;
     slot->len = len;
     if (data && data != slot->data) cp_memcpy(slot->data, data, len);
-    BARRIER();
-    st->vid_ready_idx = widx;
-    st->vid_ready_seq = st->vid_ready_seq + 1U;
+    cp_store_rel(&st->vid_head, vh + 1U);
 }
 
 /* =====================================================================
- * UDP Fast Video Datagram Reassembler (Port 10005)
+ * UDP Fast Video Datagram Reassembler (Port 10005, Single Producer)
  * Packet format:
- *   [0..3]  magic 0x33565043 ("CPV3")
- *   [4..5]  u16 frame_id
- *   [6..7]  u16 chunk_idx
- *   [8..9]  u16 total_chunks (1..64)
- *   [10]    u8 fmt (6=Tile-RLE16, 7=JPEG)
- *   [11]    u8 flags (bit0=chunk_size_1024, else 1400)
- *   [12..13] u16 byte_offset (direct offset inside frame buffer!)
- *   [14..]  payload bytes
+ *   [0..3]   magic 0x33565043 ("CPV3")
+ *   [4..5]   u16 frame_id
+ *   [6..7]   u16 chunk_idx
+ *   [8..9]   u16 total_chunks (1..64)
+ *   [10]     u8 fmt (6=Tile-RLE16, 7=JPEG)
+ *   [11]     u8 flags (bit0=keyframe, bit2=CRC32 appended)
+ *   [12..13] u16 byte_offset (direct offset inside frame buffer)
+ *   [14..]   payload bytes
  * ===================================================================== */
 static void cp_handle_udp_packet(cp_state_t *st, const uint8_t *pkt, uint32_t len) {
+    if (cp_load_acq(&st->udp_reset_req)) {
+        cp_store_rel(&st->udp_reset_req, 0U);
+        st->udp_has_fid = 0U;
+        st->udp_frame_done = 0U;
+        st->udp_got_chunks = 0U;
+    }
+    if (cp_load_acq(&st->stream_mode) == 0U) return;
     if (len < 15U) return;
     if (rd_le32(pkt) != CP_UDP_MAGIC) return;
-    uint16_t fid = rd_le16(pkt + 4U);
+    uint16_t fid  = rd_le16(pkt + 4U);
     uint16_t cidx = rd_le16(pkt + 6U);
     uint16_t ctot = rd_le16(pkt + 8U);
     uint8_t  fmt  = pkt[10U];
@@ -1036,35 +1118,92 @@ static void cp_handle_udp_packet(cp_state_t *st, const uint8_t *pkt, uint32_t le
     uint16_t off  = rd_le16(pkt + 12U);
     uint32_t plen = len - 14U;
 
-    if (ctot == 0U || ctot > 64U || cidx >= ctot) return;
+    if (ctot == 0U || ctot > 64U || cidx >= ctot || plen == 0U) return;
+    if (fmt != CP_STREAM_FMT_TILE && fmt != CP_STREAM_FMT_JPEG && fmt != CP_STREAM_FMT_RAW) return;
     if ((uint32_t)off + plen > CP_VID_SLOT_SIZE) return;
 
-    uint32_t widx = (st->vid_ready_idx ^ 1U) & 1U;
-    if (widx == st->vid_lock_idx) return; /* Consumer busy with this slot: drop stale packet safely */
-    cp_vid_slot_t *slot = cp_ensure_vid_slot(st, widx);
+    uint32_t vh = st->vid_head;
+    uint32_t vt = cp_load_acq(&st->vid_tail);
+    if ((vh - vt) >= 2U) return; /* Queue full: never touch a slot owned by consumer */
+    cp_vid_slot_t *slot = cp_ensure_vid_slot(st, vh & 1U);
     if (!slot) return;
 
-    if (fid != st->udp_cur_fid) {
-        /* New frame starts: immediately abandon any incomplete stale frame */
+    if (!st->udp_has_fid) {
+        st->udp_has_fid = 1U;
         st->udp_cur_fid = fid;
         st->udp_total_chunks = ctot;
-        st->udp_got_chunks = 0;
-        st->udp_max_end = 0;
+        st->udp_got_chunks = 0U;
+        st->udp_max_end = 0U;
+        st->udp_frame_fmt = fmt;
+        st->udp_frame_flags = flg;
+        st->udp_frame_done = 0U;
         cp_memset(st->udp_chunk_mask, 0, ctot);
+    } else {
+        int16_t diff = (int16_t)(fid - st->udp_cur_fid);
+        if (diff < 0) return; /* Late packet from older frame: drop without disturbing current frame */
+        if (diff == 0) {
+            if (st->udp_frame_done) return; /* Duplicate packet for already-published frame */
+            if (ctot != st->udp_total_chunks || fmt != st->udp_frame_fmt || flg != st->udp_frame_flags) {
+                return;
+            }
+        } else {
+            /* Newer frame arrived: if previous frame was incomplete, signal NACK so sender heals */
+            if (!st->udp_frame_done && st->udp_cur_fid != 0U) {
+                cp_signal_vid_ack(st, st->udp_cur_fid, 1U);
+            }
+            st->udp_cur_fid = fid;
+            st->udp_total_chunks = ctot;
+            st->udp_got_chunks = 0U;
+            st->udp_max_end = 0U;
+            st->udp_frame_fmt = fmt;
+            st->udp_frame_flags = flg;
+            st->udp_frame_done = 0U;
+            cp_memset(st->udp_chunk_mask, 0, ctot);
+        }
     }
 
-    if (ctot != st->udp_total_chunks) return;
+    if (st->udp_chunk_mask[cidx]) return; /* Ignore duplicate chunk */
     cp_memcpy(slot->data + off, pkt + 14U, plen);
+    st->udp_chunk_mask[cidx] = 1U;
+    st->udp_chunk_off[cidx] = off;
+    st->udp_chunk_len[cidx] = (uint16_t)plen;
+    st->udp_got_chunks++;
     uint32_t end = (uint32_t)off + plen;
     if (end > st->udp_max_end) st->udp_max_end = end;
-    if (!st->udp_chunk_mask[cidx]) {
-        st->udp_chunk_mask[cidx] = 1U;
-        st->udp_got_chunks++;
-    }
 
     if (st->udp_got_chunks == st->udp_total_chunks) {
-        st->udp_got_chunks = 0;
-        cp_publish_video(st, fmt, flg, fid, slot->data, st->udp_max_end);
+        st->udp_frame_done = 1U;
+        st->udp_got_chunks = 0U;
+
+        /* Verify exact contiguous byte coverage from 0..udp_max_end (no gaps, no overlaps) */
+        uint32_t expected_off = 0U;
+        int valid = 1;
+        for (uint16_t i = 0; i < st->udp_total_chunks; i++) {
+            if (st->udp_chunk_off[i] != expected_off || st->udp_chunk_len[i] == 0U) {
+                valid = 0;
+                break;
+            }
+            expected_off += st->udp_chunk_len[i];
+        }
+        uint32_t flen = st->udp_max_end;
+        if (!valid || expected_off != flen || flen < 4U) {
+            if (fid != 0U) cp_signal_vid_ack(st, fid, 1U);
+            return;
+        }
+        if (st->udp_frame_flags & CP_UDP_FLAG_CRC32) {
+            if (flen < 8U) {
+                if (fid != 0U) cp_signal_vid_ack(st, fid, 1U);
+                return;
+            }
+            uint32_t payload_len = flen - 4U;
+            uint32_t want_crc = rd_le32(slot->data + payload_len);
+            if (cp_crc32(slot->data, payload_len) != want_crc) {
+                if (fid != 0U) cp_signal_vid_ack(st, fid, 1U);
+                return;
+            }
+            flen = payload_len;
+        }
+        cp_publish_video(st, st->udp_frame_fmt, st->udp_frame_flags, fid, slot->data, flen);
     }
 }
 
@@ -1123,15 +1262,20 @@ static void cp_parse_tcp_frames(cp_state_t *st) {
         if (sub == 10U) {
             cp_parse_ipport(st, payload, plen);
         } else if (sub == 11U && plen >= 1U) {
-            st->rev_enabled = (payload[0] == '1') ? 1U : 0U;
-        } else if (sub == 20U && plen >= 5U) {
-            uint8_t fmt = payload[0];
-            cp_publish_video(st, fmt, 0, 0, payload + 1U, plen - 1U);
+            cp_store_rel(&st->rev_enabled, (payload[0] == '1') ? 1U : 0U);
+        } else if (sub == 20U) {
+            /* v3 video runs strictly on dedicated UDP 10005 single-producer queue */
         } else if (sub == 23U && plen >= 6U && plen <= CP_ALBUM_MAX_BYTES) {
-            cp_memcpy(st->album_buf, payload, plen);
-            st->album_len = plen;
-            BARRIER();
-            st->album_ready_seq = st->album_ready_seq + 1U;
+            uint32_t ah = st->album_head;
+            uint32_t at = cp_load_acq(&st->album_tail);
+            if ((ah - at) < 2U) {
+                cp_album_slot_t *aslot = cp_ensure_album_slot(st, ah & 1U);
+                if (aslot) {
+                    cp_memcpy(aslot->data, payload, plen);
+                    aslot->len = plen;
+                    cp_store_rel(&st->album_head, ah + 1U);
+                }
+            }
         } else if (plen <= 2048U) {
             spsc_push(&st->ctrl_q, (uint8_t)sub, payload, (uint16_t)plen);
         }
@@ -1177,11 +1321,10 @@ static void cp_rev_task(void *param) {
     }
     st->tcp_rx = rx;
     st->tcp_rx_cap = CP_TCP_RX_SIZE;
-    st->rev_enabled = 1U;
-    st->target_ip = CP_DEF_IP;
-    st->target_port = CP_DEF_TCP_PORT;
+    cp_store_rel(&st->rev_enabled, 1U);
+    cp_store_rel(&st->target_ip, CP_DEF_IP);
+    cp_store_rel(&st->target_port, CP_DEF_TCP_PORT);
     st->backoff_ms = CP_BACKOFF_MIN;
-    st->vid_lock_idx = 0xFFU;
 
     spsc_init(&st->ctrl_q, st->ctrl_buf, CP_CTRL_Q_SIZE);
     spsc_init(&st->leg_q, st->leg_buf, CP_LEG_Q_SIZE);
@@ -1227,6 +1370,7 @@ static void cp_rev_task(void *param) {
             st->tcp_sock = s;
             st->tcp_rx_fill = 0;
             st->backoff_ms = CP_BACKOFF_MIN;
+            st->idle_ticks = 0;
             /* Immediate heartbeat announcing v3.0 */
             cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
             if (OEM_FRT_SEND(s, st->hb_frame, 24U, 0U) < 1) {
@@ -1237,10 +1381,23 @@ static void cp_rev_task(void *param) {
         }
 
         /* Flush pending createAck from AWTK thread */
-        if (st->ack_pending) {
-            st->ack_pending = 0U;
-            BARRIER();
+        if (cp_load_acq(&st->ack_pending)) {
+            cp_store_rel(&st->ack_pending, 0U);
             if (OEM_FRT_SEND(st->tcp_sock, st->ack_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                continue;
+            }
+        }
+
+        /* Flush pending Video ACK/NACK (subtype 24) back to head unit */
+        if (cp_load_acq(&st->vid_ack_pending)) {
+            uint32_t vaw = cp_load_acq(&st->vid_ack_word);
+            cp_store_rel(&st->vid_ack_pending, 0U);
+            cp_mkframe24(st->vid_ack_frame, 24U, vaw);
+            if (OEM_FRT_SEND(st->tcp_sock, st->vid_ack_frame, 24U, 0U) < 1) {
                 OEM_FRT_CLOSE(st->tcp_sock);
                 st->tcp_sock = (void *)0;
                 st->tcp_rx_fill = 0;
@@ -1261,17 +1418,21 @@ static void cp_rev_task(void *param) {
             continue;
         }
         if (n == 0) {
-            /* Idle timeout -> send heartbeat probe */
-            st->hb_cnt++;
-            cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
-            if (OEM_FRT_SEND(st->tcp_sock, st->hb_frame, 24U, 0U) < 1) {
-                OEM_FRT_CLOSE(st->tcp_sock);
-                st->tcp_sock = (void *)0;
-                st->tcp_rx_fill = 0;
-                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+            /* Short idle timeout (200ms) -> send heartbeat every 3s, loop flushes ACK/NACK immediately */
+            if (++st->idle_ticks >= CP_HB_IDLE_TICKS) {
+                st->idle_ticks = 0;
+                st->hb_cnt++;
+                cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
+                if (OEM_FRT_SEND(st->tcp_sock, st->hb_frame, 24U, 0U) < 1) {
+                    OEM_FRT_CLOSE(st->tcp_sock);
+                    st->tcp_sock = (void *)0;
+                    st->tcp_rx_fill = 0;
+                    OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                }
             }
             continue;
         }
+        st->idle_ticks = 0;
         st->tcp_rx_fill += (uint32_t)n;
         cp_parse_tcp_frames(st);
         if (++st->rx_pkt_cnt >= 16U) {
@@ -1315,11 +1476,22 @@ static void cp_udp_task(void *param) {
 
         for (;;) {
             uint32_t slen = 8U;
+            cp_memset(src_sa, 0, sizeof(src_sa));
             int n = OEM_FRT_RECVFROM(s, pkt, sizeof(st->udp_pkt_buf), 0U, src_sa, &slen);
-            if (n < 0) break;
-            if (n > 0) {
-                cp_handle_udp_packet(st, pkt, (uint32_t)n);
+            if (n == CP_FRT_EAGAIN || n == 0) {
+                /* Normal recv timeout: NEVER close/rebind socket! */
+                continue;
             }
+            if (n < 0) break; /* Fatal socket error -> recreate */
+            if (!cp_load_acq(&st->rev_enabled) || cp_load_acq(&st->stream_mode) == 0U) {
+                continue;
+            }
+            /* Defense in depth: only accept UDP video from the authorized head unit IP */
+            uint32_t src_ip = rd_le32(src_sa + 4U);
+            if (src_ip != cp_load_acq(&st->target_ip)) {
+                continue;
+            }
+            cp_handle_udp_packet(st, pkt, (uint32_t)n);
         }
         OEM_FRT_CLOSE(s);
         OEM_VTASKDELAY(500U);

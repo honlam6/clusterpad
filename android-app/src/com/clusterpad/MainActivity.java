@@ -62,7 +62,7 @@ import java.util.concurrent.Executors;
  *  Header "⚙ 高级" button holds all engineering / network / diagnostic / raw options out of sight.
  */
 public class MainActivity extends Activity {
-    private static final int BUNDLE_BASE_VER = 32;
+    private static final int BUNDLE_BASE_VER = 33;
 
     private static final int REQ_DAY = 2001, REQ_NIGHT = 2002, REQ_SINGLE = 2003,
             REQ_ICON_ECO = 2004, REQ_ICON_STD = 2005, REQ_ICON_SPT = 2006,
@@ -122,10 +122,8 @@ public class MainActivity extends Activity {
     private SafetyGuard.Report lastReport;
     private boolean building = false;
     private boolean mirrorPending = false;
-    private boolean amapRxRegistered = false;
     private boolean lastAutoLayoutSupported = false;
     private long previewNavSeenAt = -1, previewLyricSeenAt = -1;
-    private final AmapNavReceiver activityAmapReceiver = new AmapNavReceiver();
 
     // ---------------- periodic UI sync ----------------
     private final Runnable previewTick = new Runnable() {
@@ -243,12 +241,6 @@ public class MainActivity extends Activity {
             if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
         } catch (Throwable ignored) {}
         UpgradeService.setListener(upgradeListener);
-        if (!amapRxRegistered) {
-            try {
-                registerReceiver(activityAmapReceiver, NavController.navIntentFilter());
-                amapRxRegistered = true;
-            } catch (Throwable ignored) {}
-        }
         StreamingController.reloadOptions(this);
         updateMapUi();
         refreshPermBanner();
@@ -259,10 +251,6 @@ public class MainActivity extends Activity {
     @Override protected void onStop() {
         ui.removeCallbacks(clockTick);
         ui.removeCallbacks(previewTick);
-        if (amapRxRegistered) {
-            try { unregisterReceiver(activityAmapReceiver); } catch (Throwable ignored) {}
-            amapRxRegistered = false;
-        }
         UpgradeService.setListener(null);
         ReverseChannel.get().setListener(null);
         super.onStop();
@@ -468,7 +456,7 @@ public class MainActivity extends Activity {
         LinearLayout brand = new LinearLayout(this);
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.addView(tv("ClusterPad", 22, 0xFFF2F7FF, true));
-        brand.addView(tv("v3.2 · 仪表盘控制中心", 12, 0xFF839AB8, false));
+        brand.addView(tv("v3.3 · 仪表盘控制中心", 12, 0xFF839AB8, false));
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1f));
 
         tvConnPill = tv("● 等待仪表连入", 12, 0xFFFFC069, true);
@@ -476,9 +464,14 @@ public class MainActivity extends Activity {
         tvConnPill.setBackground(rr(0xFF2B2111, 12, 0xFF7A5622, 1));
         head.addView(tvConnPill);
 
+        Button btnQrLog = chipBtn("📱 导日志", this::showLanQrLogDialog);
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(-2, dp(34));
+        qrLp.setMargins(dp(6), 0, 0, 0);
+        head.addView(btnQrLog, qrLp);
+
         Button btnAdv = chipBtn("⚙ 高级", this::showAdvancedDialog);
         LinearLayout.LayoutParams advLp = new LinearLayout.LayoutParams(-2, dp(34));
-        advLp.setMargins(dp(8), 0, 0, 0);
+        advLp.setMargins(dp(6), 0, 0, 0);
         head.addView(btnAdv, advLp);
         addGap(left, head, 8);
 
@@ -643,9 +636,13 @@ public class MainActivity extends Activity {
 
         LinearLayout rMap = row();
         btnMapToggle = makeBtn("开启实时地图", true, false, () -> {
+            if (UpgradeService.isRunning()) {
+                toast("正在刷写固件，请等待刷写完成后再开启投屏");
+                return;
+            }
             if (StreamingController.isRunning()) {
                 StreamingController.stop(this);
-                setStatus("已停止实时地图");
+                setStatus("已停止实时地图/投屏");
             } else {
                 StreamingController.startAutoMap(this,
                         (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
@@ -657,13 +654,29 @@ public class MainActivity extends Activity {
             boolean nextPip = !StreamingController.pipModeEnabled(this);
             StreamingController.setPipMode(this, nextPip);
             updateMapUi();
-            setStatus("地图样式：" + (nextPip ? "中路画中画（不挡胎压）" : "全景铺满"));
+            setStatus("显示样式：" + (nextPip ? "中路画中画（不挡胎压）" : "全景铺满"));
         });
         addRow(rMap, btnMapToggle, 0.62f);
         addRow(rMap, btnMapShape, 0.38f);
         addGap(cNav, rMap, 4);
 
-        tvMapStatus = hint("实时地图：未开启（优先直连高德原生地图，免授权）");
+        LinearLayout rScreen = row();
+        addRow(rScreen, chipBtn("投屏任意车机页(免授权)", () -> {
+            if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可投屏"); return; }
+            StreamingController.startAdb(this,
+                    (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+            updateMapUi();
+            setStatus("正在截取车机屏幕投屏到仪表…");
+        }), 0.44f);
+        addRow(rScreen, chipBtn("系统录屏投屏", () -> {
+            if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可投屏"); return; }
+            mirrorPending = true;
+            startActivityForResult(StreamingController.consentIntent(this), REQ_MIRROR);
+        }), 0.30f);
+        addRow(rScreen, chipBtn("框选截屏区", this::pickMirrorRegion), 0.26f);
+        addGap(cNav, rScreen, 4);
+
+        tvMapStatus = hint("实时地图/投屏：未开启（支持高德原生地图或任意车机页面投屏）");
         addGap(cNav, tvMapStatus, 4);
 
         LinearLayout rNavSub = row();
@@ -1107,6 +1120,9 @@ public class MainActivity extends Activity {
 
         // 5. Diagnostics & Logs
         box.addView(tv("排查与日志", 14, 0xFF7FC1FF, true));
+        LinearLayout rDiag0 = row();
+        addRow(rDiag0, makeBtn("📱 手机局域网扫码查/导日志（推荐）", true, false, this::showLanQrLogDialog), 1f);
+        addGap(box, rDiag0, 6);
         LinearLayout rDiag1 = row();
         addRow(rDiag1, chipBtn("导航诊断", this::showNavDiagnostics), 0.34f);
         addRow(rDiag1, chipBtn("查看日志", this::showLogDialog), 0.33f);
@@ -1398,6 +1414,66 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void showLanQrLogDialog() {
+        io.execute(() -> {
+            try {
+                String url = LanLogServer.get().start(this);
+                List<String> all = LanLogServer.get().allUrls();
+                Bitmap qrBmp = LanLogServer.renderQrBitmap(url, dp(230));
+                ui.post(() -> {
+                    LinearLayout box = new LinearLayout(this);
+                    box.setOrientation(LinearLayout.VERTICAL);
+                    box.setGravity(Gravity.CENTER_HORIZONTAL);
+                    box.setPadding(dp(16), dp(12), dp(16), dp(8));
+
+                    android.widget.ImageView iv = new android.widget.ImageView(this);
+                    iv.setImageBitmap(qrBmp);
+                    iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                    iv.setPadding(dp(8), dp(8), dp(8), dp(8));
+                    iv.setBackground(rr(0xFFFFFFFF, 12, 0xFF335C8F, 1));
+                    LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(230), dp(230));
+                    ivLp.setMargins(0, 0, 0, dp(10));
+                    box.addView(iv, ivLp);
+
+                    TextView tvUrl = tv(url, 13, 0xFF7FC1FF, true);
+                    tvUrl.setGravity(Gravity.CENTER);
+                    tvUrl.setTextIsSelectable(true);
+                    box.addView(tvUrl);
+
+                    StringBuilder sub = new StringBuilder("手机连接同一 Wi-Fi 或车机连接手机热点后，用微信/相机扫码即可在手机上：\n"
+                            + "1. 一键复制完整诊断日志\n2. 导出 .txt 日志文件发给开发者\n3. 按模块实时刷新查看故障");
+                    if (all.size() > 1) {
+                        sub.append("\n\n备用地址：");
+                        for (int i = 1; i < all.size(); i++) sub.append("\n").append(all.get(i));
+                    }
+                    TextView tvTip = hint(sub.toString());
+                    tvTip.setPadding(0, dp(8), 0, 0);
+                    box.addView(tvTip);
+
+                    AlertDialog dlg = new AlertDialog.Builder(this)
+                            .setTitle("📱 手机扫码导出日志")
+                            .setView(box)
+                            .setPositiveButton("复制地址", (d, w) -> {
+                                copyText("clusterpad_lan_url", url);
+                                toast("已复制局域网地址");
+                            })
+                            .setNeutralButton("后台保持开启", null)
+                            .setNegativeButton("停止共享并关闭", (d, w) -> {
+                                LanLogServer.get().stop();
+                                toast("已停止局域网日志服务");
+                            })
+                            .create();
+                    dlg.show();
+                    try {
+                        dlg.getWindow().setBackgroundDrawable(rr(0xFF101A29, 16, 0xFF335C8F, 1));
+                    } catch (Throwable ignored) {}
+                });
+            } catch (Exception e) {
+                ui.post(() -> toast("启动扫码日志服务失败: " + e.getMessage()));
+            }
+        });
+    }
+
     private void showLogDialog() {
         String text = AppLog.tail(this, 24000);
         TextView t = new TextView(this);
@@ -1412,20 +1488,15 @@ public class MainActivity extends Activity {
                 .setTitle("运行日志")
                 .setView(sv)
                 .setPositiveButton("复制", (d, w) -> { copyText("clusterpad_log", text); toast("日志已复制"); })
+                .setNeutralButton("📱 手机扫码导出", (d, w) -> showLanQrLogDialog())
                 .setNegativeButton("关闭", null)
                 .show();
     }
 
     private void copyDiagnostics() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== ClusterPad v3.2 诊断 ===\n");
-        sb.append("time: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append("\n");
-        sb.append("rev: active=").append(ReverseChannel.get().isActive())
-                .append(" fw=").append(ReverseChannel.get().firmwareVersionLabel()).append("\n");
-        sb.append(NavController.diagnostics(this)).append("\n");
-        if (lastReport != null) sb.append(lastReport.summary()).append("\n");
-        sb.append(AppLog.tail(this, 10000));
-        copyText("clusterpad_diag", sb.toString());
+        String text = LanLogServer.buildDiagnosticBundle(this, "");
+        if (lastReport != null) text = lastReport.summary() + "\n\n" + text;
+        copyText("clusterpad_diag", text);
         toast("完整诊断信息已复制");
     }
 
@@ -1441,14 +1512,14 @@ public class MainActivity extends Activity {
         }
         io.execute(() -> {
             if (!BackupManager.hasValidBackup(this)) {
-                File tmp = new File(getCacheDir(), "bundled_stock.tmp");
+                File tmp = new File(getCacheDir(), "bundled_stock_" + System.nanoTime() + ".tmp");
                 try {
                     copyAssetToFile("base_stock_update.bin", tmp);
-                    if (SafetyGuard.validateStockUpdateFile(tmp) == null) {
-                        BackupManager.saveBackupFromUpdateBin(this, tmp);
+                    if (SafetyGuard.validateStockUpdateFile(this, tmp) == null) {
+                        BackupManager.saveBackupFromUpdateBin(this, tmp, BackupManager.ORIGIN_BUNDLED);
                     }
                 } catch (Exception e) {
-                    AppLog.log(this, "BACKUP", "内置原厂备份初始化失败: " + e.getMessage());
+                    AppLog.log(this, "BACKUP", "内置参考原厂镜像初始化失败: " + e.getMessage());
                 } finally {
                     //noinspection ResultOfMethodCallIgnored
                     tmp.delete();
@@ -1459,7 +1530,7 @@ public class MainActivity extends Activity {
             boolean needRefresh = !base.isFile()
                     || (baseBundled && sp.getInt("bundled_base_ver", 0) < BUNDLE_BASE_VER);
             if (!needRefresh && baseBundled && base.isFile()) {
-                File chk = new File(getCacheDir(), "base_chk.tmp");
+                File chk = new File(getCacheDir(), "base_chk_" + System.nanoTime() + ".tmp");
                 try {
                     copyAssetToFile("base_full_update.bin", chk);
                     if (!BackupManager.sha256(base).equals(BackupManager.sha256(chk))) needRefresh = true;
@@ -1470,17 +1541,16 @@ public class MainActivity extends Activity {
                 }
             }
             if (needRefresh) {
-                File btmp = new File(getFilesDir(), "base_update.tmp");
+                File btmp = null;
                 try {
+                    btmp = AtomicFiles.createSiblingTemp(base, "base_update");
                     copyAssetToFile("base_full_update.bin", btmp);
                     new FirmwarePacker(btmp);
-                    if (base.exists()) base.delete();
-                    if (btmp.renameTo(base)) {
-                        sp.edit().putInt("bundled_base_ver", BUNDLE_BASE_VER)
-                                .putBoolean("base_imported", false).apply();
-                    }
+                    AtomicFiles.moveReplace(btmp, base);
+                    sp.edit().putInt("bundled_base_ver", BUNDLE_BASE_VER)
+                            .putBoolean("base_imported", false).apply();
                 } catch (Exception e) {
-                    btmp.delete();
+                    if (btmp != null) btmp.delete();
                     AppLog.log(this, "BASE", "载入内置底包失败: " + e.getMessage());
                 }
             }
@@ -1494,13 +1564,13 @@ public class MainActivity extends Activity {
             Bitmap ip = ImagePipeline.decodeCanonical(new File(icd, "spt.png"));
             int ncCount = countNomCar(new File(getFilesDir(), "nomcar"));
             Bitmap car = ncCount == 30 ? ImagePipeline.decodeCanonical(new File(getFilesDir(), "nomcar/NomCar.png")) : null;
-            boolean baseStock = base.isFile() && BackupManager.isStockFirmware(base);
+            boolean baseStock = base.isFile() && BackupManager.isStockFirmware(this, base);
             ui.post(() -> {
                 expectedMode = baseStock ? "assets-only" : "full";
                 if (tvBaseMode != null) {
                     tvBaseMode.setText(baseStock
                             ? "当前底包：纯资源安全包（仅替换壁纸/图标/车模）"
-                            : "当前底包：内置 v3.2 完整动态包（含导航/歌词/地图）");
+                            : "当前底包：内置 v3.3 完整动态包（安全JPEG·可靠UDP·导航/歌词/封面/地图）");
                 }
                 preview.setNightDim(nightDim);
                 preview.setCustomWallpapers(d, n);
@@ -1536,19 +1606,19 @@ public class MainActivity extends Activity {
         final String label = full ? "完整动态包" : (stock ? "原厂基础包" : "纯资源安全包");
         toast("正在切换为内置" + label + "…");
         io.execute(() -> {
+            File tmp = null;
             try {
                 File base = new File(getFilesDir(), "base_update.bin");
-                File tmp = new File(getFilesDir(), "base_update.tmp");
+                tmp = AtomicFiles.createSiblingTemp(base, "base_switch");
                 copyAssetToFile(asset, tmp);
                 new FirmwarePacker(tmp);
                 if (full) {
-                    if (BackupManager.isStockFirmware(tmp)) throw new Exception("缺少动态代码钩子");
+                    if (BackupManager.isStockFirmware(this, tmp)) throw new Exception("缺少动态代码钩子");
                 } else {
-                    String err = SafetyGuard.validateStockUpdateFile(tmp);
+                    String err = SafetyGuard.validateStockUpdateFile(this, tmp);
                     if (err != null) throw new Exception(err);
                 }
-                if (base.exists()) base.delete();
-                if (!tmp.renameTo(base)) throw new Exception("无法写入底包");
+                AtomicFiles.moveReplace(tmp, base);
                 sp.edit().putInt("bundled_base_ver", BUNDLE_BASE_VER)
                         .putBoolean("base_imported", false).apply();
                 if (stock) BackupManager.autoBackupIfStock(this, base);
@@ -1888,20 +1958,25 @@ public class MainActivity extends Activity {
     private void handleBaseFile(File src) {
         toast("正在校验底包…");
         io.execute(() -> {
-            File tmp = new File(getFilesDir(), "base_update.tmp");
+            File base = new File(getFilesDir(), "base_update.bin");
+            File tmp = null;
             try {
+                tmp = AtomicFiles.createSiblingTemp(base, "base_import");
                 try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(tmp)) {
                     byte[] b = new byte[65536];
                     int n;
                     while ((n = in.read(b)) > 0) out.write(b, 0, n);
                 }
                 new FirmwarePacker(tmp);
-                File base = new File(getFilesDir(), "base_update.bin");
-                if (base.exists()) base.delete();
-                if (!tmp.renameTo(base)) throw new Exception("写入失败");
+                SafetyGuard.Report chk = new SafetyGuard.Report();
+                SafetyGuard.inspectFirmwareFile(tmp, SafetyGuard.loadManifest(this), chk);
+                if (!chk.structureOk || !chk.crcOk || !chk.boundaryOk) {
+                    throw new Exception("底包代码段哈希校验未通过（禁止混入不配套/被篡改的底包）");
+                }
+                AtomicFiles.moveReplace(tmp, base);
                 sp.edit().putBoolean("base_imported", true).apply();
-                boolean stock = BackupManager.isStockFirmware(base);
-                if (stock && SafetyGuard.validateStockUpdateFile(base) == null) {
+                boolean stock = "assets-only".equals(chk.detectedMode);
+                if (stock) {
                     BackupManager.autoBackupIfStock(this, base);
                 }
                 ui.post(() -> {
@@ -1911,10 +1986,10 @@ public class MainActivity extends Activity {
                     if (btnFlash != null) btnFlash.setEnabled(false);
                     renderGateSummary(null);
                     refreshBackupStatus();
-                    toast("外部底包已导入");
+                    toast("外部底包已通过代码校验并导入");
                 });
             } catch (Exception e) {
-                tmp.delete();
+                if (tmp != null) tmp.delete();
                 ui.post(() -> toast("底包校验失败: " + e.getMessage()));
             }
         });
@@ -1929,16 +2004,16 @@ public class MainActivity extends Activity {
                     String err = SafetyGuard.validateStockZip(this, src);
                     if (err != null) throw new Exception(err);
                     try (FileInputStream in = new FileInputStream(src)) {
-                        BackupManager.saveBackupFromStream(this, in);
+                        BackupManager.saveBackupFromStream(this, in, BackupManager.ORIGIN_USER_ZIP);
                     }
                 } else if (magic[0] == 'U' && magic[1] == 'P') {
-                    String err = SafetyGuard.validateStockUpdateFile(src);
+                    String err = SafetyGuard.validateStockUpdateFile(this, src);
                     if (err != null) throw new Exception(err);
-                    BackupManager.saveBackupFromUpdateBin(this, src);
+                    BackupManager.saveBackupFromUpdateBin(this, src, BackupManager.ORIGIN_BUNDLED);
                 } else {
                     throw new Exception("不是有效的原厂 zip 或 update.bin");
                 }
-                ui.post(() -> { refreshBackupStatus(); toast("原厂备份已锁定"); });
+                ui.post(() -> { refreshBackupStatus(); toast("原厂备份已通过代码校验并锁定"); });
             } catch (Exception e) {
                 ui.post(() -> toast("导入备份失败: " + e.getMessage()));
             }
@@ -2054,14 +2129,20 @@ public class MainActivity extends Activity {
         if (lastZip == null || !lastZip.isFile()) return;
         final File zip = lastZip;
         final String mode = expectedMode;
+        final int genSnap = confirmGen;
+        final boolean confirmedSnap = confirmReady && cbConfirm != null && cbConfirm.isChecked();
         io.execute(() -> {
             try {
-                SafetyGuard.Report r = SafetyGuard.inspect(this, zip, mode, true);
+                SafetyGuard.Report r = SafetyGuard.inspect(this, zip, mode, confirmedSnap);
                 ui.post(() -> {
+                    if (genSnap != confirmGen) return; // User unchecked/re-toggled while inspecting!
+                    boolean stillConfirmed = confirmReady && cbConfirm != null && cbConfirm.isChecked();
                     lastReport = r;
                     renderGateSummary(r);
-                    btnFlash.setEnabled(r.ok);
-                    tvProgress.setText(r.ok ? "✓ 全部绿灯！现在可点「③ 开始刷写到仪表」" : "体检未通过，请查看上方状态");
+                    btnFlash.setEnabled(r.ok && stillConfirmed);
+                    tvProgress.setText(r.ok && stillConfirmed
+                            ? "✓ 全部绿灯！现在可点「③ 开始刷写到仪表」"
+                            : "体检未通过或等待确认，请查看上方状态");
                 });
             } catch (Exception e) {
                 ui.post(() -> tvProgress.setText("重新体检失败: " + e.getMessage()));
@@ -2124,7 +2205,9 @@ public class MainActivity extends Activity {
     private void refreshBackupStatus() {
         if (tvBackupStatus == null) return;
         boolean ok = BackupManager.hasValidBackup(this);
-        tvBackupStatus.setText(ok ? "✓ 原厂只读备份已就绪" : "⚠ 原厂备份未就绪");
+        tvBackupStatus.setText(ok
+                ? "✓ 回滚镜像已就绪（" + BackupManager.originLabel(this) + "）"
+                : "⚠ 回滚镜像未就绪");
         tvBackupStatus.setTextColor(ok ? 0xFF6FF0A0 : 0xFFFFC069);
     }
 

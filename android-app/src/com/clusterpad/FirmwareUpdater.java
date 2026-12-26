@@ -18,13 +18,19 @@ import java.util.List;
 
 /**
  * Stock FOTA meter protocol (TCP 10003): 112 -> 113/1 -> 113/2* -> 113/3 ->
- * 113/4 -> 115/1 -> 116/1. Streams update.bin in 1,024,000-byte chunks and
- * reconnects/re-handshakes for resume when a chunk fails.
+ * 113/4 -> 115/1 -> 116/1. Streams update zip in 1,024,000-byte chunks and
+ * reconnects/re-handshakes for resume on transient network blips, while failing
+ * immediately on explicit device BREAK rejections (DeviceException).
  */
 public class FirmwareUpdater {
     public interface Listener {
         void onLog(String msg);
         void onProgress(int percent);
+    }
+
+    /** Optional hook invoked right before 115/1 & 116/1 to re-verify vehicle P-gear/speed. */
+    public interface PreInstallCheck {
+        void verifyBeforeInstall() throws IOException;
     }
 
     private static final byte[] HEAD = {(byte) 0xFF, 0x5A, (byte) 0xFF, (byte) 0xA5};
@@ -35,7 +41,9 @@ public class FirmwareUpdater {
     private final String host, srcIp;
     private final int port;
     private final Listener listener;
-    private Socket sock;
+    private PreInstallCheck preInstallCheck;
+    private volatile boolean cancelled = false;
+    private volatile Socket sock;
     private DataInputStream in;
     private OutputStream out;
     private List<byte[]> lastWords;
@@ -47,8 +55,24 @@ public class FirmwareUpdater {
         this.listener = l;
     }
 
-    static class DeviceException extends IOException {
-        DeviceException(String msg) { super(msg); }
+    public void setPreInstallCheck(PreInstallCheck check) {
+        this.preInstallCheck = check;
+    }
+
+    public void cancel() {
+        cancelled = true;
+        close();
+    }
+
+    public static class DeviceException extends IOException {
+        public final int errorCode;
+        DeviceException(String msg, int code) {
+            super(msg);
+            this.errorCode = code;
+        }
+        DeviceException(String msg) {
+            this(msg, -1);
+        }
     }
 
     public static byte[] le(int v) {
@@ -67,6 +91,7 @@ public class FirmwareUpdater {
     private void progress(int p) { if (listener != null) listener.onProgress(Math.max(0, Math.min(100, p))); }
 
     private Socket dial(boolean fixedSrcPort) throws IOException {
+        if (cancelled) throw new IOException("刷写已取消");
         Socket s = new Socket();
         s.setTcpNoDelay(true);
         s.setKeepAlive(true);
@@ -97,8 +122,7 @@ public class FirmwareUpdater {
         try {
             s = dial(true);
         } catch (IOException first) {
-            // A stale 4-tuple on 192.168.2.99:10003 can make the fixed source port time out.
-            // Retry from an ephemeral source port on the same interface.
+            if (cancelled) throw first;
             s = dial(false);
             log("固定源端口 10003 连接失败，已改用临时源端口连接");
         }
@@ -108,11 +132,13 @@ public class FirmwareUpdater {
     }
 
     private void close() {
-        try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+        Socket s = sock;
         sock = null; in = null; out = null;
+        try { if (s != null) s.close(); } catch (Exception ignored) {}
     }
 
     private void writeFrame(int cmd, int sub, int arg, byte[] payload) throws IOException {
+        if (cancelled) throw new IOException("刷写已取消");
         out.write(HEAD);
         out.write(le(cmd));
         out.write(le(sub));
@@ -134,17 +160,13 @@ public class FirmwareUpdater {
         return words;
     }
 
-    private List<byte[]> exchange(int cmd, int sub, int arg, byte[] payload, int timeoutMs) throws Exception {
-        if (sock == null || sock.isClosed()) throw new IOException("socket closed");
-        sock.setSoTimeout(timeoutMs);
+    private List<byte[]> exchange(int cmd, int sub, int arg, byte[] payload, int timeoutMs) throws IOException {
+        Socket s = sock;
+        if (s == null || s.isClosed()) throw new IOException("socket closed");
+        s.setSoTimeout(timeoutMs);
         writeFrame(cmd, sub, arg, payload);
         List<byte[]> words = readResponse();
-        if (words.size() < 4) throw new IOException("响应过短");
-        if (!eq(words.get(1), le(cmd))) throw new IOException("响应命令不匹配");
-        if (eq(words.get(3), BREAK)) {
-            int code = words.size() > 5 ? fromLe(words.get(5)) : -1;
-            throw new IOException("仪表返回错误码 " + code);
-        }
+        validateResponse(words, cmd);
         lastWords = words;
         return words;
     }
@@ -174,7 +196,7 @@ public class FirmwareUpdater {
         return sb.toString();
     }
 
-    private int handshake(byte[] hdr, int size) throws Exception {
+    private int handshake(byte[] hdr, int size) throws IOException {
         exchange(112, 1, 0, null, 60000);
         log("112 版本查询 OK");
         exchange(113, 1, hdr.length, hdr, 60000);
@@ -182,7 +204,7 @@ public class FirmwareUpdater {
         if (lastWords != null && lastWords.size() >= 2) {
             offset = fromLe(lastWords.get(lastWords.size() - 2));
         }
-        if (offset < 0 || offset > size) throw new IOException("服务端返回非法 offset=" + offset);
+        if (offset < 0 || offset > size) throw new DeviceException("服务端返回非法 offset=" + offset);
         log("113/1 就绪，断点 offset=" + offset + " / " + size);
         return offset;
     }
@@ -192,25 +214,20 @@ public class FirmwareUpdater {
         if (!eq(words.get(1), le(cmd))) throw new DeviceException("响应命令不匹配");
         if (eq(words.get(3), BREAK)) {
             int code = words.size() > 5 ? fromLe(words.get(5)) : -1;
-            throw new DeviceException("仪表返回错误码 " + code);
+            throw new DeviceException("仪表明确拒绝 (cmd=" + cmd + ", errorCode=" + code + ")", code);
         }
     }
 
-    /**
-     * Send 116/1 once, then wait up to timeoutMs for the install result frame.
-     * If the connection drops (cluster reboots during install), reconnect every 2s
-     * and only read the response (never resend 116/1), matching stock SGMWFota.
-     */
-    private void requestInstall(long timeoutMs) throws Exception {
+    private void requestInstall(long timeoutMs) throws IOException {
         writeFrame(116, 1, 0, null);
-        log("116/1 已发送，等待仪表安装结果（断线将每 2 秒重连只读）");
+        log("116/1 已发送，等待仪表解压安装并重启（断线将每 2 秒重连只读）");
         long deadline = System.currentTimeMillis() + timeoutMs;
         List<byte[]> words = new ArrayList<>();
         byte[] w = new byte[4];
         int wpos = 0;
         int reconnectCount = 0;
 
-        while (System.currentTimeMillis() < deadline) {
+        while (System.currentTimeMillis() < deadline && !cancelled) {
             try {
                 if (sock == null || sock.isClosed()) {
                     connect();
@@ -233,14 +250,13 @@ public class FirmwareUpdater {
                     if (words.size() > 200000) throw new IOException("仪表响应过长");
                 }
             } catch (java.net.SocketTimeoutException te) {
-                // No response yet; keep waiting on the same connection until deadline.
                 continue;
             } catch (DeviceException de) {
                 throw de;
             } catch (Exception e) {
-                if (System.currentTimeMillis() >= deadline) break;
+                if (cancelled || System.currentTimeMillis() >= deadline) break;
                 reconnectCount++;
-                log("116 连接中断(" + e + ")，2 秒后重连只读");
+                log("116 连接中断(" + e.getMessage() + ")，2 秒后重连只读");
                 words.clear();
                 wpos = 0;
                 close();
@@ -250,7 +266,8 @@ public class FirmwareUpdater {
                 }
             }
         }
-        throw new IOException("116 安装结果等待超时(900s)");
+        if (cancelled) throw new IOException("刷写已取消");
+        throw new IOException("116 安装结果等待超时(" + (timeoutMs / 1000) + "s)");
     }
 
     public void upgrade(File file) throws Exception {
@@ -266,50 +283,76 @@ public class FirmwareUpdater {
         byte[] chunkPrefix = merge(nameBytes, le(size));
         if (hdr.length != 164) throw new IOException("header 长度错误: " + hdr.length);
 
-        log("连接 " + host + ":" + port + (srcIp.isEmpty() ? "" : " (源 " + srcIp + ")"));
-        connect();
-        int offset = handshake(hdr, size);
-        progress((int) (offset * 100L / size));
-
-        RandomAccessFile raf = new RandomAccessFile(file, "r");
-        byte[] chunk = new byte[CHUNK];
-        int reconnectCount = 0;
         try {
-            while (offset < size) {
-                int n = (int) Math.min(CHUNK, size - offset);
-                raf.seek(offset);
-                raf.readFully(chunk, 0, n);
-                byte[] part = new byte[n];
-                System.arraycopy(chunk, 0, part, 0, n);
-                // 113/2 format: name[128] + totalSize[4] + chunkLen[4] + offset[4] + data
-                byte[] payload = merge(chunkPrefix, le(n), le(offset), part);
-                try {
-                    exchange(113, 2, payload.length, payload, 130000);
-                } catch (Exception e) {
-                    reconnectCount++;
-                    log("113/2 失败(" + e + ")，第 " + reconnectCount + " 次重连续传");
-                    if (reconnectCount > 3) throw new IOException("113/2 连续重连失败: " + e);
-                    connect();
-                    offset = handshake(hdr, size);
-                    continue;
-                }
-                offset += n;
-                progress((int) (offset * 100L / size));
-            }
-        } finally {
-            try { raf.close(); } catch (Exception ignored) {}
-        }
+            log("连接 " + host + ":" + port + (srcIp.isEmpty() ? "" : " (源 " + srcIp + ")"));
+            connect();
+            int offset = handshake(hdr, size);
+            // Map upload transfer to 0..70% so verify/install have honest distinct stages
+            progress((int) (offset * 70L / size));
 
-        log("113/3 结束传输");
-        exchange(113, 3, 0, null, 60000);
-        log("113/4 校验文件");
-        exchange(113, 4, hdr.length, hdr, 300000);
-        log("115/1 安装条件检查");
-        exchange(115, 1, 0, null, 60000);
-        log("116/1 开始安装（仪表将重启升级）");
-        requestInstall(900000L);
-        progress(100);
-        log("仪表已接受安装请求");
-        close();
+            RandomAccessFile raf = new RandomAccessFile(file, "r");
+            byte[] chunk = new byte[CHUNK];
+            int consecutiveFailures = 0;
+            int totalRetries = 0;
+            try {
+                while (offset < size) {
+                    if (cancelled) throw new IOException("刷写已取消");
+                    int n = (int) Math.min(CHUNK, size - offset);
+                    raf.seek(offset);
+                    raf.readFully(chunk, 0, n);
+                    byte[] part = (n == CHUNK) ? chunk : Arrays.copyOf(chunk, n);
+                    byte[] payload = merge(chunkPrefix, le(n), le(offset), part);
+                    try {
+                        exchange(113, 2, payload.length, payload, 130000);
+                    } catch (DeviceException de) {
+                        // Explicit device rejection MUST NOT be blindly retried!
+                        throw de;
+                    } catch (IOException e) {
+                        if (cancelled) throw e;
+                        consecutiveFailures++;
+                        totalRetries++;
+                        log("113/2 网络抖动(" + e.getMessage() + ")，连续第 " + consecutiveFailures
+                                + " 次重连续传 (累计 " + totalRetries + ")");
+                        if (consecutiveFailures > 3 || totalRetries > 12) {
+                            throw new IOException("113/2 重连失败: " + e.getMessage(), e);
+                        }
+                        connect();
+                        offset = handshake(hdr, size);
+                        continue;
+                    }
+                    consecutiveFailures = 0; // Reset consecutive error streak on every successful chunk!
+                    offset += n;
+                    progress((int) (offset * 70L / size));
+                }
+            } finally {
+                try { raf.close(); } catch (Exception ignored) {}
+            }
+
+            progress(72);
+            log("113/3 结束传输");
+            exchange(113, 3, 0, null, 60000);
+
+            progress(78);
+            log("113/4 仪表校验升级包完整性（请勿断电）");
+            exchange(113, 4, hdr.length, hdr, 300000);
+
+            if (preInstallCheck != null) {
+                preInstallCheck.verifyBeforeInstall();
+            }
+            progress(85);
+            log("115/1 仪表安装条件检查");
+            exchange(115, 1, 0, null, 60000);
+
+            if (preInstallCheck != null) {
+                preInstallCheck.verifyBeforeInstall();
+            }
+            progress(90);
+            log("116/1 开始安装（仪表将解压写入并重启，请耐心等待）");
+            requestInstall(900000L);
+            progress(100);
+            log("仪表已返回 116 安装成功确认！");
+        } finally {
+            close();
+        }
     }
 }

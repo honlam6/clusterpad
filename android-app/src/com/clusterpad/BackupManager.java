@@ -11,12 +11,25 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 
-/** Read-only factory firmware backup + SHA-256 verification. */
+/**
+ * Factory stock firmware backup + SHA-256 verification.
+ * Explicitly distinguishes bundled reference stock image vs user-imported OEM zip,
+ * and replaces files atomically via AtomicFiles.moveReplace (never deletes prior backup first).
+ */
 public class BackupManager {
     private static final String KEY_SHA = "backup_sha256";
+    private static final String KEY_ORIGIN = "backup_origin";
+    public static final String ORIGIN_BUNDLED = "bundled_ref";
+    public static final String ORIGIN_USER_ZIP = "user_imported_zip";
 
     public static File backupFile(Context ctx) {
         return new File(ctx.getFilesDir(), "factory_stock_backup.zip");
+    }
+
+    public static String originLabel(Context ctx) {
+        String o = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_ORIGIN, ORIGIN_BUNDLED);
+        return ORIGIN_USER_ZIP.equals(o) ? "用户导入官方原厂包" : "内置参考原厂镜像";
     }
 
     public static boolean hasValidBackup(Context ctx) {
@@ -48,37 +61,42 @@ public class BackupManager {
         return sb.toString();
     }
 
-    /** Save an already-validated zip as the read-only factory backup. */
+    /** Save an already-validated OEM zip stream atomically as the factory backup. */
     public static String saveBackupFromStream(Context ctx, InputStream in) throws Exception {
+        return saveBackupFromStream(ctx, in, ORIGIN_USER_ZIP);
+    }
+
+    public static String saveBackupFromStream(Context ctx, InputStream in, String origin) throws Exception {
         File dst = backupFile(ctx);
-        File tmp = new File(ctx.getFilesDir(), "factory_backup.tmp");
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] buf = new byte[65536];
-        int n;
-        try (OutputStream out = new FileOutputStream(tmp)) {
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                md.update(buf, 0, n);
+        File tmp = AtomicFiles.createSiblingTemp(dst, "factory_backup");
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            int n;
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    md.update(buf, 0, n);
+                }
             }
-        }
-        String sha = hex(md.digest());
-        if (tmp.length() < 1024) {
+            if (tmp.length() < 1024) throw new IOException("备份文件过小");
+            String err = SafetyGuard.validateStockZip(ctx, tmp);
+            if (err != null) throw new IOException("非有效原厂备份包: " + err);
+            String sha = hex(md.digest());
+            AtomicFiles.moveReplace(tmp, dst);
+            //noinspection ResultOfMethodCallIgnored
+            dst.setReadOnly();
+            ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_SHA, sha)
+                    .putString(KEY_ORIGIN, origin == null ? ORIGIN_USER_ZIP : origin)
+                    .apply();
+            return sha;
+        } catch (Exception e) {
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
-            throw new IOException("备份文件过小");
+            throw e;
         }
-        if (dst.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            dst.setWritable(true);
-            //noinspection ResultOfMethodCallIgnored
-            dst.delete();
-        }
-        if (!tmp.renameTo(dst)) throw new IOException("备份写入失败");
-        //noinspection ResultOfMethodCallIgnored
-        dst.setReadOnly();
-        ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY_SHA, sha).apply();
-        return sha;
     }
 
     /** Explicitly store the current backup hash (used after test/import). */
@@ -87,44 +105,51 @@ public class BackupManager {
                 .edit().putString(KEY_SHA, sha).apply();
     }
 
+    /**
+     * Package a verified stock update.bin together with the matching bundled mcuapp.bin.
+     * Refuses any update.bin whose code region SHA-256 does not match our verified stock manifest,
+     * preventing mismatched AP + MCU combinations!
+     */
     public static String saveBackupFromUpdateBin(Context ctx, File updateBin) throws Exception {
-        File tmpZip = new File(ctx.getFilesDir(), "factory_backup.tmp");
-        FirmwarePacker.writeUpdateZip(updateBin, ctx.getAssets().open("mcuapp.bin"), tmpZip);
-        String sha = sha256(tmpZip);
+        return saveBackupFromUpdateBin(ctx, updateBin, ORIGIN_BUNDLED);
+    }
+
+    public static String saveBackupFromUpdateBin(Context ctx, File updateBin, String origin) throws Exception {
+        String err = SafetyGuard.validateStockUpdateFile(ctx, updateBin);
+        if (err != null) {
+            throw new IOException("拒绝配对未知版本的 update.bin 与内置 mcuapp.bin: " + err);
+        }
         File dst = backupFile(ctx);
-        if (dst.exists()) {
+        File tmpZip = AtomicFiles.createSiblingTemp(dst, "factory_backup_zip");
+        try {
+            FirmwarePacker.writeUpdateZip(updateBin, ctx.getAssets().open("mcuapp.bin"), tmpZip);
+            String sha = sha256(tmpZip);
+            AtomicFiles.moveReplace(tmpZip, dst);
             //noinspection ResultOfMethodCallIgnored
-            dst.setWritable(true);
-            //noinspection ResultOfMethodCallIgnored
-            dst.delete();
-        }
-        if (!tmpZip.renameTo(dst)) throw new IOException("备份写入失败");
-        //noinspection ResultOfMethodCallIgnored
-        dst.setReadOnly();
-        ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY_SHA, sha).apply();
-        return sha;
-    }
-
-    public static boolean isStockFirmware(File updateBin) {
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(updateBin, "r")) {
-            if (raf.length() < SafetyGuard.HOOK_FILE_OFF + 4) return false;
-            raf.seek(SafetyGuard.HOOK_FILE_OFF);
-            int b0 = raf.read(), b1 = raf.read(), b2 = raf.read(), b3 = raf.read();
-            int word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-            return word != SafetyGuard.expectedHookWord();
+            dst.setReadOnly();
+            ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_SHA, sha)
+                    .putString(KEY_ORIGIN, origin == null ? ORIGIN_BUNDLED : origin)
+                    .apply();
+            return sha;
         } catch (Exception e) {
-            return false;
+            //noinspection ResultOfMethodCallIgnored
+            tmpZip.delete();
+            throw e;
         }
     }
 
-    /** Auto-backup stock firmware the first time it is imported. */
+    public static boolean isStockFirmware(Context ctx, File updateBin) {
+        return SafetyGuard.validateStockUpdateFile(ctx, updateBin) == null;
+    }
+
+    /** Auto-backup verified stock firmware the first time it is imported. */
     public static boolean autoBackupIfStock(Context ctx, File updateBin) {
         if (hasValidBackup(ctx)) return false;
-        if (!isStockFirmware(updateBin)) return false;
-        if (SafetyGuard.validateStockUpdateFile(updateBin) != null) return false;
+        if (SafetyGuard.validateStockUpdateFile(ctx, updateBin) != null) return false;
         try {
-            saveBackupFromUpdateBin(ctx, updateBin);
+            saveBackupFromUpdateBin(ctx, updateBin, ORIGIN_BUNDLED);
             return true;
         } catch (Exception e) {
             return false;

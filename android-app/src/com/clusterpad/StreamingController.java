@@ -76,16 +76,48 @@ public final class StreamingController {
     private static volatile long windowStart, windowFrames;
     private static volatile Stats stats;
 
-    // Zero-GC reusable encoding buffers — strictly guarded by ENCODE_LOCK, NEVER recycled mid-flight!
+    // Bounded reusable encoding buffers — strictly guarded by ENCODE_LOCK, NEVER recycled mid-flight!
     private static byte[] legacyFrame;
-    private static short[] prevRgb565;
+    private static short[] prevRgb565;       // Confirmed reference frame (or latest on legacy v3.2)
     private static short[] currRgb565;
+    private static final int REF_RING_SIZE = 4;
+    private static final int[] REF_FIDS = new int[REF_RING_SIZE];
+    private static short[][] refRingBufs;
+    private static int refRingNext = 0;
+    private static volatile boolean forceKeyframeNext = true;
+    private static volatile long lastAckAt = 0;
+    private static volatile long lastKeyAt = 0;
+    private static final VideoEncoderV3.Scratch ENC_SCRATCH = new VideoEncoderV3.Scratch();
+    private static final int[] SX_OFF_SCRATCH = new int[OUT_W];
     private static Bitmap workBmp;
     private static ByteBuffer workBuf;
     private static ShortBuffer workShortBuf;
     private static final ByteArrayOutputStream JPEG_BOS = new ByteArrayOutputStream(32768);
     private static int keyframeCounter = 0;
     private static boolean hasPrevFrame = false;
+
+    /** Called by ReverseChannel when v3.3+ firmware sends subtype 24 Video ACK/NACK. */
+    public static void onVideoAck(int fid, int status) {
+        if (fid <= 0) return;
+        synchronized (ENCODE_LOCK) {
+            if (status == 0) {
+                lastAckAt = SystemClock.elapsedRealtime();
+                if (refRingBufs != null && prevRgb565 != null) {
+                    for (int i = 0; i < REF_RING_SIZE; i++) {
+                        if (REF_FIDS[i] == fid && refRingBufs[i] != null) {
+                            System.arraycopy(refRingBufs[i], 0, prevRgb565, 0, OUT_PX);
+                            hasPrevFrame = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // UDP drop, CRC mismatch, or decode error -> immediately heal with a clean JPEG keyframe!
+                forceKeyframeNext = true;
+                hasPrevFrame = false;
+            }
+        }
+    }
 
     // cached options
     private static volatile boolean optFlatten = true;
@@ -153,7 +185,10 @@ public final class StreamingController {
         reloadOptions(ctx);
         synchronized (ENCODE_LOCK) {
             hasPrevFrame = false;
+            forceKeyframeNext = true;
             keyframeCounter = 0;
+            lastKeyAt = 0;
+            java.util.Arrays.fill(REF_FIDS, 0);
         }
         if (running && ctx != null) {
             Protocol.fromPrefs(ctx).send(Protocol.streamControl(on ? 1 : 2));
@@ -385,7 +420,10 @@ public final class StreamingController {
         windowStart = SystemClock.elapsedRealtime();
         synchronized (ENCODE_LOCK) {
             hasPrevFrame = false;
+            forceKeyframeNext = true;
             keyframeCounter = 0;
+            lastKeyAt = 0;
+            java.util.Arrays.fill(REF_FIDS, 0);
         }
     }
 
@@ -483,7 +521,10 @@ public final class StreamingController {
         mode = "";
         synchronized (ENCODE_LOCK) {
             hasPrevFrame = false;
+            forceKeyframeNext = true;
             keyframeCounter = 0;
+            lastKeyAt = 0;
+            java.util.Arrays.fill(REF_FIDS, 0);
         }
         if (wasRunning || amapClient != null || projection != null || display != null || reader != null) {
             try {
@@ -529,6 +570,10 @@ public final class StreamingController {
     private static void ensureEncodeBuffersLocked() {
         if (currRgb565 == null) currRgb565 = new short[OUT_PX];
         if (prevRgb565 == null) prevRgb565 = new short[OUT_PX];
+        if (refRingBufs == null) {
+            refRingBufs = new short[REF_RING_SIZE][];
+            for (int i = 0; i < REF_RING_SIZE; i++) refRingBufs[i] = new short[OUT_PX];
+        }
         if (workBuf == null) {
             workBuf = ByteBuffer.allocate(OUT_PX * 2);
             workBuf.order(ByteOrder.LITTLE_ENDIAN);
@@ -547,30 +592,39 @@ public final class StreamingController {
             dropped++;
             return;
         }
-        if (!ReverseChannel.get().supportsV3()) {
+        ReverseChannel rev = ReverseChannel.get();
+        if (!rev.supportsV3()) {
             sendLegacyRawFrame(src, base, srcW, srcH, rowStride, pixelStride, swapRB);
             return;
         }
 
-        byte[] payload = null;
+        final boolean ackEnabled = rev.supportsVideoAck();
+        int payloadLen = -1;
         int fmt = VideoEncoderV3.FMT_TILE;
+        int flags = ackEnabled ? VideoEncoderV3.FLAG_CRC32 : 0;
+        long nowMs = SystemClock.elapsedRealtime();
+
         synchronized (ENCODE_LOCK) {
             ensureEncodeBuffersLocked();
             resampleToRgb565(src, base, srcW, srcH, rowStride, pixelStride,
                     rx, ry, rw, rh, flatten, swapRB, currRgb565, OUT_W, OUT_H);
 
-            boolean forceKey = (!hasPrevFrame) || (++keyframeCounter >= 45);
+            boolean timeKeyDue = (lastKeyAt == 0) || (nowMs - lastKeyAt >= 3000L);
+            boolean ackStale = ackEnabled && lastKeyAt > 0 && lastAckAt < lastKeyAt && (nowMs - lastKeyAt >= 1200L);
+            boolean forceKey = forceKeyframeNext || !hasPrevFrame || (++keyframeCounter >= 45) || timeKeyDue || ackStale;
+
             if (!forceKey) {
-                byte[] tile = VideoEncoderV3.encodeTileDeltaRle16(currRgb565, prevRgb565, OUT_W, OUT_H, false);
-                if (tile != null && tile.length == 0) {
+                int tileLen = VideoEncoderV3.encodeTileDeltaInto(
+                        currRgb565, prevRgb565, OUT_W, OUT_H, false, ENC_SCRATCH, 36000);
+                if (tileLen == 0) {
                     return; // static screen: zero network traffic
                 }
-                if (tile != null && tile.length <= 36000) {
-                    payload = tile;
+                if (tileLen > 0) {
+                    payloadLen = tileLen;
                     fmt = VideoEncoderV3.FMT_TILE;
                 }
             }
-            if (payload == null) {
+            if (payloadLen <= 0) {
                 workShortBuf.clear();
                 workShortBuf.put(currRgb565);
                 workBuf.clear();
@@ -578,39 +632,68 @@ public final class StreamingController {
                 JPEG_BOS.reset();
                 int q = optPip ? 76 : 72;
                 workBmp.compress(Bitmap.CompressFormat.JPEG, q, JPEG_BOS);
-                byte[] jbytes = JPEG_BOS.toByteArray();
-                if (jbytes.length + 4 > VideoEncoderV3.MAX_SLOT_BYTES) {
+                int jlen = JPEG_BOS.size();
+                if (jlen + 8 > VideoEncoderV3.MAX_SLOT_BYTES) {
                     JPEG_BOS.reset();
                     workBmp.compress(Bitmap.CompressFormat.JPEG, 52, JPEG_BOS);
-                    jbytes = JPEG_BOS.toByteArray();
+                    jlen = JPEG_BOS.size();
                 }
-                payload = VideoEncoderV3.wrapJpegFrame(OUT_W, OUT_H, jbytes);
-                fmt = VideoEncoderV3.FMT_JPEG;
-                if (forceKey) keyframeCounter = 0;
+                if (jlen > 0 && jlen + 8 <= VideoEncoderV3.MAX_SLOT_BYTES) {
+                    byte[] out = ENC_SCRATCH.outBuf;
+                    out[0] = (byte) (OUT_W & 0xFF);
+                    out[1] = (byte) ((OUT_W >> 8) & 0xFF);
+                    out[2] = (byte) (OUT_H & 0xFF);
+                    out[3] = (byte) ((OUT_H >> 8) & 0xFF);
+                    byte[] jbytes = JPEG_BOS.toByteArray();
+                    System.arraycopy(jbytes, 0, out, 4, jbytes.length);
+                    payloadLen = 4 + jbytes.length;
+                    fmt = VideoEncoderV3.FMT_JPEG;
+                    flags |= VideoEncoderV3.FLAG_KEYFRAME;
+                    keyframeCounter = 0;
+                    forceKeyframeNext = false;
+                    lastKeyAt = nowMs;
+                }
             }
-            if (payload == null) {
+            if (payloadLen <= 0) {
                 dropped++;
                 return;
             }
-            System.arraycopy(currRgb565, 0, prevRgb565, 0, OUT_PX);
-            hasPrevFrame = true;
+            if (ackEnabled) {
+                payloadLen = VideoEncoderV3.appendCrc32InPlace(ENC_SCRATCH.outBuf, payloadLen, ENC_SCRATCH.crc32);
+                if (payloadLen <= 0) {
+                    dropped++;
+                    return;
+                }
+            }
+
+            int fid = UdpVideoSender.sendFrameWithFlags(app, fmt, flags, ENC_SCRATCH.outBuf, payloadLen);
+            if (fid > 0) {
+                if (ackEnabled) {
+                    // Store snapshot in ring; prevRgb565 ONLY advances when cluster ACKs fid!
+                    int slot = refRingNext;
+                    refRingNext = (refRingNext + 1) % REF_RING_SIZE;
+                    System.arraycopy(currRgb565, 0, refRingBufs[slot], 0, OUT_PX);
+                    REF_FIDS[slot] = fid;
+                } else {
+                    System.arraycopy(currRgb565, 0, prevRgb565, 0, OUT_PX);
+                    hasPrevFrame = true;
+                }
+                sent++;
+                windowFrames++;
+                bytesTotal += payloadLen;
+            } else {
+                dropped++;
+            }
         }
 
-        boolean ok = UdpVideoSender.sendFrame(app, fmt, payload);
-        if (ok) {
-            sent++;
-            windowFrames++;
-            bytesTotal += payload.length;
-        } else {
-            dropped++;
-        }
         long now = SystemClock.elapsedRealtime();
         if (now - windowStart >= 1000) {
             double fps = windowFrames * 1000.0 / Math.max(1, now - windowStart);
             long avgKb = sent > 0 ? (bytesTotal / sent / 1024) : 0;
             windowStart = now;
             windowFrames = 0;
-            String tag = (fmt == VideoEncoderV3.FMT_JPEG ? "JPEG" : "无损Tile") + " ~" + avgKb + "KB/帧";
+            String tag = (fmt == VideoEncoderV3.FMT_JPEG ? "JPEG" : "无损Tile")
+                    + (ackEnabled ? "·ACK" : "") + " ~" + avgKb + "KB/帧";
             report(fps, sent, dropped, tag);
         }
     }
@@ -636,7 +719,7 @@ public final class StreamingController {
             dstTop = (outH - dstH) / 2;
         }
         int dstRight = dstLeft + dstW, dstBottom = dstTop + dstH;
-        int[] sxOff = new int[dstW];
+        int[] sxOff = (dstW <= SX_OFF_SCRATCH.length) ? SX_OFF_SCRATCH : new int[dstW];
         for (int x = 0; x < dstW; x++) {
             sxOff[x] = (x0 + (int) ((long) x * rwPx / dstW)) * pixelStride;
         }
