@@ -159,7 +159,7 @@ public class SafetyGuard {
                             + " 超出分区末端 0x" + Long.toHexString(appEnd) + ")");
                 } else {
                     String tag = (hasRevHook && hasAwtkHook)
-                            ? "v3.2 C引擎完整包(主线程安全+GPU刷新+UDP视频)"
+                            ? "v3.3 C引擎完整包(主线程安全+RGBA8888安全刷新+UDP视频)"
                             : (hasRevHook ? "完整动态包(含反向通道)" : "恢复模式包(无反向通道)");
                     r.lines.add("3. 代码边界: OK (" + tag + ", 分区末端 0x" + Long.toHexString(appEnd)
                             + " 覆盖 stub 0x" + Long.toHexString(stubEnd) + ")");

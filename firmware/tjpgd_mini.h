@@ -519,4 +519,208 @@ static int jdec_decode_rgb565(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
     return 0;
 }
 
+static inline uint32_t jdec_ycbcr_to_rgba8888(int32_t y, int32_t cb, int32_t cr) {
+    int32_t c = cb - 128;
+    int32_t d = cr - 128;
+    int32_t r = y + ((359 * d) >> 8);
+    int32_t g = y - ((88 * c + 183 * d) >> 8);
+    int32_t b = y + ((454 * c) >> 8);
+    uint32_t ur = jdec_clamp8(r);
+    uint32_t ug = jdec_clamp8(g);
+    uint32_t ub = jdec_clamp8(b);
+    /* Little-endian memory bytes [R, G, B, A=0xFF] = AWTK BITMAP_FMT_RGBA8888 (1) = Vivante VG_sABGR_8888 (193) */
+    return 0xFF000000U | (ub << 16) | (ug << 8) | ur;
+}
+
+static int jdec_decode_rgba8888(jdec_ctx_t *j, const uint8_t *data, uint32_t len,
+                                uint32_t *dst, uint32_t dst_w, uint32_t dst_h) {
+    if (!j || !data || len < 4 || !dst || dst_w == 0 || dst_h == 0) return -1;
+    if (data[0] != 0xFF || data[1] != 0xD8) return -2; /* Not SOI */
+
+    j->src = data;
+    j->src_len = len;
+    j->pos = 2;
+    j->bitbuf = 0;
+    j->bitcnt = 0;
+    j->marker_hit = 0;
+    j->width = 0;
+    j->height = 0;
+    j->ncomp = 0;
+    j->rst_interval = 0;
+    j->dc_pred[0] = j->dc_pred[1] = j->dc_pred[2] = 0;
+
+    int sos_found = 0;
+    while (j->pos + 2 <= len) {
+        if (data[j->pos] != 0xFF) { j->pos++; continue; }
+        while (j->pos < len && data[j->pos] == 0xFF) j->pos++;
+        if (j->pos >= len) break;
+        uint8_t marker = data[j->pos++];
+        if (marker == 0xD9) break;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (j->pos + 2 > len) return -3;
+        uint16_t seglen = jdec_be16(data + j->pos);
+        if (seglen < 2 || j->pos + seglen > len) return -4;
+        const uint8_t *seg = data + j->pos + 2;
+        uint32_t segoff_end = j->pos + seglen;
+
+        if (marker == 0xDB) {
+            const uint8_t *p = seg;
+            const uint8_t *e = data + segoff_end;
+            while (p < e) {
+                uint8_t pq_tq = *p++;
+                uint8_t prec = pq_tq >> 4;
+                uint8_t tq = pq_tq & 0x0F;
+                if (tq > 3) return -5;
+                if (prec == 0) {
+                    if (p + 64 > e) return -5;
+                    for (int i = 0; i < 64; i++) j->qt[tq][i] = p[i];
+                    p += 64;
+                } else {
+                    if (p + 128 > e) return -5;
+                    for (int i = 0; i < 64; i++) { j->qt[tq][i] = jdec_be16(p); p += 2; }
+                }
+            }
+        } else if (marker == 0xC0) {
+            if (seglen < 11) return -6;
+            if (seg[0] != 8) return -6;
+            j->height = jdec_be16(seg + 1);
+            j->width  = jdec_be16(seg + 3);
+            j->ncomp  = seg[5];
+            if (j->width == 0 || j->height == 0 || j->width > 1280 || j->height > 480 || (j->ncomp != 1 && j->ncomp != 3)) return -7;
+            if (seglen < 8 + j->ncomp * 3) return -7;
+            j->max_h = 1; j->max_v = 1;
+            for (int c = 0; c < j->ncomp; c++) {
+                j->comp_id[c] = seg[6 + c * 3];
+                uint8_t hv = seg[7 + c * 3];
+                j->hsamp[c] = hv >> 4;
+                j->vsamp[c] = hv & 0x0F;
+                j->qsel[c]  = seg[8 + c * 3] & 0x03;
+                if (j->hsamp[c] == 0 || j->hsamp[c] > 2 || j->vsamp[c] == 0 || j->vsamp[c] > 2) return -8;
+                if (j->hsamp[c] > j->max_h) j->max_h = j->hsamp[c];
+                if (j->vsamp[c] > j->max_v) j->max_v = j->vsamp[c];
+            }
+            if (j->ncomp == 3 && (j->hsamp[1] != 1 || j->vsamp[1] != 1 || j->hsamp[2] != 1 || j->vsamp[2] != 1)) {
+                return -8;
+            }
+        } else if (marker == 0xC2) {
+            return -9;
+        } else if (marker == 0xC4) {
+            const uint8_t *p = seg;
+            const uint8_t *e = data + segoff_end;
+            while (p + 17 <= e) {
+                uint8_t tc_th = *p++;
+                uint8_t tc = tc_th >> 4;
+                uint8_t th = tc_th & 0x0F;
+                if (tc > 1 || th > 1) return -10;
+                jdec_huff_t *ht = tc ? &j->ac_ht[th] : &j->dc_ht[th];
+                uint32_t tot = 0;
+                for (int i = 0; i < 16; i++) { ht->bits[i] = p[i]; tot += p[i]; }
+                p += 16;
+                if (tot > 256 || p + tot > e) return -10;
+                for (uint32_t i = 0; i < tot; i++) ht->hval[i] = p[i];
+                p += tot;
+                jdec_build_huff(ht);
+            }
+        } else if (marker == 0xDD) {
+            if (seglen >= 4) j->rst_interval = jdec_be16(seg);
+        } else if (marker == 0xDA) {
+            if (j->width == 0 || j->ncomp == 0) return -11;
+            uint8_t ns = seg[0];
+            if (ns != j->ncomp || seglen < 6 + ns * 2) return -11;
+            for (int c = 0; c < ns; c++) {
+                uint8_t cid = seg[1 + c * 2];
+                uint8_t td_ta = seg[2 + c * 2];
+                int idx = c;
+                for (int k = 0; k < j->ncomp; k++) if (j->comp_id[k] == cid) { idx = k; break; }
+                j->dcsel[idx] = (td_ta >> 4) & 1;
+                j->acsel[idx] = td_ta & 1;
+            }
+            j->pos = segoff_end;
+            sos_found = 1;
+            break;
+        }
+        j->pos = segoff_end;
+    }
+
+    if (!sos_found) return -12;
+
+    uint32_t mcu_w = (uint32_t)j->max_h * 8U;
+    uint32_t mcu_h = (uint32_t)j->max_v * 8U;
+    uint32_t mcu_w_shift = (j->max_h == 2U) ? 4U : 3U;
+    uint32_t mcu_h_shift = (j->max_v == 2U) ? 4U : 3U;
+    uint32_t mcu_cols = (j->width + mcu_w - 1U) >> mcu_w_shift;
+    uint32_t mcu_rows = (j->height + mcu_h - 1U) >> mcu_h_shift;
+    uint32_t rst_left = j->rst_interval;
+    if (mcu_cols == 0 || mcu_rows == 0 || mcu_cols > 160U || mcu_rows > 60U) return -12;
+
+    for (uint32_t my = 0; my < mcu_rows; my++) {
+        uint32_t py0 = my * mcu_h;
+        for (uint32_t mx = 0; mx < mcu_cols; mx++) {
+            uint32_t px0 = mx * mcu_w;
+            if (j->rst_interval && rst_left == 0) {
+                j->bitbuf = 0;
+                j->bitcnt = 0;
+                j->marker_hit = 0;
+                while (j->pos + 1 < len) {
+                    if (data[j->pos] == 0xFF && (data[j->pos + 1] >= 0xD0 && data[j->pos + 1] <= 0xD7)) {
+                        j->pos += 2;
+                        break;
+                    }
+                    j->pos++;
+                }
+                j->dc_pred[0] = j->dc_pred[1] = j->dc_pred[2] = 0;
+                rst_left = j->rst_interval;
+            }
+
+            if (j->ncomp == 1) {
+                if (jdec_decode_block(j, 0, j->mcu_y[0]) < 0) return -13;
+                for (uint32_t y = 0; y < 8 && py0 + y < dst_h && py0 + y < j->height; y++) {
+                    uint32_t *row = dst + (py0 + y) * dst_w + px0;
+                    const uint8_t *ys = j->mcu_y[0] + y * 8;
+                    for (uint32_t x = 0; x < 8 && px0 + x < dst_w && px0 + x < j->width; x++) {
+                        uint32_t v = ys[x];
+                        row[x] = 0xFF000000U | (v << 16) | (v << 8) | v;
+                    }
+                }
+            } else {
+                int nb = 0;
+                for (int vy = 0; vy < j->vsamp[0]; vy++) {
+                    for (int vx = 0; vx < j->hsamp[0]; vx++) {
+                        if (jdec_decode_block(j, 0, j->mcu_y[nb++]) < 0) return -14;
+                    }
+                }
+                if (jdec_decode_block(j, 1, j->mcu_cb) < 0) return -15;
+                if (jdec_decode_block(j, 2, j->mcu_cr) < 0) return -16;
+
+                uint32_t hshift = (j->max_h == 2) ? 1U : 0U;
+                uint32_t vshift = (j->max_v == 2) ? 1U : 0U;
+                uint32_t ymax = mcu_h;
+                if (py0 + ymax > dst_h) ymax = (py0 < dst_h) ? (dst_h - py0) : 0;
+                if (py0 + ymax > j->height) ymax = (py0 < j->height) ? (j->height - py0) : 0;
+                uint32_t xmax = mcu_w;
+                if (px0 + xmax > dst_w) xmax = (px0 < dst_w) ? (dst_w - px0) : 0;
+                if (px0 + xmax > j->width) xmax = (px0 < j->width) ? (j->width - px0) : 0;
+
+                for (uint32_t y = 0; y < ymax; y++) {
+                    uint32_t *row = dst + (py0 + y) * dst_w + px0;
+                    uint32_t cy = (y >> vshift) * 8U;
+                    uint32_t by = (y >> 3) * j->hsamp[0];
+                    uint32_t ly = (y & 7U) * 8U;
+                    const uint8_t *yblk0 = j->mcu_y[by] + ly;
+                    const uint8_t *yblk1 = (j->hsamp[0] == 2) ? (j->mcu_y[by + 1] + ly) : yblk0;
+                    const uint8_t *cbp = j->mcu_cb + cy;
+                    const uint8_t *crp = j->mcu_cr + cy;
+                    for (uint32_t x = 0; x < xmax; x++) {
+                        uint8_t yv = (x < 8) ? yblk0[x] : yblk1[x - 8];
+                        uint32_t cx = x >> hshift;
+                        row[x] = jdec_ycbcr_to_rgba8888(yv, cbp[cx], crp[cx]);
+                    }
+                }
+            }
+            if (j->rst_interval) rst_left--;
+        }
+    }
+    return 0;
+}
+
 #endif /* TJPGD_MINI_H */

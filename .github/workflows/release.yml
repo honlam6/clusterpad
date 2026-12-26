@@ -50,6 +50,8 @@ jobs:
           cp android-app/ClusterPad.apk "dist/ClusterPad-${TAG}-full.apk"
           cp firmware/cluster_ICsystem_final.zip "dist/firmware-full-${TAG}.zip"
           cp firmware/cluster_ICsystem_recovery.zip "dist/firmware-recovery-${TAG}.zip"
+          [ -f firmware/udisk_packages/udisk_rollback_V1.13.zip ] && cp firmware/udisk_packages/udisk_rollback_V1.13.zip "dist/udisk_rollback_V1.13.zip"
+          [ -f firmware/udisk_packages/udisk_custom_v3.3.zip ] && cp firmware/udisk_packages/udisk_custom_v3.3.zip "dist/udisk_custom-${TAG}.zip"
           ls -lh dist
           sha256sum dist/*
 

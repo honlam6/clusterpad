@@ -8,13 +8,13 @@
 
 ## 1. 平台
 
-- SoC: AMT630HV100（ARM926，ARMv5TE，无 Thumb-2/MOVW/MOVT）
+- SoC: AMT630HV100（ARMv7，支持 MOVW/MOVT/UXTB/LDRD/DSB/ISB/DMB/VFP；FreeRTOS heap_4 约 18.5 MB @ 0x20051a94）
 - RTOS: FreeRTOS + FreeRTOS-Plus-TCP（**不是 lwIP**）
 - UI: AWTK（定制老版本，控件结构 **x@+0x0 / y@+0x4 / w@+0x8 / h@+0xc**，均为 int32；
   由 widget_init @0x201573a8 的 `str r3,[r4]` / `str r0,[r4,#4]` / `str r1,[r4,#8]` /
   `str r12,[r4,#0xc]` 与 widget_invalidate @0x20157260 读取 `[w+8]/[w+0xc]` 双重确认。
   旧笔记里的 x@0x10 / y@0x14 是错的——v2.15 之前正是按这个错偏移写坏了 widget->name）
-- 显示: 1280×480；GPU 字符串提示支持 RGBA/BGRA/RGB565
+- 显示: 1280×480；Vivante OpenVG GPU 纹理渲染。**重要坑点**：原厂 `nvgUpdateImage @ 0x2007d248` 在 `0x2007d28c` 硬编码 `mov r3, #193`（`VG_sABGR_8888`，4 BPP），因此凡是会置位 `BITMAP_FLAG_CHANGED (0x08)` 触发纹理刷新的动态位图（如 `"ALBM"`/`"STRM"`）**必须使用 `BITMAP_FMT_RGBA8888 (fmt=1, line_length=w*4)`**，否则 `vgImageSubData` 会按 4 BPP 越界读 2 BPP RGB565 堆内存导致 GPU/FreeRTOS 死机！
 - UPDF 固件容器: HV10260P @0x10；分区表 0x18 起（app off 0x40000 size @0x20）；
   BANI 0x3C0000；ROMA 0x4C0000（资源表 16B 头 + 72B/项：64B 名 + off + size）
 - CRC: CRC-32/MPEG-2（init 0xFFFFFFFF，无终反），头部 0x0C 字段清零后计算；

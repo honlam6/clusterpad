@@ -8,6 +8,7 @@
  *   5. UDP 10005 out-of-order chunk reassembly & stale-frame preemption
  *   6. Embedded Baseline JPEG decoder (tjpgd_mini.h) against a real PIL-generated JPEG!
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,15 +26,15 @@ typedef struct {
     int inval_count;
 } mock_widget_t;
 
-typedef struct {
-    uint32_t w, h, line_len, fmt, pad;
-    uint8_t *data; /* offset 0x14 (20 bytes) on 32-bit; wait: on 64-bit host we align carefully! */
-} mock_bm_host_t;
-
 /* On 64-bit host, cp_firmware.c reads *(uint8_t **)((uint8_t *)bm + 0x14), so place ptr at +0x14! */
 #pragma pack(push, 1)
 typedef struct {
-    uint8_t header[0x14];
+    uint32_t w;
+    uint32_t h;
+    uint32_t line_len;
+    uint16_t flags;
+    uint16_t fmt;
+    uint32_t pad;
     uint8_t *data;
 } mock_bm_exact_t;
 #pragma pack(pop)
@@ -79,9 +80,12 @@ void host_widget_invalidate(void *wp) {
 }
 
 void *host_bitmap_create_ex(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt) {
-    (void)w; (void)fmt;
     mock_bm_exact_t *bm = (mock_bm_exact_t *)calloc(1, sizeof(mock_bm_exact_t));
-    bm->data = (uint8_t *)calloc(1, line_len * h);
+    bm->w = w;
+    bm->h = h;
+    bm->line_len = line_len;
+    bm->fmt = (uint16_t)fmt;
+    bm->data = (uint8_t *)calloc(1, (size_t)line_len * h);
     g_last_bm = bm;
     return bm;
 }
@@ -91,8 +95,13 @@ void host_image_mgr_add(void *m, const char *name, void *bm) {
     (void)m; (void)bm;
     strncpy(g_last_bm_name, name, sizeof(g_last_bm_name) - 1);
 }
-void host_bitmap_mark_dirty(void *bm) {
-    (void)bm;
+void host_bitmap_mark_dirty(void *bmp) {
+    /* Enforce OEM nvgUpdateImage (0x2007d28c) contract: hardcoded VG_sABGR_8888 (193) -> fmt=1, stride=w*4! */
+    mock_bm_exact_t *bm = (mock_bm_exact_t *)bmp;
+    assert(bm != NULL);
+    assert(bm->fmt == 1U);
+    assert(bm->line_len == bm->w * 4U);
+    bm->flags |= 8U;
     g_dirty_marks++;
 }
 void *host_malloc(uint32_t sz) { return malloc(sz); }
@@ -196,15 +205,15 @@ int main(int argc, char **argv) {
     cp_handle_udp_packet(st, u0, 14 + 12);
     cp_ui_tick();
     assert(g_last_bm != NULL && strcmp(g_last_bm_name, "STRM") == 0);
-    uint16_t *px = (uint16_t *)g_last_bm->data;
-    assert(px[20 * CP_PIP_W + 10] == 0xF800);
-    assert(px[20 * CP_PIP_W + 13] == 0xF800);
-    assert(px[21 * CP_PIP_W + 10] == 0xF800);
-    assert(px[21 * CP_PIP_W + 11] == 0xF800);
-    assert(px[21 * CP_PIP_W + 12] == 0x07E0);
-    assert(px[21 * CP_PIP_W + 13] == 0x001F);
+    uint32_t *px = (uint32_t *)g_last_bm->data;
+    assert(px[20 * CP_PIP_W + 10] == 0xFF0000FFU); /* R=255, G=0, B=0, A=255 */
+    assert(px[20 * CP_PIP_W + 13] == 0xFF0000FFU);
+    assert(px[21 * CP_PIP_W + 10] == 0xFF0000FFU);
+    assert(px[21 * CP_PIP_W + 11] == 0xFF0000FFU);
+    assert(px[21 * CP_PIP_W + 12] == 0xFF00FF00U); /* R=0, G=255, B=0, A=255 */
+    assert(px[21 * CP_PIP_W + 13] == 0xFFFF0000U); /* R=0, G=0, B=255, A=255 */
     assert(g_dirty_marks >= 1);
-    printf("[PASS] UDP out-of-order reassembly + Tile-Delta RLE-16 bit-exact decode (gpu_dirty=%d)\n", g_dirty_marks);
+    printf("[PASS] UDP out-of-order reassembly + Tile-Delta RLE-16 -> RGBA8888 decode (gpu_dirty=%d)\n", g_dirty_marks);
 
     /* 5. Test Baseline JPEG decoder if a JPEG file path is passed as argv[1] */
     if (argc > 1) {
@@ -221,20 +230,20 @@ int main(int argc, char **argv) {
         fclose(f);
         cp_publish_video(st, CP_STREAM_FMT_JPEG, 0, 99, jbuf, (uint32_t)jlen + 4);
         cp_ui_tick();
-        /* Verify top-left (red-ish), top-right (green-ish), bottom-left (blue-ish) */
-        uint16_t p_tl = px[16 * CP_PIP_W + 16];
-        uint16_t p_tr = px[16 * CP_PIP_W + (CP_PIP_W - 16)];
-        uint16_t p_bl = px[(CP_PIP_H - 16) * CP_PIP_W + 16];
-        int r_tl = (p_tl >> 11) & 31, g_tl = (p_tl >> 5) & 63, b_tl = p_tl & 31;
-        int r_tr = (p_tr >> 11) & 31, g_tr = (p_tr >> 5) & 63, b_tr = p_tr & 31;
-        int r_bl = (p_bl >> 11) & 31, g_bl = (p_bl >> 5) & 63, b_bl = p_bl & 31;
+        /* Verify top-left (red-ish), top-right (green-ish), bottom-left (blue-ish) in RGBA8888 */
+        uint32_t p_tl = px[16 * CP_PIP_W + 16];
+        uint32_t p_tr = px[16 * CP_PIP_W + (CP_PIP_W - 16)];
+        uint32_t p_bl = px[(CP_PIP_H - 16) * CP_PIP_W + 16];
+        int r_tl = p_tl & 0xFF, g_tl = (p_tl >> 8) & 0xFF, b_tl = (p_tl >> 16) & 0xFF;
+        int r_tr = p_tr & 0xFF, g_tr = (p_tr >> 8) & 0xFF, b_tr = (p_tr >> 16) & 0xFF;
+        int r_bl = p_bl & 0xFF, g_bl = (p_bl >> 8) & 0xFF, b_bl = (p_bl >> 16) & 0xFF;
         printf("[JPEG] TL=(%d,%d,%d) TR=(%d,%d,%d) BL=(%d,%d,%d) size=%ldB\n",
                r_tl, g_tl, b_tl, r_tr, g_tr, b_tr, r_bl, g_bl, b_bl, jlen);
-        assert(r_tl > 25 && g_tl < 8 && b_tl < 8);
-        assert(g_tr > 50 && r_tr < 8 && b_tr < 8);
-        assert(b_bl > 25 && r_bl < 8 && g_bl < 8);
+        assert(r_tl > 200 && g_tl < 40 && b_tl < 40);
+        assert(g_tr > 200 && r_tr < 40 && b_tr < 40);
+        assert(b_bl > 200 && r_bl < 40 && g_bl < 40);
         free(jbuf);
-        printf("[PASS] Embedded Baseline JPEG -> RGB565 decoder verified pixel-accurate!\n");
+        printf("[PASS] Embedded Baseline JPEG -> RGBA8888 decoder verified pixel-accurate!\n");
     }
 
     /* 6. Test subtype 23 live 96x96 album cover art over TCP framing */

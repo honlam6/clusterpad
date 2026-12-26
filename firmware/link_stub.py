@@ -40,8 +40,8 @@ def compile_objects():
     fw_c = os.path.join(HERE, "cp_firmware.c")
     fw_o = os.path.join(HERE, "cp_firmware.o")
 
-    common = [
-        "xcrun", "clang",
+    clang_cmd = ["xcrun", "clang"] if sys.platform == "darwin" else ["clang"]
+    common = clang_cmd + [
         "--target=arm-none-eabi",
         "-march=armv7-a",
         "-marm",
