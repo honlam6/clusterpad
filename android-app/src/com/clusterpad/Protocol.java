@@ -154,6 +154,41 @@ public class Protocol {
         return frame(23, wrappedJpeg);
     }
 
+    /** subtype 26 (v3.9+): live uploaded wallpaper begin [op=0][u16 seq][u16 w][u16 h][u32 len][u32 crc32]. */
+    public static byte[] liveWpBegin(int seq, int w, int h, int totalLen, int crc32) {
+        ByteBuffer p = ByteBuffer.allocate(15).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) 0);
+        p.putShort((short) (seq & 0xFFFF));
+        p.putShort((short) (w & 0xFFFF));
+        p.putShort((short) (h & 0xFFFF));
+        p.putInt(totalLen);
+        p.putInt(crc32);
+        return frame(26, p.array());
+    }
+
+    /** subtype 26 (v3.9+): live uploaded wallpaper chunk [op=1][u32 offset][data...]. */
+    public static byte[] liveWpChunk(int offset, byte[] data, int srcOff, int len) {
+        ByteBuffer p = ByteBuffer.allocate(5 + len).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) 1);
+        p.putInt(offset);
+        p.put(data, srcOff, len);
+        return frame(26, p.array());
+    }
+
+    /** subtype 26 (v3.9+): live uploaded wallpaper commit [op=2]. */
+    public static byte[] liveWpCommit() {
+        return frame(26, new byte[]{2});
+    }
+
+    /** subtype 26 (v3.9+): restore OEM wallpaper [op=3][u16 seq][u8 theme: 1=Bg_1 night, 2=Bg_2 day]. */
+    public static byte[] liveWpClear(int seq, int theme) {
+        ByteBuffer p = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) 3);
+        p.putShort((short) (seq & 0xFFFF));
+        p.put((byte) (theme == 1 ? 1 : 2));
+        return frame(26, p.array());
+    }
+
     /**
      * subtype 22 (v3.0+): Atomic Batch Commit! Packs multiple framed control messages
      * into one atomic AWTK main-thread transaction (coalesced single invalidate, zero flicker).
@@ -212,7 +247,7 @@ public class Protocol {
         int sub = (f[8] & 0xFF) | ((f[9] & 0xFF) << 8);
         int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8)
                 | ((f[14] & 0xFF) << 16) | ((f[15] & 0xFF) << 24);
-        if (sub <= 0 || sub == 10 || sub == 11 || sub == 20 || sub == 22 || sub == 23) return false;
+        if (sub <= 0 || sub == 10 || sub == 11 || sub == 20 || sub == 22 || sub == 23 || sub == 26) return false;
         return plen >= 0 && plen <= 1850 && plen + 20 == f.length;
     }
 

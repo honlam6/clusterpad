@@ -563,6 +563,26 @@ public class TestSecurityAndProtocol {
         check(AssetOptions.SRC_STOCK.equals(AssetOptions.normalizeSource("stock")), "normalizeSource stock");
         check("原厂".equals(AssetOptions.labelOf(AssetOptions.SRC_STOCK)), "labelOf stock");
         check("我的自选".equals(AssetOptions.labelOf(AssetOptions.SRC_CUSTOM)), "labelOf custom");
-        System.out.println("[PASS] v3.8 helpers (VehicleIdentity, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions)");
+
+        // v3.9 Protocol sub 26 live wallpaper frames (must NOT batch, exact op/len)
+        byte[] wpBeg = Protocol.liveWpBegin(7, 1280, 480, 5000, 0x12345678);
+        check((wpBeg[8] & 0xFF) == 26 && wpBeg[16] == 0 && wpBeg.length == 20 + 15, "liveWpBegin framing");
+        byte[] wpChk = Protocol.liveWpChunk(0, new byte[]{1, 2, 3, 4}, 0, 4);
+        check((wpChk[8] & 0xFF) == 26 && wpChk[16] == 1 && wpChk.length == 20 + 9, "liveWpChunk framing");
+        byte[] wpCom = Protocol.liveWpCommit();
+        check((wpCom[8] & 0xFF) == 26 && wpCom[16] == 2 && wpCom.length == 20 + 1, "liveWpCommit framing");
+        byte[] wpClr = Protocol.liveWpClear(8, 1);
+        check((wpClr[8] & 0xFF) == 26 && wpClr[16] == 3 && wpClr[19] == 1 && wpClr.length == 20 + 4, "liveWpClear framing");
+        List<byte[]> unbatched = Protocol.packAtomicBatches(Arrays.asList(wpBeg, wpCom));
+        check(unbatched.size() == 2 && (unbatched.get(0)[8] & 0xFF) == 26, "sub 26 must NOT be batched");
+
+        // v3.9 AssetSpec & StreamingController engines
+        check(AssetSpec.NOMCAR_LAYERS.length == 25 && AssetSpec.GENERAL_ASSETS.length >= 10, "AssetSpec tables populated");
+        check(AssetSpec.toJsonString().contains("NomCarTurnLeft") && AssetSpec.readableReport().contains("158×39"),
+                "AssetSpec JSON and report contain key car-light/badge specs");
+        check(StreamingController.ENGINES.length == 5
+                && "高德离屏(后台)".equals(StreamingController.engineLabel(StreamingController.ENGINE_AMAP_SURFACE)),
+                "StreamingController engine labels");
+        System.out.println("[PASS] v3.8/v3.9 helpers (VehicleIdentity, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26, AssetSpec)");
     }
 }

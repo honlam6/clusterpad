@@ -3,7 +3,7 @@
     {
       "ecuName": "ICSystem",
       "sourceVersion": "*",
-      "targetVersion": "V1.13-cp37",
+      "targetVersion": "V1.13-cp39",
       "index": 1,
       "retry": 1,
       "errorContinue": false,

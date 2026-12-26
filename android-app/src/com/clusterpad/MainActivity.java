@@ -63,7 +63,7 @@ import java.util.concurrent.Executors;
  *  Header "⚙ 高级" button holds engineering / network / update repo / diagnostic options out of sight.
  */
 public class MainActivity extends Activity {
-    private static final int BUNDLE_BASE_VER = 38;
+    private static final int BUNDLE_BASE_VER = 39;
 
     private static volatile MainActivity activeInstance;
     public static void notifyExternalConfigChanged() {
@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
     private static final int REQ_DAY = 2001, REQ_NIGHT = 2002, REQ_SINGLE = 2003,
             REQ_ICON_ECO = 2004, REQ_ICON_STD = 2005, REQ_ICON_SPT = 2006,
             REQ_BASE = 2007, REQ_BACKUP = 2008, REQ_NOMCAR_DIR = 2009,
-            REQ_NOMCAR_ZIP = 2011;
+            REQ_NOMCAR_ZIP = 2011, REQ_MEDIAPROJ = 2012;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -95,7 +95,7 @@ public class MainActivity extends Activity {
     private LinearLayout permBanner, pipTunerBox;
     private TextView tvPermStatus, tvMapStatus, tvLyricFontVal, tvLyricOffset;
     private TextView tvPipWVal, tvPipHVal, tvPipXVal, tvPipYVal, tvPipOpVal;
-    private Button btnMapToggle, btnMapShape, btnTargetApp, btnScaleMode, btnCropRegion, btnPipFold;
+    private Button btnMapToggle, btnMapShape, btnTargetApp, btnCastEngine, btnScaleMode, btnCropRegion, btnPipFold;
     private final Button[] presetButtons = new Button[3];
     private CheckBox cbAmap, cbBt, cbShowAlbum, cbDate;
     private SeekBar sbLyricFont, sbPipW, sbPipH, sbPipX, sbPipY, sbPipOp;
@@ -105,7 +105,7 @@ public class MainActivity extends Activity {
 
     // Tab 1: 壁纸与车模
     private LinearLayout visualDirtyBanner;
-    private TextView tvDayName, tvNightName, tvDimVal, tvIconEco, tvIconStd, tvIconSpt, tvCarStatus;
+    private TextView tvDayName, tvNightName, tvDimVal, tvIconEco, tvIconStd, tvIconSpt, tvCarStatus, tvLiveWpStatus;
     private Button btnRecropDay, btnRecropNight;
     private SeekBar sbDim;
 
@@ -230,6 +230,9 @@ public class MainActivity extends Activity {
                 updateConnPill();
                 refreshVehicleInfoUi();
                 setStatus(connected ? "仪表已连接（高速双向通道）" : "仪表通道已断开，等待自动重连");
+                if (connected) {
+                    LiveWallpaperPusher.pushCurrentThemeAsync(MainActivity.this, false);
+                }
             });
         }
 
@@ -241,6 +244,16 @@ public class MainActivity extends Activity {
                     if (preview != null) preview.setTheme(t);
                     updateLeftChips();
                     setStatus("已跟随车机日夜切换：" + ("day".equals(t) ? "白天（黑字）" : "夜间（白字）"));
+                    LiveWallpaperPusher.pushCurrentThemeAsync(MainActivity.this, false);
+                }
+            });
+        }
+
+        @Override public void onLiveWpAck(int seq, int status) {
+            ui.post(() -> {
+                if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
+                if (status == 0) {
+                    setStatus("壁纸已实时热推预览（建议满意后到「③ 刷写」固定）");
                 }
             });
         }
@@ -308,6 +321,20 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if (activeInstance == this) activeInstance = null;
         super.onDestroy();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MEDIAPROJ) {
+            if (resultCode == RESULT_OK && data != null) {
+                StreamingController.startMediaProjection(this, resultCode, data,
+                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+                setStatus("已启动 MediaProjection 高速录屏（640×352 硬件缩放）");
+            } else {
+                toast("已取消系统录屏授权（可切换「自动优选」或「ADB截图」）");
+            }
+            updateMapUi();
+        }
     }
 
     @Override protected void onResume() {
@@ -725,9 +752,22 @@ public class MainActivity extends Activity {
                     setStatus(fwErr);
                     return;
                 }
-                StreamingController.startAdb(this,
-                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                setStatus("正在开启高清分片投屏…");
+                if (StreamingController.ENGINE_MEDIAPROJ.equals(StreamingController.castEngine(this))) {
+                    try {
+                        android.media.projection.MediaProjectionManager mpm =
+                                (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIAPROJ);
+                        setStatus("请授权系统录屏（高速 GPU 硬件缩放，零 12MB 拷贝）…");
+                    } catch (Throwable t) {
+                        toast("系统录屏不可用，回退 ADB 截图");
+                        StreamingController.startAdb(this,
+                                (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+                    }
+                } else {
+                    StreamingController.startAdb(this,
+                            (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+                    setStatus("正在启动投屏（" + StreamingController.engineLabel(StreamingController.castEngine(this)) + "）…");
+                }
             }
             updateMapUi();
         });
@@ -742,6 +782,19 @@ public class MainActivity extends Activity {
         addRow(rMap, btnMapToggle, 0.58f);
         addRow(rMap, btnMapShape, 0.42f);
         addGap(cNav, rMap, 4);
+
+        LinearLayout rEngine = row();
+        btnCastEngine = chipBtn("引擎：" + StreamingController.engineLabel(StreamingController.castEngine(this)),
+                this::showCastEnginePicker);
+        addRow(rEngine, btnCastEngine, 0.64f);
+        addRow(rEngine, chipBtn("🧪 探测投屏", () -> {
+            toast("正在探测高德离屏/虚拟副屏/截图速度…");
+            io.execute(() -> {
+                String rep = StreamingController.runCastDiagnosticProbe(this);
+                ui.post(() -> showTextScrollDialog("投屏与壁纸热推实车探测报告（已写入日志）", rep));
+            });
+        }), 0.36f);
+        addGap(cNav, rEngine, 4);
 
         LinearLayout rScreen = row();
         btnScaleMode = chipBtn("比例：居中裁满", () -> {
@@ -1065,47 +1118,37 @@ public class MainActivity extends Activity {
         cCar.addView(rCar);
         addGap(l, cCar, 8);
 
-        // 4. Experimental Dynamic Wallpaper (uses v3.7 UDP 10005 stream; no reflash required!)
-        LinearLayout cDynWp = card("✨ 动态壁纸（实验版 · 免刷机）");
-        cDynWp.addView(hint("通过 v3.7 投屏通道 (UDP 10005) 实时推送动态渐变/星空/日夜轮播；开启期间与投屏互斥，停用即恢复原画面。"));
-        LinearLayout rDyn1 = row();
-        for (int i = 0; i < 2; i++) {
-            final String mode = DynamicWallpaperRenderer.MODES[i];
-            final String lbl = DynamicWallpaperRenderer.LABELS[i];
-            addRow(rDyn1, chipBtn(lbl, () -> {
-                if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可开启"); return; }
-                String err = StreamingController.checkFirmwareSafety();
-                if (err != null) { toast(err); return; }
-                StreamingController.startDynamicWallpaper(this, mode,
-                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                setStatus("已启动实验动态壁纸：" + lbl);
-                updateMapUi();
-            }), 1f);
-        }
-        addGap(cDynWp, rDyn1, 4);
-        LinearLayout rDyn2 = row();
-        for (int i = 2; i < 4; i++) {
-            final String mode = DynamicWallpaperRenderer.MODES[i];
-            final String lbl = DynamicWallpaperRenderer.LABELS[i];
-            addRow(rDyn2, chipBtn(lbl, () -> {
-                if (UpgradeService.isRunning()) { toast("正在刷写固件，暂不可开启"); return; }
-                String err = StreamingController.checkFirmwareSafety();
-                if (err != null) { toast(err); return; }
-                StreamingController.startDynamicWallpaper(this, mode,
-                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                setStatus("已启动实验动态壁纸：" + lbl);
-                updateMapUi();
-            }), 1f);
-        }
-        addGap(cDynWp, rDyn2, 4);
-        cDynWp.addView(makeBtn("停止动态壁纸", false, true, () -> {
-            StreamingController.stop(this);
-            setStatus("已停止实验动态壁纸");
-            updateMapUi();
-        }));
-        addGap(l, cDynWp, 8);
+        // 4. Live Uploaded Wallpaper Hot-Push (firmware v3.9+ sub 26, RAM preview; flash to make permanent!)
+        LinearLayout cLiveWp = card("⚡ 实时热推上传壁纸（免重刷预览 · 固件 v3.9+）");
+        tvLiveWpStatus = hint(LiveWallpaperPusher.statusSummary());
+        addGap(cLiveWp, tvLiveWpStatus, 4);
+        LinearLayout rLive = row();
+        addRow(rLive, makeBtn("立即热推当前壁纸", true, false, () -> {
+            LiveWallpaperPusher.pushCurrentThemeAsync(this, true);
+            ui.postDelayed(() -> {
+                if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
+            }, 350);
+            toast("已触发壁纸热推（仅内存生效，建议最终刷写固定）");
+        }), 0.58f);
+        addRow(rLive, makeBtn("恢复刷写底图", false, false, () -> {
+            int th = ThemeState.isNight(this) ? 1 : 2;
+            LiveWallpaperPusher.clearAsync(this, th);
+            ui.postDelayed(() -> {
+                if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
+            }, 350);
+        }), 0.42f);
+        addGap(cLiveWp, rLive, 4);
+        cLiveWp.addView(hint("注：上传壁纸会自动热推到仪表 RAM（1280×480，堆不足自动降级 640×240）；断电重启需等待车机重连补推，建议满意后去「③ 刷写」固定。"));
+        addGap(l, cLiveWp, 8);
 
-        // 5. Future Online Theme Library Placeholder
+        // 5. Complete Asset & Car-Light Coordinate Spec Sheet
+        LinearLayout cSpec = card("📐 素材尺寸与 30 层车模灯位坐标参考");
+        cSpec.addView(hint("壁纸 1280×480 | 图标收 256×256（打包为 158×39 / 67×25） | 车模需 30/30 PNG 尺寸严格一致。"));
+        cSpec.addView(chipBtn("查看完整尺寸与 30 层车灯坐标偏移表", () ->
+                showTextScrollDialog("素材尺寸与 30 层车模灯位参考（E260S）", AssetSpec.readableReport())));
+        addGap(l, cSpec, 8);
+
+        // 6. Future Online Theme Library Placeholder
         LinearLayout cLib = card("在线主题套装库（敬请期待）");
         cLib.addView(hint("后续将提供多套精选壁纸 / 图标 / 30 层车模一键下载切换。当前可去「④ 手机控台」上传裁剪或导入套装。"));
         addGap(l, cLib, 8);
@@ -1400,7 +1443,7 @@ public class MainActivity extends Activity {
         LinearLayout rFps = row();
         TextView tvFps = tv("目标帧率 " + StreamingController.fps(this) + "fps", 13, 0xFFDCE9F8, false);
         SeekBar sbFps = new SeekBar(this);
-        sbFps.setMax(10); // 2..12 fps
+        sbFps.setMax(23); // 2..25 fps
         sbFps.setProgress(Math.max(0, StreamingController.fps(this) - 2));
         sbFps.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) { tvFps.setText("目标帧率 " + (p + 2) + "fps"); }
@@ -1655,6 +1698,9 @@ public class MainActivity extends Activity {
         if (btnTargetApp != null) {
             btnTargetApp.setText("投屏目标：" + StreamingController.targetAppLabel(this));
         }
+        if (btnCastEngine != null) {
+            btnCastEngine.setText("引擎：" + StreamingController.engineLabel(StreamingController.castEngine(this)));
+        }
         if (btnScaleMode != null) {
             boolean cover = StreamingController.SCALE_COVER.equals(StreamingController.scaleMode(this));
             btnScaleMode.setText(cover ? "比例：居中裁满" : "比例：完整不变形");
@@ -1719,6 +1765,7 @@ public class MainActivity extends Activity {
             ThemeState.applyCurrent(sender, this);
             if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
             NavNotificationService.onThemeChanged(this);
+            LiveWallpaperPusher.pushCurrentThemeAsync(this, false);
         }
         updateLeftChips();
         String srcHint = ThemeState.isFollowSystem(this)
@@ -1745,6 +1792,7 @@ public class MainActivity extends Activity {
         refreshWallpaperLabels();
         refreshAssetSourceChips();
         refreshDirtyBanners();
+        if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
         if (AssetOptions.needsRebuild(this)) {
             invalidateBuiltPackageOnlyUi();
         }
@@ -1774,6 +1822,47 @@ public class MainActivity extends Activity {
                 });
             } catch (Throwable ignored) {}
         });
+    }
+
+    private void showCastEnginePicker() {
+        String cur = StreamingController.castEngine(this);
+        int checked = 0;
+        for (int i = 0; i < StreamingController.ENGINES.length; i++) {
+            if (StreamingController.ENGINES[i].equals(cur)) { checked = i; break; }
+        }
+        String[] labels = {
+                "自动优选（高德→离屏，其他App→副屏，失败回退截图）",
+                "高德离屏(后台)：直连 AutoSimilarWidgetService（不抢前台）",
+                "虚拟副屏(后台)：实验 VirtualDisplay + am start --display",
+                "录屏高速(前台)：MediaProjection 640×352 硬件缩放（需授权）",
+                "ADB 截图(兜底)：优化版 screencap（兼容最广，会抓前台）"
+        };
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("选择投屏引擎模式（便于实车对比测速）")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    StreamingController.setCastEngine(this, StreamingController.ENGINES[which]);
+                    updateMapUi();
+                    d.dismiss();
+                    toast("已选择：" + StreamingController.ENGINE_LABELS[which]);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+        try { dlg.getWindow().setBackgroundDrawable(rr(0xFF101A29, 16, 0xFF335C8F, 1)); } catch (Throwable ignored) {}
+    }
+
+    private void showTextScrollDialog(String title, String body) {
+        ScrollView sv = new ScrollView(this);
+        TextView tvBody = tv(body, 12, 0xFFDCE9F8, false);
+        tvBody.setPadding(dp(16), dp(12), dp(16), dp(12));
+        tvBody.setTextIsSelectable(true);
+        sv.addView(tvBody);
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .setNeutralButton("复制", (d, w) -> copyText(title, body))
+                .show();
+        try { dlg.getWindow().setBackgroundDrawable(rr(0xFF101A29, 16, 0xFF335C8F, 1)); } catch (Throwable ignored) {}
     }
 
     private void showAppPickerDialog() {
@@ -2359,12 +2448,14 @@ public class MainActivity extends Activity {
                 Bitmap nb = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
                 AssetOptions.setWpSource(this, AssetOptions.SRC_CUSTOM);
                 AssetOptions.markDirty(this);
+                LiveWallpaperPusher.pushCurrentThemeAsync(this, true);
                 ui.post(() -> {
                     preview.setCustomWallpapers(db, nb);
                     refreshWallpaperLabels();
                     invalidateBuiltPackage();
-                    toast("壁纸已更新！请到「③ 刷写」重新打包刷入仪表");
-                    setStatus("已裁剪壁纸：" + src.getName() + "（待刷写生效）");
+                    if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
+                    toast("壁纸已保存并尝试实时热推预览（建议满意后到「③ 刷写」固定！）");
+                    setStatus("已裁剪壁纸：" + src.getName() + "（热推预览中 · 待刷写固定）");
                 });
             } catch (Exception e) {
                 ui.post(() -> toast("壁纸保存失败: " + e.getMessage()));
@@ -2405,11 +2496,13 @@ public class MainActivity extends Activity {
             sp.edit().remove("wp_day_name").remove("wp_night_name").apply();
             AssetOptions.setWpSource(this, AssetOptions.SRC_BUILTIN);
             AssetOptions.markDirty(this);
+            LiveWallpaperPusher.clearAsync(this, ThemeState.isNight(this) ? 1 : 2);
             ui.post(() -> {
                 preview.setCustomWallpapers(null, null);
                 refreshWallpaperLabels();
                 invalidateBuiltPackage();
-                toast("已恢复内置壁纸（需重新刷写生效）");
+                if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
+                toast("已恢复内置壁纸（建议重新刷写固定）");
             });
         });
     }

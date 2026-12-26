@@ -103,6 +103,10 @@ public class ThemeState {
         return THEME_MODE_AUTO.equals(mode(ctx));
     }
 
+    public static boolean isNight(Context ctx) {
+        return !THEME_MODE_DAY.equals(effectiveTheme(ctx));
+    }
+
     private static String mode(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String m = sp.getString(KEY_THEME_MODE, THEME_MODE_AUTO);

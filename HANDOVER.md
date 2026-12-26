@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v3.8 / 内置固件 v3.7）
+# ClusterPad 交接文档（App v3.9 / 内置固件 v3.9）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,35 +6,49 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（MT6771，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-26（对应 **v3.8** App 发布，内置固件保持 **v3.7**）
+> 最后更新：2026-12-26（对应 **v3.9** App + 固件发布）
 
 ---
 
-## 1. 当前交付状态（v3.8 App / v3.7 固件）
+## 1. 当前交付状态（v3.9 App / v3.9 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v3.8**（`versionCode=38`，`versionName="3.8"`，4 页签极简主界面 + `⚙ 高级` + `ℹ 免责/帮助`） |
-| 内置固件版本 | **v3.7**（**本轮未改动 C/ASM 固件源码或二进制**，已刷 v3.7 的仪表无需重刷固件即可使用动态壁纸与新控台） |
-| 固件内核（v3.7 未变） | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`），3-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8`）；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25） |
+| App 版本 | **v3.9**（`versionCode=39`，`versionName="3.9"`，4 页签主界面 + `⚙ 高级` + `ℹ 免责/帮助`） |
+| 内置固件版本 | **v3.9**（`CP_FW_VER = 0x43500309U`：新增 `sub 26` 上传壁纸分片 JPEG 内存热推 + `DrivingBg` 改 `draw_type="scale"`，保留 v3.7 全部 640×352 投屏/硬件日夜/安全锁能力） |
+| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `20056 B`），3-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8`）；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
 | 仓库地址与可见性 | `honlam6/e260s-clusterpad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键固件与 U 盘包 SHA-256（v3.7 基准）
+### 关键固件与 U 盘包 SHA-256（v3.9 基准）
 
-- 完整动态固件 `firmware/update_final.bin`：`91bcb8e010b8f780ded316c7e8d10ff3f9e68c0461bd8e08d17ed5387e639852`
-- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`a0cbb1856af818567e40d88c9158086723311ef7178254c9e8fdbed326932d95`（MD5：`CDD4AE370943F5B5005A2968650F4257`）
-- 恢复兜底包 `firmware/cluster_ICsystem_recovery.zip`：`1c8ef2ef4d5b7434d19075baf633c338d860307341b8b5a73db16fb10e9c528f`
-- 纯资源安全包 `firmware/cluster_ICsystem_assets.zip`：`509d228a01d7295a9c1471267fb167ecf0fc2a6c0913b206b8a7a496c8e236f9`
-- U 盘定制包 `firmware/udisk_packages/udisk_custom_v3.7.zip`：`907eba6a6727b58bfe271cf3bcccd55776bb11bb50bea7b24c7a46a58e612693`（已修复为标准 `update/` 根目录结构 + `SW:V1.13-cp37` + 大写 MD5 格式）
+- 完整动态固件 `firmware/update_final.bin`：`27ea9e258e7fd58c5bcf13161e485aff252ff75a437e64bb62c1287fa6e17c90`
+- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`a373d7f2ffcc33956c8d7ac967e31838118c22845f648a1f0972dcfcc827ed1b`（MD5：`50649DCCCC5DF9F34E55D5F9B716CA1E`）
+- U 盘定制包 `firmware/udisk_packages/udisk_custom_v3.9.zip`：`a1ce6fb1079e20d646c6eedea3ceaea00abf36447d58f6e09ad4e233f67c16d1`（标准 `update/` 根目录结构 + `SW:V1.13-cp39` + 大写 MD5 格式；`release.yml` 已支持按 TAG 动态写入版本）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---
 
-## 2. v3.8 重点改动与根因记录
+## 2. 版本重点改动与根因记录
 
-### 2.1 壁纸上传“不生效”的根因与修复
-- **根因（来自实车日志 `clusterpad_diag_20261227_011648.txt`）**：用户在 `01:09:00` 先刷入了 v3.7 固件，随后在 `01:10:50` / `01:14:17` / `01:14:28` 通过手机控台上传壁纸，但**没有重新打包并刷入仪表**。仪表固件无静态壁纸热更新协议（`sub==4` 只能切换已打包在 ROMA 中的资源名），因此预览刷新但实车仪表未变。
+### 2.0 v3.9 核心升级（纠偏动态壁纸 + 实时上传热推 + 后台多引擎投屏 + 车灯坐标规范）
+- **移除程序化动态壁纸**：按用户反馈删除 `DynamicWallpaperRenderer.java` 与极光/星空/轮播卡片，改为真正的**用户上传壁纸实时热推预览**。
+- **固件 `v3.9` 新增 `sub 26` 上传壁纸热推（RAM）**：
+  - `DrivingBg` 的 `draw_type` 由 `"default"` 改为 `"scale"`（兼容 `1280×480` 与 `640×240`）；
+  - TCP `10004` `sub 26` 支持 `op=0 BEGIN` / `op=1 CHUNK`（8 KB 分片，总上限 128 KB + CRC32）/ `op=2 COMMIT` / `op=3 CLEAR`；
+  - 仪表主线程通过 `jdec_decode_rgba8888` 解码至懒分配的 `"WPLV"`（`should_free_data=0`）并绑定 `DrivingBg`；若 `1280×480` 分配返回 OOM（`status=2`）或尺寸不一致（`status=6`），Android 端 `LiveWallpaperPusher.java` 自动降级为 `640×240`（600 KB）重试并记住安全尺寸；
+  - **断电不落盘**（重连或切日夜自动补推），UI 与弹窗始终醒目提示**满意后请到「③ 刷写」重新打包刷写固定**；
+  - 本地验证：GCC ASan/UBSan + TSan **11/11 通过**、`build_dynamic.py --mode=all` 重编通过、Capstone `/usr/bin/python3 analysis/verify_stub.py` **`full suspect branches: 0`**（未新增任何 OEM 外部符号地址）。
+- **多引擎后台投屏 + 流畅度优化 + 全链路诊断日志**：
+  - 恢复并升级 `AmapMapSurfaceClient.java`（`640×352` 直连高德 `AutoSimilarWidgetService`，真后台不抢前台，详细 `[MAPSURF]` 日志）；
+  - 新增 `VirtualDisplayCast.java`（实验 Android 9 `VirtualDisplay` + `am start --display <id>`，真后台跑任意 App，详细 `[VDISP]` 日志与 `probeCapabilities`）；
+  - `StreamingController.java` 支持 `自动优选 / 高德离屏(后台) / 虚拟副屏(后台) / 录屏高速(前台 MediaProjection 640×352 硬件直缩) / ADB 截图(兜底，MIN_COOLDOWN_MS 65ms→25ms)`；FPS 滑块上限提至 `25 fps`；每帧记录 `cap`/`enc`/`send` 耗时；
+  - 新增 **「🧪 探测投屏」**（车机 Tab ① 与手机控台 `/api/cast/probe`）输出 `[CAST_PROBE]` 完整报告（`dumpsys display`、`wm size`、`AutoSimilarWidgetService` 探测、`screencap` 单帧测速、FW 版本与热推状态），方便实车导出日志分析。
+- **全量素材尺寸与 30 层车模灯位坐标规范**：
+  - 新增 [`ASSETS_SPEC.md`](./ASSETS_SPEC.md) 与 `AssetSpec.java`（暴露 `/api/assets/spec`），在车机 Tab ② 与手机控台可直接查看全部壁纸/装饰/徽章（明确注明收 `256×256` 自动合成 **`158×39` EV** / **`67×25` PHEV**）与全部 30 层 `NomCar*.png` 原厂/定制 `(x, y)` 和 `light_shifts (Δx, Δy)`。
+
+### 2.1 （v3.8）壁纸上传“不生效”的根因与修复
+- **根因（来自实车日志 `clusterpad_diag_20261227_011648.txt`）**：用户在 `01:09:00` 先刷入了 v3.7 固件，随后在 `01:10:50` / `01:14:17` / `01:14:28` 通过手机控台上传壁纸，但**没有重新打包并刷入仪表**。当时 v3.7 固件无壁纸热推协议（`sub==4` 只能切换已打包在 ROMA 中的资源名），因此预览刷新但实车仪表未变。
 - **修复**：
   - 新增 `AssetOptions.java` 维护 `wp`/`icon`/`car` 三类来源（`stock`/`builtin`/`custom`）与 `rev`/`built_rev`/`flashed_rev` 版本号；
   - 任意上传/重置/来源切换/底包切换/外部手机控台修改均调用 `invalidateBuiltPackage()` 作废旧包、隐藏强制刷入按钮，并在车机与手机控台顶部展示 **「有未刷写变更」** 醒目横幅及 Tab ③ 提醒；
@@ -45,9 +59,8 @@
 - **原因与说明**：`screencap` 截取的是车机当前物理前台画面；若选定高德等 App 后未成功拉起目标 App 或切回 ClusterPad，仪表就会持续显示当前前台页面。
 - **修复**：重构 `StreamingController.launchTargetAppIfSelected`（使用调用方 `Context`、补齐 Intent flags、后台线程通过 `LocalAdb` 检查前台并兜底执行 `am start` / `monkey`）；投屏运行中切换目标 App 会自动拉起新目标；Tab ① 增加 **「切到目标 App」** 快捷按钮；车机与手机控台均补充 honest 提示说明。
 
-### 2.3 画中画实时拖拽缩放 & 实验版动态壁纸
+### 2.3 画中画实时拖拽缩放
 - **画中画实时调整**：`ClusterPreviewView.java` 新增 `PipListener` 与右下角 `↘` 缩放手柄，支持直接在预览框拖动移动 `(x, y)` 与拉伸宽高 `(w, h)`，实时同步滑块与仪表显示；Tab ① 参数滑块收起为可折叠区域。
-- **动态壁纸（实验版 · 免刷机）**：新增 `DynamicWallpaperRenderer.java`（`极光呼吸` / `流光星空` / `晨昏流光` / `日夜轮播`），复用现有 v3.7 `STRM` UDP 10005 通道以约 5 fps 推流（`640×352`），**无需修改仪表固件**，与投屏互斥，刷写时自动停止让位。
 
 ### 2.4 UI 易用性、独立手机控台 & 移除紫夜
 - 右侧升级为 4 个顶级页签：`① 联动`、`② 壁纸`、`③ 刷写`、`④ 手机控台`；滚动条保持可见提示；统一文案为 `手机控台`；修复 `28×28` → `256×256` 错字与多处残留 `v3.6` 标签。
@@ -106,13 +119,17 @@
 
 ---
 
-## 5. 已知限制与待实车验证
-1. **仓库可见性**：`honlam6/e260s-clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
-2. **动态壁纸（实验版）**：基于 ~5fps UDP 10005 推流，待实车评估流畅度、仪表功耗与切换投屏/刷写时的稳定性。
-3. **画中画拖拽/缩放与目标 App 自动拉起**：需在实车 1080p/2325×1280 车机屏上核对触控手感与不同车机 Rom 下 `am start` 表现。
-4. **OTA 缓存路径**：待实车验证 `OtaExtractor` 在车机有待安装 OTA 包时能否自动命中缓存文件。
-5. **`cmd 112` 原始响应格式**：待实车记录一次真实 `HV*`/版本字节串，以进一步精化 `VehicleIdentity.evaluateModelMatch`。
-6. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。
+## 5. 已知限制与待实车验证（明天实车测试清单）
+1. **上传壁纸实时热推（`sub 26`）**：刷入 v3.9 固件后，从手机控台或 Tab ② 上传壁纸，观察 `[WP_LIVE]` 日志中是否返回 `status=0` 以及是否命中 `1280×480` 还是自动降级 `640×240`（`status=2` OOM）。
+2. **后台投屏与测速对比**：在 Tab ① 点 **「🧪 探测投屏」** 记录 `[CAST_PROBE]`，然后依次切换测试：
+   - **高德离屏(后台)** → 切去桌面/B站看 `[MAPSURF]` 是否收到首帧；
+   - **虚拟副屏(后台)** → 选中任意 App 看 `[VDISP]` 是否允许 `am start --display <id>`；
+   - **录屏高速(前台)** → 授权 `MediaProjection` 对比 `fps` 与 `enc+tx ms`；
+   - **ADB 截图(兜底)** → 对比 `cap`/`enc`/`send ms`。
+   测试完导出诊断日志发回分析即可进一步针对性调优！
+3. **仓库可见性**：`honlam6/e260s-clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
+4. **画中画拖拽/缩放、OTA 缓存路径、`cmd 112` 原始响应格式**：待实车一并核对确认。
+5. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。
 
 ---
 

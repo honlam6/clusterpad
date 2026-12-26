@@ -48,6 +48,9 @@ public final class ReverseChannel {
 
         /** Received subtype 25 OEM cluster Day/Night state (1=night Bg_1, 2=day Bg_2) from v3.7+ firmware. */
         default void onOemThemeChanged(int oemTheme) {}
+
+        /** Received subtype 26 live uploaded wallpaper ACK from v3.9+ firmware. */
+        default void onLiveWpAck(int seq, int status) {}
     }
 
     public static final int DEFAULT_PORT = 10004;
@@ -222,6 +225,14 @@ public final class ReverseChannel {
         if (v <= 0) return false;
         int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
         return major > 3 || (major == 3 && minor >= 7);
+    }
+
+    /** v3.9+ adds subtype 26 chunked live uploaded wallpaper hot-push into RAM ("WPLV" on DrivingBg). */
+    public boolean supportsLiveWallpaper() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return major > 3 || (major == 3 && minor >= 9);
     }
 
     /** Live OEM cluster Day/Night state reported by v3.7+ subtype 25 (0=unknown, 1=night Bg_1, 2=day Bg_2). */
@@ -699,14 +710,16 @@ public final class ReverseChannel {
                         int full = (major << 16) | minor;
                         if (full != fwVersion) {
                             fwVersion = full;
-                            String cap = supportsHdStream()
+                            String cap = supportsLiveWallpaper()
+                                    ? " (v3.9 C引擎·实时热推壁纸sub26·640×352高清投屏·硬件日夜同步)"
+                                    : supportsHdStream()
                                     ? " (v3.7 C引擎·640×352高清无黑边·硬件日夜同步·真实透明)"
                                     : supportsSafeBitmap()
                                     ? " (v3.6 C引擎·graphic_buffer安全锁·RGBA8888·可靠UDP+ACK)"
                                     : supportsVideoAck()
-                                    ? " (v3.4旧版·请升级v3.7修复投屏显存崩溃)"
+                                    ? " (v3.4旧版·请升级v3.9修复投屏显存崩溃)"
                                     : supportsV3()
-                                    ? " (v3.x旧版·请升级v3.7修复投屏显存崩溃)"
+                                    ? " (v3.x旧版·请升级v3.9修复投屏显存崩溃)"
                                     : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
                             AppLog.log(appCtx, "REV", "仪表固件版本: " + firmwareVersionLabel() + cap);
                         }
@@ -748,6 +761,19 @@ public final class ReverseChannel {
                         if (pl != null) pl.onOemThemeChanged(val);
                         for (Listener l : listeners) l.onOemThemeChanged(val);
                     }
+                }
+                break;
+            }
+            case 26: {
+                if (plen >= 4) {
+                    int word = (data[off] & 0xFF) | ((data[off + 1] & 0xFF) << 8)
+                            | ((data[off + 2] & 0xFF) << 16) | ((data[off + 3] & 0xFF) << 24);
+                    int seq = (word >>> 16) & 0xFFFF;
+                    int status = word & 0xFFFF;
+                    LiveWallpaperPusher.onClusterAck(seq, status);
+                    Listener pl = primaryListener;
+                    if (pl != null) pl.onLiveWpAck(seq, status);
+                    for (Listener l : listeners) l.onLiveWpAck(seq, status);
                 }
                 break;
             }

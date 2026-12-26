@@ -467,6 +467,87 @@ int main(int argc, char **argv) {
     cp_ui_tick();
     printf("[PASS] 10. Multi-threaded TSan stress test (TCP album + UDP video + GUI tick)\n");
 
+    /* 11. Subtype 26 Live Uploaded Wallpaper hot-push -> 'WPLV' on DrivingBg */
+    {
+        uint32_t jcrc = cp_crc32(TEST_JPEG_64X64, sizeof(TEST_JPEG_64X64));
+        uint8_t begin_bad[15] = { 0, 1, 0, 0x40, 0x01, 0xF0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 }; /* invalid 320x240 */
+        st->tcp_rx_fill = 0;
+        st->wp_rev_ack_pending = 0;
+        append_frame(st, 26, begin_bad, sizeof(begin_bad));
+        cp_parse_tcp_frames(st);
+        assert(st->wp_rev_ack_pending == 1U && (st->wp_rev_ack_word & 0xFFFFU) == 1U);
+        st->wp_rev_ack_pending = 0;
+
+        /* Bad CRC rejected */
+        uint8_t begin_crc[15];
+        begin_crc[0] = 0; begin_crc[1] = 2; begin_crc[2] = 0;
+        begin_crc[3] = (uint8_t)(640 & 0xFF); begin_crc[4] = (uint8_t)(640 >> 8);
+        begin_crc[5] = (uint8_t)(240 & 0xFF); begin_crc[6] = (uint8_t)(240 >> 8);
+        wr_le32(begin_crc + 7, sizeof(TEST_JPEG_64X64));
+        wr_le32(begin_crc + 11, jcrc ^ 0xDEADBEEFU);
+        append_frame(st, 26, begin_crc, sizeof(begin_crc));
+        uint8_t ch1[5 + 300];
+        ch1[0] = 1; wr_le32(ch1 + 1, 0); memcpy(ch1 + 5, TEST_JPEG_64X64, 300);
+        append_frame(st, 26, ch1, sizeof(ch1));
+        uint8_t ch2[5 + (sizeof(TEST_JPEG_64X64) - 300)];
+        ch2[0] = 1; wr_le32(ch2 + 1, 300); memcpy(ch2 + 5, TEST_JPEG_64X64 + 300, sizeof(TEST_JPEG_64X64) - 300);
+        append_frame(st, 26, ch2, sizeof(ch2));
+        uint8_t commit_op[1] = { 2 };
+        append_frame(st, 26, commit_op, 1);
+        cp_parse_tcp_frames(st);
+        assert(st->wp_rev_ack_pending == 1U && (st->wp_rev_ack_word & 0xFFFFU) == 1U);
+        assert(st->wp_cmd_pending == 0U);
+        st->wp_rev_ack_pending = 0;
+
+        /* Valid 2-chunk 640x240 transfer -> status 0 & DrivingBg bound to WPLV */
+        uint8_t begin_ok[15];
+        begin_ok[0] = 0; begin_ok[1] = 3; begin_ok[2] = 0;
+        begin_ok[3] = (uint8_t)(640 & 0xFF); begin_ok[4] = (uint8_t)(640 >> 8);
+        begin_ok[5] = (uint8_t)(240 & 0xFF); begin_ok[6] = (uint8_t)(240 >> 8);
+        wr_le32(begin_ok + 7, sizeof(TEST_JPEG_64X64));
+        wr_le32(begin_ok + 11, jcrc);
+        st->tcp_rx_fill = 0;
+        append_frame(st, 26, begin_ok, sizeof(begin_ok));
+        append_frame(st, 26, ch1, sizeof(ch1));
+        append_frame(st, 26, ch2, sizeof(ch2));
+        append_frame(st, 26, commit_op, 1);
+        cp_parse_tcp_frames(st);
+        assert(st->wp_cmd_pending == 1U);
+        cp_ui_tick();
+        assert(st->wp_cmd_pending == 0U && st->wp_active == 1U);
+        assert(st->wp_ack_pending == 1U && st->wp_ack_word == ((3U << 16) | 0U));
+        mock_widget_t *wbg = (mock_widget_t *)host_find_widget("DrivingBg");
+        assert(strcmp(wbg->img, "WPLV") == 0);
+        st->wp_ack_pending = 0;
+
+        /* Dimension change after allocation rejected cleanly with status 6 */
+        uint8_t begin_dim[15];
+        begin_dim[0] = 0; begin_dim[1] = 4; begin_dim[2] = 0;
+        begin_dim[3] = (uint8_t)(1280 & 0xFF); begin_dim[4] = (uint8_t)(1280 >> 8);
+        begin_dim[5] = (uint8_t)(480 & 0xFF); begin_dim[6] = (uint8_t)(480 >> 8);
+        wr_le32(begin_dim + 7, sizeof(TEST_JPEG_64X64));
+        wr_le32(begin_dim + 11, jcrc);
+        st->tcp_rx_fill = 0;
+        append_frame(st, 26, begin_dim, sizeof(begin_dim));
+        append_frame(st, 26, ch1, sizeof(ch1));
+        append_frame(st, 26, ch2, sizeof(ch2));
+        append_frame(st, 26, commit_op, 1);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        assert(st->wp_ack_pending == 1U && st->wp_ack_word == ((4U << 16) | 6U));
+        st->wp_ack_pending = 0;
+
+        /* Clear restores OEM Bg_1 (night) with status 5 */
+        uint8_t clear_op[4] = { 3, 5, 0, 1 };
+        st->tcp_rx_fill = 0;
+        append_frame(st, 26, clear_op, sizeof(clear_op));
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        assert(st->wp_active == 0U && strcmp(wbg->img, "Bg_1") == 0);
+        assert(st->wp_ack_pending == 1U && st->wp_ack_word == ((5U << 16) | 5U));
+        printf("[PASS] 11. Subtype 26 Live Uploaded Wallpaper (bad param/CRC, chunked WPLV, dim guard, clear)\n");
+    }
+
     for (int i = 0; i < 2; i++) {
         if (st->vid_slot[i]) free(st->vid_slot[i]);
         if (st->album_slot[i]) free(st->album_slot[i]);
@@ -479,6 +560,11 @@ int main(int argc, char **argv) {
         mock_bm_host_t *b = (mock_bm_host_t *)st->album_bm;
         free(b->data); free(b->buffer); free(b);
     }
+    if (st->wp_bm) {
+        mock_bm_host_t *b = (mock_bm_host_t *)st->wp_bm;
+        free(b->data); free(b->buffer); free(b);
+    }
+    if (st->wp_rx_buf) free(st->wp_rx_buf);
     free(st->tcp_rx);
     free(st);
     printf("ALL FIRMWARE HOST TESTS PASSED!\n");

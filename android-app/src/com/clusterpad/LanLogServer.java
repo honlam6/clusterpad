@@ -377,6 +377,18 @@ public final class LanLogServer {
                         "attachment; filename=\"ClusterPad_update.apk\"");
                 return;
             }
+            if ("/api/assets/spec".equals(path)) {
+                sendJson(out, "200 OK", AssetSpec.toJsonString());
+                return;
+            }
+            if ("/api/cast/probe".equals(path) && "POST".equalsIgnoreCase(method)) {
+                String report = StreamingController.runCastDiagnosticProbe(appCtx);
+                JSONObject ok = new JSONObject();
+                ok.put("ok", true);
+                ok.put("report", report);
+                sendJson(out, "200 OK", ok.toString());
+                return;
+            }
             if ("/download".equals(path)) {
                 String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                 sendText(out, "200 OK", "text/plain; charset=utf-8", buildDiagnosticBundle(appCtx, ""),
@@ -412,6 +424,9 @@ public final class LanLogServer {
             j.put("lyricOffsetMs", sp.getInt("lyric_offset_ms", 0));
             j.put("casting", StreamingController.isRunning());
             j.put("castLabel", StreamingController.modeLabel());
+            j.put("castEngine", StreamingController.castEngine(ctx));
+            j.put("liveWpSupported", rev.supportsLiveWallpaper());
+            j.put("liveWpStatus", LiveWallpaperPusher.statusSummary());
             j.put("pipMode", StreamingController.pipModeEnabled(ctx));
             int[] pr = StreamingController.pipRect(ctx);
             j.put("pipX", pr[0]); j.put("pipY", pr[1]); j.put("pipW", pr[2]); j.put("pipH", pr[3]);
@@ -535,7 +550,10 @@ public final class LanLogServer {
                 StreamingController.setScaleMode(ctx, j.optString("scaleMode", StreamingController.SCALE_COVER));
             }
             if (j.has("fps")) {
-                StreamingController.setFps(ctx, j.optInt("fps", 6));
+                StreamingController.setFps(ctx, j.optInt("fps", 12));
+            }
+            if (j.has("castEngine")) {
+                StreamingController.setCastEngine(ctx, j.optString("castEngine", StreamingController.ENGINE_AUTO));
             }
             if (j.has("targetPkg")) {
                 String newPkg = j.optString("targetPkg", "");
@@ -574,14 +592,20 @@ public final class LanLogServer {
                 StreamingController.stop(ctx);
             } else if ("best_pip".equals(act)) {
                 StreamingController.applyBestPipLayout(ctx);
+            } else if ("live_wp_push".equals(act)) {
+                LiveWallpaperPusher.pushCurrentThemeAsync(ctx, true);
+            } else if ("live_wp_clear".equals(act)) {
+                LiveWallpaperPusher.clearAsync(ctx, ThemeState.isNight(ctx) ? 1 : 2);
             } else if ("reset_wp_day".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day.png"));
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day_src"));
                 AssetOptions.markDirty(ctx);
+                LiveWallpaperPusher.pushCurrentThemeAsync(ctx, false);
             } else if ("reset_wp_night".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "night.png"));
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "night_src"));
                 AssetOptions.markDirty(ctx);
+                LiveWallpaperPusher.pushCurrentThemeAsync(ctx, false);
             } else if ("reset_icon_eco".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "icons"), "eco.png"));
                 AssetOptions.markDirty(ctx);
@@ -633,11 +657,13 @@ public final class LanLogServer {
             AssetOptions.setWpSource(ctx, AssetOptions.SRC_CUSTOM);
             AssetOptions.markDirty(ctx);
             AppLog.log(ctx, "LAN", "手机控台更新" + ("day".equals(slot) ? "白天" : "夜间")
-                    + "壁纸 (1280x480 RGBA PNG, " + (png.length / 1024) + " KB，待重新打包刷写)");
+                    + "壁纸 (1280x480 RGBA PNG, " + (png.length / 1024) + " KB，触发实时热推预览并提醒刷写固定)");
+            LiveWallpaperPusher.pushCurrentThemeAsync(ctx, true);
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
-            ok.put("msg", ("day".equals(slot) ? "白天" : "夜间") + "壁纸已保存到车机 ✓ 请到车机「③ 刷写仪表」重新生成并刷写才会显示在仪表盘！");
+            ok.put("msg", ("day".equals(slot) ? "白天" : "夜间")
+                    + "壁纸已保存并触发实时热推预览（仅内存生效，满意后请到车机「③ 刷写」固定！）");
             ok.put("state", buildStateJson(ctx));
             return ok.toString();
         } catch (Throwable t) {
@@ -1146,10 +1172,18 @@ public final class LanLogServer {
 
                 + "<div class='card'><div class='ct'>车机 App / 画面投屏到仪表</div>"
                 + "<div class='row'><select id='appSel' onchange='pickApp()'><option value=''>当前车机屏幕（不自动跳转）</option></select></div>"
+                + "<div class='row'><select id='engSel' onchange=\"cfg({castEngine:this.value})\">"
+                + "<option value='auto'>引擎：自动优选（后台优先，失败兜底）</option>"
+                + "<option value='amap_surface'>引擎：高德离屏（真后台不抢前台）</option>"
+                + "<option value='virtual_display'>引擎：虚拟副屏（实验 · 任意App后台）</option>"
+                + "<option value='mediaprojection'>引擎：录屏高速（前台需车机点授权）</option>"
+                + "<option value='adb_screencap'>引擎：ADB 截图（兜底优化版）</option>"
+                + "</select></div>"
                 + "<div class='row'>"
                 + "<button id='btnCast' class='pri flex1' onclick='toggleCast()'>开启投屏</button>"
                 + "<button id='btnPip' class='flex1' onclick='toggleFlag(\"pipMode\")'>样式：画中画</button>"
-                + "<button onclick=\"act('best_pip')\">推荐最佳布局</button>"
+                + "<button onclick=\"act('best_pip')\">最佳布局</button>"
+                + "<button onclick='probeCast()'>🧪探测</button>"
                 + "</div>"
                 + "<div class='row'>"
                 + "<button id='btnScale' class='flex1' onclick='toggleScale()'>比例：居中裁满</button>"
@@ -1162,9 +1196,9 @@ public final class LanLogServer {
                 + "<div class='slrow'><span>左右位置</span><input id='slX' type='range' min='0' max='1060' oninput='pipChange()'><span id='vX' class='slval'>368</span></div>"
                 + "<div class='slrow'><span>上下位置</span><input id='slY' type='range' min='0' max='340' oninput='pipChange()'><span id='vY' class='slval'>108</span></div>"
                 + "<div class='slrow'><span>透明度</span><input id='slOp' type='range' min='30' max='100' oninput='pipChange()'><span id='vOp' class='slval'>95%</span></div>"
-                + "<div class='slrow'><span>目标帧率</span><input id='slFps' type='range' min='2' max='12' onchange=\"cfg({fps:+this.value})\" oninput=\"document.getElementById('vFps').textContent=this.value+'fps'\"><span id='vFps' class='slval'>6fps</span></div>"
+                + "<div class='slrow'><span>目标帧率</span><input id='slFps' type='range' min='2' max='25' onchange=\"cfg({fps:+this.value})\" oninput=\"document.getElementById('vFps').textContent=this.value+'fps'\"><span id='vFps' class='slval'>12fps</span></div>"
                 + "<div id='castInfo' class='hint'>未运行</div>"
-                + "<div class='hint'>注：投屏抓取的是车机当前前台屏幕画面；开启后会自动拉起选定 App（如果切回 ClusterPad 则会投射 ClusterPad 画面）。</div></div>"
+                + "<div class='hint'>高德离屏/虚拟副屏可真后台不抢前台；若回退 ADB 截图则抓取当前前台屏幕。点「🧪探测」会把完整能力与测速写入日志。</div></div>"
 
                 + "<div class='card'><div class='ct'>歌词与专辑封面</div>"
                 + "<div class='row'>"
@@ -1201,9 +1235,13 @@ public final class LanLogServer {
                 + "<button class='flex1' onclick='resetCrop()'>自动居中</button>"
                 + "<button class='dan flex1' onclick=\"act(wpSlot==='day'?'reset_wp_day':'reset_wp_night')\">恢复内置壁纸</button>"
                 + "</div>"
-                + "<div class='hint'>上传后只保存到车机，<b>必须到车机「③ 刷写仪表」重新打包并刷入后才会显示在仪表盘</b>。iPhone 请用 JPG/PNG（暂不支持 HEIC）。</div></div>"
+                + "<div class='row'>"
+                + "<button class='on flex1' onclick=\"act('live_wp_push')\">⚡ 热推预览到仪表(v3.9+)</button>"
+                + "<button class='flex1' onclick=\"act('live_wp_clear')\">恢复刷写底图</button>"
+                + "</div>"
+                + "<div id='liveWpHint' class='hint'>上传后自动尝试热推预览（仅内存生效，断电重启需重连补推）；满意后请到车机「③ 刷写」固定。iPhone 请用 JPG/PNG。</div></div>"
 
-                + "<div class='card'><div class='ct'>2. 驾驶模式图标（自动规范 256×256 RGBA PNG）</div>"
+                + "<div class='card'><div class='ct'>2. 驾驶模式图标（收 256×256 → 自动合成 158×39 / 67×25）</div>"
                 + "<div class='icgrid'>"
                 + "<div class='iccard'><img id='img_eco' class='icimg'><div style='font-size:12px;margin-bottom:6px'>经济 ECO</div>"
                 + "<label class='btn' style='width:100%;padding:6px;margin-bottom:4px'>选图<input type='file' accept='image/png,image/jpeg,image/webp,image/bmp' style='display:none' onchange=\"uploadIcon('eco',this)\"></label>"
@@ -1225,6 +1263,8 @@ public final class LanLogServer {
                 + "<a class='btn pri flex1' href='/api/pack/export?t=" + tok + "'>📦 打包下载当前套装 (.zip)</a>"
                 + "<label class='btn on flex1'>📥 导入主题套装 (.zip)<input type='file' accept='.zip,application/zip' style='display:none' onchange='importPack(this)'></label>"
                 + "</div>"
+                + "<div class='row'><button class='flex1' onclick='toggleSpec()'>📐 展开/收起 全部素材尺寸与 30 层车灯坐标偏移表</button></div>"
+                + "<pre id='specBox' style='display:none;max-height:260px'></pre>"
                 + "<div id='packHint' class='hint'>套装支持 wallpapers/day|night.png、icons/eco|std|spt.png、nomcar/*.png（也兼容子目录里的 Bg_1/Bg_2.png）。</div></div>"
 
                 + "<div class='card'><div class='ct'>4. 在线主题套装库（敬请期待）</div>"
@@ -1258,6 +1298,10 @@ public final class LanLogServer {
                 + "<button class='chip' onclick=\"setTag(this,'MIRROR')\">投屏</button>"
                 + "<button class='chip' onclick=\"setTag(this,'LAN')\">手机控台</button>"
                 + "<button class='chip' onclick=\"setTag(this,'OTA')\">OTA提取</button>"
+                + "<button class='chip' onclick=\"setTag(this,'MAPSURF')\">离屏地图</button>"
+                + "<button class='chip' onclick=\"setTag(this,'VDISP')\">虚拟副屏</button>"
+                + "<button class='chip' onclick=\"setTag(this,'WP_LIVE')\">壁纸热推</button>"
+                + "<button class='chip' onclick=\"setTag(this,'CAST_PROBE')\">投屏探测</button>"
                 + "<button class='chip' onclick=\"setTag(this,'UPDATE')\">更新</button>"
                 + "<button class='chip' onclick=\"setTag(this,'UPGRADE')\">刷写</button>"
                 + "</div>"
@@ -1266,7 +1310,7 @@ public final class LanLogServer {
 
                 + "<div id='toast'></div>"
                 + "<script>"
-                + "const TOK='" + tok + "'; let ST={}; let curTag=''; let autoTimer=null; let lastText=''; let pipTimer=null;"
+                + "const TOK='" + tok + "'; let ST={}; let curTag=''; let autoTimer=null; let lastText=''; let pipTimer=null; let specLoaded=false;"
                 + "let wpSlot='day', wpFileObj=null, wpImg=null, cCx=0.5, cCy=0.5, cZoom=1.0, dragging=false, lx=0, ly=0;"
                 + "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',3600);}"
                 + "function showTab(i,el){document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('act',idx===i));document.querySelectorAll('.tab').forEach(b=>b.classList.remove('act'));el.classList.add('act');if(i===1)refreshAssets();if(i===2)loadLogs();}"
@@ -1289,18 +1333,22 @@ public final class LanLogServer {
                 + "document.getElementById('slX').value=ST.pipX||368;document.getElementById('vX').textContent=ST.pipX||0;"
                 + "document.getElementById('slY').value=ST.pipY||108;document.getElementById('vY').textContent=ST.pipY||0;"
                 + "document.getElementById('slOp').value=ST.pipOpacity||95;document.getElementById('vOp').textContent=(ST.pipOpacity||95)+'%';"
-                + "document.getElementById('slFps').value=ST.fps||6;document.getElementById('vFps').textContent=(ST.fps||6)+'fps';"
+                + "document.getElementById('slFps').value=ST.fps||12;document.getElementById('vFps').textContent=(ST.fps||12)+'fps';"
                 + "document.getElementById('slFont').value=ST.lyricFont||32;document.getElementById('vFont').textContent=(ST.lyricFont||32)+'px';"
                 + "const off=(ST.lyricOffsetMs||0)/1000;document.getElementById('vOff').textContent=(off>0?'+':'')+off.toFixed(1)+'s';"
                 + "document.getElementById('castInfo').textContent='状态: '+ST.castLabel+' · 区域: '+ST.regionLabel+' · 目标: '+ST.targetLabel;"
+                + "document.getElementById('engSel').value=ST.castEngine||'auto';"
+                + "const lw=document.getElementById('liveWpHint');if(lw&&ST.liveWpStatus)lw.textContent=ST.liveWpStatus;"
                 + "document.getElementById('songInfo').textContent='当前歌曲: '+(ST.song?ST.song+(ST.artist?' - '+ST.artist:''):'无');"
                 + "document.getElementById('vehInfo').textContent=(ST.vehicleSummary||'未知')+' | 打包素材: '+(ST.assetSummary||'');"
                 + "const bo=document.getElementById('btnDlOta');bo.style.display=ST.otaReady?'inline-flex':'none';if(ST.otaReady)bo.textContent='⬇️ 下载 '+ST.otaName+' ('+ST.otaSizeKb+' KB)';"
                 + "document.getElementById('btnDlApk').style.display=ST.updateApkReady?'inline-flex':'none';"
                 + "const sel=document.getElementById('appSel');if(sel.options.length>1)sel.value=ST.targetPkg||'';"
                 + "}"
+                + "async function probeCast(){toast('正在探测高德离屏/虚拟副屏/截图速度…');const r=await api('/api/cast/probe',{});if(r.ok){toast('探测完成，已写入日志！');document.getElementById('castInfo').textContent=(r.report||'').split('\\n').slice(1,4).join(' | ');}}"
+                + "async function toggleSpec(){const box=document.getElementById('specBox');if(box.style.display!=='none'){box.style.display='none';return;}box.style.display='block';if(specLoaded)return;box.textContent='加载中…';try{const d=await api('/api/assets/spec');let s='=== 壁纸/装饰/图标 ===\\n';d.general.forEach(x=>s+=x.name+' | '+x.size+' | '+x.pos+' | '+x.note+'\\n');s+='\\n=== 30层车模与车灯 (原厂 → 定制 | Δ偏移) ===\\n';d.nomcar.forEach(x=>s+=x.name+' | '+x.size+' | '+x.stock+' → '+x.custom+' | Δ'+x.shift+'\\n');box.textContent=s;specLoaded=true;}catch(e){box.textContent='加载失败';}}"
                 + "async function cfg(obj){const r=await api('/api/config',obj);if(r.ok){ST=r.state;renderState();toast('已同步到车机与仪表');}else toast(r.error||'失败');}"
-                + "async function act(a){const r=await api('/api/action',{action:a});if(r.ok){ST=r.state;renderState();refreshAssets();toast('操作完成（若改壁纸/图标请到车机重新刷写）');}else toast(r.error||'失败');}"
+                + "async function act(a){const r=await api('/api/action',{action:a});if(r.ok){ST=r.state;renderState();refreshAssets();toast('操作完成');}else toast(r.error||'失败');}"
                 + "function toggleFlag(k){const o={};o[k]=!ST[k];cfg(o);}"
                 + "function toggleCast(){act(ST.casting?'cast_stop':'cast_start');}"
                 + "function toggleScale(){cfg({scaleMode:ST.scaleMode==='contain'?'cover':'contain'});}"

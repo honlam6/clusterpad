@@ -4,6 +4,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
@@ -20,25 +29,20 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ClusterPad v3.7 HD Borderless Screen/App Casting Engine (head unit -> cluster custom_stream).
+ * ClusterPad v3.9 Multi-Engine Screen & Background App Casting Controller.
  *
- * Key upgrades in v3.7:
- *  1. Dynamic resolution: 640x352 HD (exact 1.818 aspect matching 2325x1280 head unit!) on v3.7+
- *     firmware, with automatic 480x320 fallback on v3.6 firmware.
- *  2. Crisp 2x2 box-filtered resampling (resampleBoxRgb565) + true aspect-ratio preservation
- *     (cover = center-crop fill with 1:1 square pixels, contain = full region with 1:1 pixels;
- *     never squashes 16:9 into 8:3!).
- *  3. Persistent authenticated LocalAdb.Session + guaranteed inter-frame cooldown (65ms) so
- *     MT6771 CPU & SurfaceFlinger stay smooth and head unit never lags.
- *  4. Customizable borderless PiP geometry (x, y, w, h, opacity 30..100%) + one-tap Golden Best
- *     Layout (368, 108, 544x300 @ 95% opacity) + optional target App launcher when casting starts.
- *  5. Zero-OOM grabScreenshot(): directly downsamples into a ~700 KB RGB_565 preview Bitmap
- *     instead of allocating 45 MB ARGB_8888 buffers.
+ * Engines:
+ *  - ENGINE_AMAP_SURFACE: true background offscreen Amap map via AutoSimilarWidgetService (zero foreground steal!)
+ *  - ENGINE_VDISP:        experimental background secondary VirtualDisplay + `am start --display`
+ *  - ENGINE_MEDIAPROJ:    fast GPU-scaled MediaProjection -> 640x352 ImageReader (zero 12MB screencap copy!)
+ *  - ENGINE_ADB:          optimized persistent `su`/`adb screencap` fallback (MIN_COOLDOWN_MS=25ms)
+ *
+ * Detailed per-frame timing (capture/encode/send ms) and diagnostic probes are logged under [MIRROR]/[CAST_PROBE].
  */
 public final class StreamingController {
     public interface Stats { void onStats(double fps, long sent, long dropped, String note); }
 
-    public static final String KEY_FLATTEN      = "mirror_flatten";      // legacy; defaults false in v3.7
+    public static final String KEY_FLATTEN      = "mirror_flatten";      // legacy; defaults false in v3.7+
     public static final String KEY_SCALE_MODE   = "mirror_scale_mode";   // "cover" | "contain"
     public static final String KEY_SWAP_RB      = "mirror_swap_rb";
     public static final String KEY_FPS          = "mirror_fps";
@@ -52,6 +56,20 @@ public final class StreamingController {
     public static final String KEY_PIP_OPACITY  = "mirror_pip_opacity";  // 30..100 (%)
     public static final String KEY_TARGET_PKG   = "mirror_target_pkg";
     public static final String KEY_TARGET_LABEL = "mirror_target_label";
+    public static final String KEY_CAST_ENGINE  = "mirror_cast_engine";
+
+    public static final String ENGINE_AUTO         = "auto";
+    public static final String ENGINE_AMAP_SURFACE = "amap_surface";
+    public static final String ENGINE_VDISP        = "virtual_display";
+    public static final String ENGINE_MEDIAPROJ    = "mediaprojection";
+    public static final String ENGINE_ADB          = "adb_screencap";
+
+    public static final String[] ENGINES = {
+            ENGINE_AUTO, ENGINE_AMAP_SURFACE, ENGINE_VDISP, ENGINE_MEDIAPROJ, ENGINE_ADB
+    };
+    public static final String[] ENGINE_LABELS = {
+            "自动优选", "高德离屏(后台)", "虚拟副屏(后台)", "录屏高速(前台)", "ADB截图(兜底)"
+    };
 
     public static final String SCALE_COVER   = "cover";
     public static final String SCALE_CONTAIN = "contain";
@@ -63,7 +81,7 @@ public final class StreamingController {
     public static final int BEST_PIP_H       = 300;
     public static final int BEST_PIP_OPACITY = 95;
 
-    private static final long MIN_COOLDOWN_MS = 65L; // Guarantees MT6771 UI/SurfaceFlinger never starves!
+    private static final long MIN_COOLDOWN_MS = 25L; // Light yield for ADB screencap while maximizing fps
 
     private static final int LEGACY_FRAME_BYTES = 5 + ScreenFrameConverter.OUT_RGB565_BYTES;
     private static final int LEGACY_FRAME_LEN = 16 + LEGACY_FRAME_BYTES + 4;
@@ -76,11 +94,21 @@ public final class StreamingController {
     private static volatile long lastNavSeenAt = 0;
     private static volatile int session = 0;
     private static volatile boolean suAvailable = true;
+    private static volatile String activeEngine = "";
 
     private static Thread adbThread;
     private static LocalAdb.Session adbSession;
+    private static AmapMapSurfaceClient amapClient;
+    private static VirtualDisplayCast vdispClient;
+    private static MediaProjection mediaProjection;
+    private static VirtualDisplay mpDisplay;
+    private static ImageReader mpReader;
+    private static HandlerThread mpThread;
+
     private static volatile long sent, dropped, bytesTotal;
     private static volatile long windowStart, windowFrames;
+    private static volatile long lastCapMs, lastEncMs, lastSendMs;
+    private static volatile long perfLogCount;
     private static volatile Stats stats;
 
     // Reusable encoding buffers — dynamically sized to active stream resolution (480x320 or 640x352)
@@ -108,16 +136,18 @@ public final class StreamingController {
     private static volatile String optScaleMode = SCALE_COVER;
     private static volatile boolean optSwapRb = false;
     private static volatile boolean optPip = true;
-    private static volatile int optFps = 6;
+    private static volatile int optFps = 12;
     private static volatile float optRx = 0f, optRy = 0f, optRw = 1f, optRh = 1f;
     private static volatile int optPipX = BEST_PIP_X, optPipY = BEST_PIP_Y;
     private static volatile int optPipW = BEST_PIP_W, optPipH = BEST_PIP_H;
     private static volatile int optPipOpacity = BEST_PIP_OPACITY;
+    private static volatile String optEngine = ENGINE_AUTO;
 
     private StreamingController() {}
 
     public static boolean isRunning() { return running; }
     public static boolean isAutoStarted() { return autoStarted; }
+    public static String activeEngine() { return activeEngine; }
 
     /** Called by ReverseChannel when v3.3+ firmware sends subtype 24 Video ACK/NACK. */
     public static void onVideoAck(int fid, int status) {
@@ -156,11 +186,20 @@ public final class StreamingController {
         return null;
     }
 
+    public static String engineLabel(String eng) {
+        if (eng == null) return "自动优选";
+        for (int i = 0; i < ENGINES.length; i++) {
+            if (ENGINES[i].equals(eng)) return ENGINE_LABELS[i];
+        }
+        return eng;
+    }
+
     public static String modeLabel() {
         if (!running) return "未运行";
         String shape = optPip ? ("画中画 " + optPipW + "×" + optPipH) : "全屏";
         String res = ReverseChannel.get().supportsHdStream() ? "640×352" : "480×320";
-        return shape + " · " + res;
+        String eng = activeEngine.isEmpty() ? "" : (" · " + engineLabel(activeEngine));
+        return shape + " · " + res + eng;
     }
 
     private static SharedPreferences sp(Context ctx) {
@@ -176,14 +215,26 @@ public final class StreamingController {
         optScaleMode = SCALE_CONTAIN.equals(sm) ? SCALE_CONTAIN : SCALE_COVER;
         optSwapRb = p.getBoolean(KEY_SWAP_RB, false);
         optPip = p.getBoolean(KEY_PIP_MODE, true);
-        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 6), 2, 12);
+        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 12), 2, 25);
         optPipW = PixelOps.clamp(p.getInt(KEY_PIP_W, BEST_PIP_W), 220, 960);
         optPipH = PixelOps.clamp(p.getInt(KEY_PIP_H, BEST_PIP_H), 140, 440);
         optPipX = PixelOps.clamp(p.getInt(KEY_PIP_X, BEST_PIP_X), 0, Math.max(0, 1280 - optPipW));
         optPipY = PixelOps.clamp(p.getInt(KEY_PIP_Y, BEST_PIP_Y), 0, Math.max(0, 480 - optPipH));
         optPipOpacity = PixelOps.clamp(p.getInt(KEY_PIP_OPACITY, BEST_PIP_OPACITY), 30, 100);
+        optEngine = p.getString(KEY_CAST_ENGINE, ENGINE_AUTO);
         float[] region = parseRegion(p.getString(KEY_REGION, null));
         optRx = region[0]; optRy = region[1]; optRw = region[2]; optRh = region[3];
+    }
+
+    public static String castEngine(Context ctx) { reloadOptions(ctx); return optEngine; }
+    public static void setCastEngine(Context ctx, String eng) {
+        String v = ENGINE_AUTO;
+        if (eng != null) {
+            for (String e : ENGINES) if (e.equals(eng)) { v = e; break; }
+        }
+        sp(ctx).edit().putString(KEY_CAST_ENGINE, v).apply();
+        optEngine = v;
+        AppLog.log(ctx, "MIRROR", "切换投屏引擎模式: " + engineLabel(v) + " (" + v + ")");
     }
 
     public static boolean flattenEnabled(Context ctx) { reloadOptions(ctx); return optFlatten; }
@@ -289,7 +340,7 @@ public final class StreamingController {
     }
 
     public static void setFps(Context ctx, int fps) {
-        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 12)).apply();
+        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 25)).apply();
         reloadOptions(ctx);
     }
 
@@ -408,30 +459,103 @@ public final class StreamingController {
         running = true;
         final int mySession = ++session;
         pushStreamSurfaceConfig(app);
-        report(0, 0, 0, "正在启动" + (optPip ? "画中画" : "全屏") + "投屏…");
-        launchAdbThread(app, mySession);
-        if (launchTarget) {
-            final Context launchCtx = ctx;
-            new Thread(() -> launchTargetAppIfSelected(launchCtx), "clusterpad-launch-target").start();
+
+        String targetPkg = targetAppPackage(app);
+        String eng = optEngine == null ? ENGINE_AUTO : optEngine;
+        AppLog.log(app, "MIRROR", "启动投屏 session=" + mySession + " enginePref=" + eng
+                + " target=" + (targetPkg.isEmpty() ? "<当前屏幕>" : targetPkg)
+                + " fps=" + optFps + " pip=" + optPip + " fw=" + ReverseChannel.get().firmwareVersionLabel());
+
+        if (ENGINE_AMAP_SURFACE.equals(eng)) {
+            startAmapSurfaceInternal(app, mySession, false, launchTarget);
+        } else if (ENGINE_VDISP.equals(eng)) {
+            startVirtualDisplayInternal(app, mySession, targetPkg, false, launchTarget);
+        } else if (ENGINE_ADB.equals(eng) || ENGINE_MEDIAPROJ.equals(eng)) {
+            startAdbFallbackInternal(app, mySession, launchTarget);
+        } else {
+            // ENGINE_AUTO: prefer zero-steal true background engines first!
+            if (AmapMapSurfaceClient.PKG.equals(targetPkg)) {
+                startAmapSurfaceInternal(app, mySession, true, launchTarget);
+            } else if (!targetPkg.isEmpty() && !targetPkg.equals(app.getPackageName())) {
+                startVirtualDisplayInternal(app, mySession, targetPkg, true, launchTarget);
+            } else {
+                startAdbFallbackInternal(app, mySession, launchTarget);
+            }
         }
     }
 
-    private static volatile boolean dynWpActive = false;
-    private static volatile String dynWpMode = DynamicWallpaperRenderer.MODE_AURORA;
+    private static void startAmapSurfaceInternal(Context app, int mySession, boolean allowFallback, boolean launchTarget) {
+        activeEngine = ENGINE_AMAP_SURFACE;
+        ReverseChannel rev = ReverseChannel.get();
+        int w = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+        int h = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+        report(0, 0, 0, "正在直连高德后台离屏地图…");
+        AmapMapSurfaceClient c = new AmapMapSurfaceClient(app, new AmapMapSurfaceClient.FrameCallback() {
+            @Override public void onFrame(Image img) {
+                encodeImageFrame(app, mySession, img, true);
+            }
+            @Override public void onStatus(String msg) {
+                if (running && mySession == session) report(0, sent, dropped, msg);
+            }
+            @Override public void onUnavailable(String reason) {
+                if (!running || mySession != session) return;
+                AppLog.log(app, "MIRROR", "高德离屏不可用: " + reason + " allowFallback=" + allowFallback);
+                if (allowFallback) {
+                    startVirtualDisplayInternal(app, mySession, AmapMapSurfaceClient.PKG, true, launchTarget);
+                } else {
+                    report(0, sent, dropped, "高德离屏不可用: " + reason);
+                    stopInternal(app, false);
+                }
+            }
+        });
+        amapClient = c;
+        c.start(w, h, optFps);
+    }
 
-    public static boolean isDynamicWallpaperRunning() { return running && dynWpActive; }
-    public static String dynamicWallpaperMode() { return dynWpMode; }
+    private static void startVirtualDisplayInternal(Context app, int mySession, String targetPkg,
+                                                    boolean allowFallback, boolean launchTarget) {
+        if (targetPkg == null || targetPkg.isEmpty() || targetPkg.equals(app.getPackageName())) {
+            if (allowFallback) {
+                startAdbFallbackInternal(app, mySession, launchTarget);
+            } else {
+                report(0, 0, 0, "请先选择要后台投屏的第三方 App");
+                stopInternal(app, false);
+            }
+            return;
+        }
+        activeEngine = ENGINE_VDISP;
+        ReverseChannel rev = ReverseChannel.get();
+        int w = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+        int h = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+        report(0, 0, 0, "正在创建虚拟副屏后台启动 " + targetAppLabel(app) + "…");
+        VirtualDisplayCast vc = new VirtualDisplayCast(app, new VirtualDisplayCast.FrameCallback() {
+            @Override public void onFrame(Image img) {
+                encodeImageFrame(app, mySession, img, true);
+            }
+            @Override public void onStatus(String msg) {
+                if (running && mySession == session) report(0, sent, dropped, msg);
+            }
+            @Override public void onUnavailable(String reason) {
+                if (!running || mySession != session) return;
+                AppLog.log(app, "MIRROR", "虚拟副屏不可用: " + reason + " allowFallback=" + allowFallback);
+                if (allowFallback) {
+                    startAdbFallbackInternal(app, mySession, launchTarget);
+                } else {
+                    report(0, sent, dropped, "虚拟副屏不可用: " + reason);
+                    stopInternal(app, false);
+                }
+            }
+        });
+        vdispClient = vc;
+        vc.start(targetPkg, w, h, 160, optFps);
+    }
 
-    /**
-     * Experimental live dynamic wallpaper over the existing crash-safe v3.7 STRM UDP 10005 channel.
-     * Mutually exclusive with screen casting and automatically yields when flashing starts.
-     */
-    public static synchronized void startDynamicWallpaper(Context ctx, String mode, Stats cb) {
-        if (ctx == null) return;
+    /** Fast foreground GPU-scaled MediaProjection capture (zero 12 MB screencap copies!). */
+    public static synchronized void startMediaProjection(Context ctx, int resultCode, Intent data, Stats cb) {
+        if (ctx == null || data == null) return;
         String fwErr = checkFirmwareSafety();
         if (fwErr != null) {
             stats = cb;
-            AppLog.log(ctx, "DYNWP", fwErr);
             report(0, 0, 0, fwErr);
             return;
         }
@@ -441,61 +565,94 @@ public final class StreamingController {
         reloadOptions(app);
         resetCounters();
         autoStarted = false;
-        autoSuppressed = true;
-        dynWpActive = true;
-        dynWpMode = mode == null || mode.isEmpty() ? DynamicWallpaperRenderer.MODE_AURORA : mode;
+        autoSuppressed = false;
         running = true;
+        activeEngine = ENGINE_MEDIAPROJ;
         final int mySession = ++session;
         pushStreamSurfaceConfig(app);
-        AppLog.log(ctx, "DYNWP", "启动实验动态壁纸: " + DynamicWallpaperRenderer.labelOf(dynWpMode));
-        report(0, 0, 0, "实验动态壁纸：" + DynamicWallpaperRenderer.labelOf(dynWpMode));
-        Thread t = new Thread(() -> dynamicWpLoop(app, mySession, dynWpMode), "clusterpad-dyn-wp");
-        t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
-        adbThread = t;
-        t.start();
+        try {
+            MediaProjectionManager mpm = (MediaProjectionManager) app.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            MediaProjection proj = mpm.getMediaProjection(resultCode, data);
+            if (proj == null) {
+                report(0, 0, 0, "MediaProjection 授权失败");
+                stopInternal(app, false);
+                return;
+            }
+            mediaProjection = proj;
+            ReverseChannel rev = ReverseChannel.get();
+            int w = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+            int h = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+            HandlerThread ht = new HandlerThread("mp-cast-reader");
+            ht.start();
+            mpThread = ht;
+            Handler hd = new Handler(ht.getLooper());
+            ImageReader ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+            mpReader = ir;
+            final long[] nextAt = {0};
+            final long minGapMs = Math.max(30L, 1000L / Math.max(2, optFps));
+            ir.setOnImageAvailableListener(r -> {
+                if (!running || mySession != session) return;
+                long now = SystemClock.elapsedRealtime();
+                Image img = null;
+                try {
+                    img = r.acquireLatestImage();
+                    if (img == null) return;
+                    if (now >= nextAt[0]) {
+                        nextAt[0] = now + minGapMs;
+                        encodeImageFrame(app, mySession, img, false);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (img != null) try { img.close(); } catch (Throwable ignored) {}
+                }
+            }, hd);
+            mpDisplay = proj.createVirtualDisplay("ClusterPadMP", w, h, 160,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir.getSurface(), null, hd);
+            AppLog.log(app, "MIRROR", "MediaProjection 高速录屏已启动 " + w + "x" + h + " targetFps=" + optFps);
+            report(0, 0, 0, "高速录屏已开启 " + w + "×" + h);
+            new Thread(() -> launchTargetAppIfSelected(ctx), "clusterpad-launch-mp").start();
+        } catch (Throwable t) {
+            AppLog.log(app, "MIRROR", "MediaProjection 启动失败: " + t.getMessage());
+            report(0, 0, 0, "录屏启动失败，回退 ADB 截图");
+            startAdbFallbackInternal(app, mySession, false);
+        }
     }
 
-    private static void dynamicWpLoop(Context app, int mySession, String mode) {
-        ReverseChannel rev = ReverseChannel.get();
-        int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
-        int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
-        Bitmap bmp = null;
-        Bitmap dayWp = null, nightWp = null;
-        ByteBuffer rgba = null;
+    private static void startAdbFallbackInternal(Context app, int mySession, boolean launchTarget) {
+        activeEngine = ENGINE_ADB;
+        report(0, 0, 0, "正在启动 ADB 截图投屏" + (optPip ? "(画中画)" : "(全屏)") + "…");
+        launchAdbThread(app, mySession);
+        if (launchTarget) {
+            new Thread(() -> launchTargetAppIfSelected(app), "clusterpad-launch-target").start();
+        }
+    }
+
+    private static void encodeImageFrame(Context app, int mySession, Image img, boolean fullFrame) {
+        if (!running || mySession != session || img == null) return;
         try {
-            bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
-            rgba = ByteBuffer.allocateDirect(outW * outH * 4);
-            DynamicWallpaperRenderer renderer = new DynamicWallpaperRenderer();
-            if (DynamicWallpaperRenderer.MODE_SLIDESHOW.equals(mode)) {
-                File wd = new File(app.getFilesDir(), "wallpapers");
-                dayWp = ImagePipeline.decodeCanonical(new File(wd, "day.png"));
-                nightWp = ImagePipeline.decodeCanonical(new File(wd, "night.png"));
-            }
-            long startMs = SystemClock.elapsedRealtime();
-            long frameDelayMs = 200L; // ~5 fps smooth ambient motion, very low CPU/bandwidth
-            while (running && dynWpActive && mySession == session) {
-                long t0 = SystemClock.elapsedRealtime();
-                double tSec = (t0 - startMs) / 1000.0;
-                renderer.render(canvas, outW, outH, mode, tSec, dayWp, nightWp);
-                rgba.clear();
-                bmp.copyPixelsToBuffer(rgba);
-                rgba.position(0);
-                encodeAndTransmit(app, rgba, 0, outW, outH, outW * 4, 4, 0f, 0f, 1f, 1f, true, false);
-                long used = SystemClock.elapsedRealtime() - t0;
-                long wait = frameDelayMs - used;
-                if (wait > 5) sleepQuiet(wait);
+            long t0 = SystemClock.elapsedRealtime();
+            Image.Plane[] planes = img.getPlanes();
+            if (planes == null || planes.length == 0) return;
+            Image.Plane p = planes[0];
+            ByteBuffer buf = p.getBuffer();
+            if (buf == null) return;
+            lastCapMs = 0;
+            buf.position(0);
+            float rx = fullFrame ? 0f : optRx;
+            float ry = fullFrame ? 0f : optRy;
+            float rw = fullFrame ? 1f : optRw;
+            float rh = fullFrame ? 1f : optRh;
+            encodeAndTransmit(app, buf, 0, img.getWidth(), img.getHeight(),
+                    p.getRowStride(), p.getPixelStride(), rx, ry, rw, rh, optFlatten, optSwapRb);
+            long used = SystemClock.elapsedRealtime() - t0;
+            if ((++perfLogCount) % 45 == 1) {
+                AppLog.log(app, "MIRROR", "perf[" + activeEngine + "] " + img.getWidth() + "x" + img.getHeight()
+                        + " enc+tx=" + used + "ms (enc=" + lastEncMs + "ms send=" + lastSendMs
+                        + "ms) sent=" + sent + " drop=" + dropped);
             }
         } catch (Throwable t) {
-            AppLog.log(app, "DYNWP", "实验动态壁纸异常: " + t.getMessage());
-        } finally {
-            if (bmp != null && !bmp.isRecycled()) bmp.recycle();
-            if (dayWp != null && !dayWp.isRecycled()) dayWp.recycle();
-            if (nightWp != null && !nightWp.isRecycled()) nightWp.recycle();
-            if (mySession == session) {
-                dynWpActive = false;
-            }
+            dropped++;
+            AppLog.log(app, "MIRROR", "encodeImageFrame 异常: " + t.getMessage());
         }
     }
 
@@ -611,8 +768,12 @@ public final class StreamingController {
         try {
             while (running && mySession == session) {
                 long t0 = SystemClock.elapsedRealtime();
+                long tCap0 = SystemClock.elapsedRealtime();
                 int len = captureViaSu(rawBuf);
+                boolean viaSu = len > 0;
                 if (len <= 0) len = sess.shellBinaryInto(app, "screencap", rawBuf);
+                long capMs = SystemClock.elapsedRealtime() - tCap0;
+                lastCapMs = capMs;
                 if (mySession != session || !running) break;
                 if (len <= 0) {
                     fail++;
@@ -635,6 +796,12 @@ public final class StreamingController {
                             info.width, info.height, info.rowStride, 4,
                             optRx, optRy, optRw, optRh, optFlatten, swap);
                     fail = 0;
+                    if ((++perfLogCount) % 25 == 1) {
+                        AppLog.log(app, "MIRROR", "perf[adb:" + (viaSu ? "su" : "adbd") + "] "
+                                + info.width + "x" + info.height + " (" + (len / 1024) + "KB) cap="
+                                + capMs + "ms enc=" + lastEncMs + "ms send=" + lastSendMs
+                                + "ms sent=" + sent + " drop=" + dropped);
+                    }
                 } catch (Throwable t) {
                     fail++;
                     dropped++;
@@ -642,9 +809,8 @@ public final class StreamingController {
                     sleepQuiet(350);
                     continue;
                 }
-                long frameMs = Math.max(80L, 1000L / Math.max(2, optFps));
+                long frameMs = Math.max(40L, 1000L / Math.max(2, optFps));
                 long used = SystemClock.elapsedRealtime() - t0;
-                // Always yield at least MIN_COOLDOWN_MS so the car head unit stays silky smooth!
                 long sleepMs = Math.max(MIN_COOLDOWN_MS, frameMs - used);
                 sleepQuiet(sleepMs);
             }
@@ -667,7 +833,7 @@ public final class StreamingController {
         autoStarted = false;
         boolean wasRunning = running;
         running = false;
-        dynWpActive = false;
+        activeEngine = "";
         session++;
         invalidateKeyframe();
         if (wasRunning) {
@@ -687,12 +853,75 @@ public final class StreamingController {
     }
 
     private static void cleanupResources() {
+        AmapMapSurfaceClient ac = amapClient;
+        amapClient = null;
+        if (ac != null) try { ac.stop(); } catch (Throwable ignored) {}
+
+        VirtualDisplayCast vc = vdispClient;
+        vdispClient = null;
+        if (vc != null) try { vc.stop(); } catch (Throwable ignored) {}
+
+        VirtualDisplay md = mpDisplay;
+        mpDisplay = null;
+        if (md != null) try { md.release(); } catch (Throwable ignored) {}
+
+        ImageReader ir = mpReader;
+        mpReader = null;
+        if (ir != null) try { ir.setOnImageAvailableListener(null, null); ir.close(); } catch (Throwable ignored) {}
+
+        MediaProjection mp = mediaProjection;
+        mediaProjection = null;
+        if (mp != null) try { mp.stop(); } catch (Throwable ignored) {}
+
+        HandlerThread ht = mpThread;
+        mpThread = null;
+        if (ht != null) try { ht.quitSafely(); } catch (Throwable ignored) {}
+
         LocalAdb.Session s = adbSession;
         adbSession = null;
         if (s != null) try { s.close(); } catch (Throwable ignored) {}
         Thread t = adbThread;
         adbThread = null;
         if (t != null) try { t.interrupt(); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * One-tap comprehensive field-test probe logged under [CAST_PROBE] so tomorrow's car test
+     * diagnostic export immediately reveals background/high-fps capabilities and bottlenecks.
+     */
+    public static String runCastDiagnosticProbe(Context ctx) {
+        StringBuilder sb = new StringBuilder();
+        ReverseChannel rev = ReverseChannel.get();
+        sb.append("=== ClusterPad v").append(AppConfig.APP_VERSION).append(" 投屏与壁纸热推探测 ===\n");
+        sb.append("仪表固件: ").append(rev.firmwareVersionLabel())
+                .append(" | hd=").append(rev.supportsHdStream())
+                .append(" | liveWp(sub26)=").append(rev.supportsLiveWallpaper()).append("\n");
+        sb.append("壁纸热推状态: ").append(LiveWallpaperPusher.statusSummary()).append("\n");
+        sb.append("当前投屏选项: engine=").append(castEngine(ctx))
+                .append(" target=").append(targetAppPackage(ctx))
+                .append(" fps=").append(fps(ctx)).append(" pip=").append(pipModeEnabled(ctx)).append("\n");
+        sb.append("高德离屏服务: ").append(AmapMapSurfaceClient.probeAvailability(ctx)).append("\n");
+        sb.append("多屏/虚拟副屏: ").append(VirtualDisplayCast.probeCapabilities(ctx)).append("\n");
+        try {
+            String wm = LocalAdb.shell(ctx, "wm size; wm density");
+            sb.append("屏幕参数: ").append(wm == null ? "ADB不可用" : wm.trim().replace('\n', ' ')).append("\n");
+        } catch (Throwable t) {
+            sb.append("屏幕参数 err=").append(t.getMessage()).append("\n");
+        }
+        try {
+            int[] rs = realSize(ctx);
+            long t0 = SystemClock.elapsedRealtime();
+            byte[] raw = LocalAdb.shellBinary(ctx, "screencap", 16 * 1024 * 1024);
+            long ms = SystemClock.elapsedRealtime() - t0;
+            sb.append("ADB screencap 测速: ").append(ms).append("ms size=")
+                    .append(raw == null ? -1 : (raw.length / 1024)).append("KB (screen=")
+                    .append(rs[0]).append("x").append(rs[1]).append(")\n");
+        } catch (Throwable t) {
+            sb.append("ADB screencap 测速 err=").append(t.getMessage()).append("\n");
+        }
+        String out = sb.toString();
+        AppLog.log(ctx, "CAST_PROBE", "\n" + out);
+        return out;
     }
 
     // ------------------------------------------------------------ v3.7 HD encode & UDP transmit
@@ -805,7 +1034,10 @@ public final class StreamingController {
                 }
             }
 
+            long tSend0 = SystemClock.elapsedRealtime();
+            lastEncMs = tSend0 - nowMs;
             int fid = UdpVideoSender.sendFrameWithFlags(app, fmt, flags, ENC_SCRATCH.outBuf, payloadLen);
+            lastSendMs = SystemClock.elapsedRealtime() - tSend0;
             if (fid > 0) {
                 if (ackEnabled) {
                     int slot = refRingNext;

@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500307U /* 'CP' + v3.7 (HD 640x352 stream, borderless PiP, OEM Day/Night sub 25, real opacity) */
+#define CP_FW_VER           0x43500309U /* 'CP' + v3.9 (live uploaded wallpaper sub 26, HD 640x352 stream, OEM Day/Night sub 25) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -52,6 +52,7 @@
 #define CP_TCP_RX_SIZE      24576U      /* 24 KB: covers control + batch + 16 KB album art */
 #define CP_VID_SLOT_SIZE    65536U      /* 64 KB compressed JPEG / Tile-RLE frame (lazy alloc!) */
 #define CP_ALBUM_MAX_BYTES  16384U      /* 16 KB max JPEG for 96x96 album cover */
+#define CP_WP_MAX_BYTES     131072U     /* 128 KB max compressed JPEG for live wallpaper (sub 26, lazy alloc!) */
 #define CP_ALBUM_W          96U
 #define CP_ALBUM_H          96U
 #define CP_MAX_RAW_W        1280U
@@ -448,6 +449,27 @@ typedef struct {
     volatile uint32_t album_head;      /* Written only by cp_rev_task */
     volatile uint32_t album_tail;      /* Written only by cp_ui_tick */
     void    *album_bm;
+
+    /* Live uploaded wallpaper hot-push (subtype 26, lazy-allocated on demand, TCP 10004 SPSC handoff) */
+    uint8_t *wp_rx_buf;                /* Owned by cp_rev_task while wp_cmd_pending == 0, by UI while != 0 */
+    uint32_t wp_total_len;
+    uint32_t wp_rx_got;
+    uint32_t wp_crc32;
+    uint16_t wp_req_w;
+    uint16_t wp_req_h;
+    uint16_t wp_cur_seq;
+    uint8_t  wp_receiving;
+    uint8_t  wp_active;
+    volatile uint32_t wp_cmd_pending;  /* 0=idle, 1=commit JPEG in wp_rx_buf, 2=clear -> OEM Bg_1/Bg_2 */
+    volatile uint32_t wp_clear_theme;  /* 1=Bg_1 night, 2=Bg_2 day */
+    volatile uint32_t wp_ack_pending;
+    volatile uint32_t wp_ack_word;     /* (seq << 16) | status */
+    uint8_t  wp_ack_frame[24];
+    uint32_t wp_rev_ack_pending;       /* Owned exclusively by cp_rev_task */
+    uint32_t wp_rev_ack_word;
+    void    *wp_bm;                    /* "WPLV" RGBA8888 bitmap (1280x480 or fallback 640x240) */
+    uint16_t wp_bm_w;
+    uint16_t wp_bm_h;
 
     /* UDP reassembly tracking (owned exclusively by udp_task) */
     uint8_t  udp_has_fid;
@@ -1020,6 +1042,83 @@ static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_
 }
 
 /* =====================================================================
+ * Live Uploaded Wallpaper Hot-Push (subtype 26, AWTK Main Thread)
+ * Status codes: 0=OK, 1=CRC/param err, 2=OOM, 3=busy, 4=decode err, 5=cleared, 6=dim mismatch
+ * ===================================================================== */
+static inline void cp_signal_wp_ack(cp_state_t *st, uint16_t seq, uint16_t status) {
+    uint32_t w = ((uint32_t)seq << 16) | (uint32_t)status;
+    cp_store_rel(&st->wp_ack_word, w);
+    cp_store_rel(&st->wp_ack_pending, 1U);
+}
+
+static void ui_process_wp_commit(cp_state_t *st) {
+    uint16_t seq = st->wp_cur_seq;
+    uint16_t req_w = st->wp_req_w;
+    uint16_t req_h = st->wp_req_h;
+    if (!st->wp_rx_buf || st->wp_total_len < 128U || st->wp_total_len > CP_WP_MAX_BYTES) {
+        cp_signal_wp_ack(st, seq, 1U);
+        return;
+    }
+    if (!st->wp_bm) {
+#ifdef HOST_TEST
+        void *bm = host_bitmap_create_ex(req_w, req_h, (uint32_t)req_w * 4U, CP_BITMAP_FMT_RGBA8888);
+        void *mgr = host_image_mgr_get();
+        if (bm && mgr) host_image_mgr_add(mgr, "WPLV", bm);
+#else
+        void *bm = OEM_BM_CREATE(req_w, req_h, (uint32_t)req_w * 4U, CP_BITMAP_FMT_RGBA8888);
+        if (bm) {
+            *(uint8_t *)((uint8_t *)bm + 0x2c) = 0U; /* should_free_data = 0 */
+            void *mgr = OEM_MGR_GET();
+            if (mgr) OEM_MGR_ADD(mgr, "WPLV", bm);
+        }
+#endif
+        if (!bm) {
+            cp_signal_wp_ack(st, seq, 2U); /* OOM -> App retries 640x240 */
+            return;
+        }
+        st->wp_bm = bm;
+        st->wp_bm_w = req_w;
+        st->wp_bm_h = req_h;
+    } else if (st->wp_bm_w != req_w || st->wp_bm_h != req_h) {
+        cp_signal_wp_ack(st, seq, 6U); /* Already allocated with different dim until reboot */
+        return;
+    }
+
+    uint8_t *pixels = cp_bm_lock_write(st->wp_bm);
+    if (!pixels) {
+        cp_signal_wp_ack(st, seq, 2U);
+        return;
+    }
+    int ok = jdec_decode_rgba8888(&st->jdec, st->wp_rx_buf, st->wp_total_len,
+                                  (uint32_t *)pixels, st->wp_bm_w, st->wp_bm_h);
+    cp_bm_unlock(st->wp_bm);
+    if (ok == 0) {
+        ui_mark_bitmap_dirty(st->wp_bm, "WPLV");
+        void *bg = ui_find_widget(st, 10U); /* DrivingBg */
+        if (bg) {
+            ui_set_img(bg, "WPLV");
+            ui_inval(bg);
+        }
+        st->wp_active = 1U;
+        cp_signal_wp_ack(st, seq, 0U);
+    } else {
+        cp_signal_wp_ack(st, seq, 4U);
+    }
+}
+
+static void ui_process_wp_clear(cp_state_t *st) {
+    uint16_t seq = st->wp_cur_seq;
+    uint32_t th = cp_load_acq(&st->wp_clear_theme);
+    void *bg = ui_find_widget(st, 10U); /* DrivingBg */
+    if (bg) {
+        ui_set_img(bg, (th == 1U) ? "Bg_1" : "Bg_2");
+        ui_inval(bg);
+    }
+    st->wp_active = 0U;
+    cp_signal_wp_ack(st, seq, 5U);
+}
+
+/* =====================================================================
  * AWTK Main-Thread Tick (Hook #3 @ 0x201B34A8 -> runs ~60 Hz on GUI thread!)
  * ===================================================================== */
 void cp_ui_tick(void) {
@@ -1052,6 +1151,18 @@ void cp_ui_tick(void) {
             cp_album_slot_t *aslot = st->album_slot[at & 1U];
             if (aslot) ui_process_album_art(st, aslot->data, aslot->len);
             cp_store_rel(&st->album_tail, ah);
+        }
+    }
+
+    /* 3b. Consume pending live uploaded wallpaper commit/clear (subtype 26) */
+    {
+        uint32_t wpc = cp_load_acq(&st->wp_cmd_pending);
+        if (wpc == 1U) {
+            ui_process_wp_commit(st);
+            cp_store_rel(&st->wp_cmd_pending, 0U);
+        } else if (wpc == 2U) {
+            ui_process_wp_clear(st);
+            cp_store_rel(&st->wp_cmd_pending, 0U);
         }
     }
 
@@ -1354,6 +1465,82 @@ static void cp_parse_tcp_frames(cp_state_t *st) {
                     cp_store_rel(&st->album_head, ah + 1U);
                 }
             }
+        } else if (sub == 26U && plen >= 1U) {
+            uint8_t op = payload[0U];
+            if (op == 0U && plen >= 15U) {
+                uint16_t seq = rd_le16(payload + 1U);
+                uint16_t w = rd_le16(payload + 3U);
+                uint16_t h = rd_le16(payload + 5U);
+                uint32_t total = rd_le32(payload + 7U);
+                uint32_t crc = rd_le32(payload + 11U);
+                if (cp_load_acq(&st->wp_cmd_pending) != 0U) {
+                    st->wp_rev_ack_word = ((uint32_t)seq << 16) | 3U;
+                    st->wp_rev_ack_pending = 1U;
+                } else if (((w != 1280U || h != 480U) && (w != 640U || h != 240U))
+                           || total < 128U || total > CP_WP_MAX_BYTES) {
+                    st->wp_receiving = 0U;
+                    st->wp_rev_ack_word = ((uint32_t)seq << 16) | 1U;
+                    st->wp_rev_ack_pending = 1U;
+                } else {
+                    if (!st->wp_rx_buf) {
+#ifdef HOST_TEST
+                        st->wp_rx_buf = (uint8_t *)host_malloc(CP_WP_MAX_BYTES);
+#else
+                        st->wp_rx_buf = (uint8_t *)OEM_PVMALLOC(CP_WP_MAX_BYTES);
+#endif
+                    }
+                    if (!st->wp_rx_buf) {
+                        st->wp_receiving = 0U;
+                        st->wp_rev_ack_word = ((uint32_t)seq << 16) | 2U;
+                        st->wp_rev_ack_pending = 1U;
+                    } else {
+                        st->wp_cur_seq = seq;
+                        st->wp_req_w = w;
+                        st->wp_req_h = h;
+                        st->wp_total_len = total;
+                        st->wp_crc32 = crc;
+                        st->wp_rx_got = 0U;
+                        st->wp_receiving = 1U;
+                    }
+                }
+            } else if (op == 1U && plen >= 6U) {
+                uint32_t off = rd_le32(payload + 1U);
+                uint32_t dlen = plen - 5U;
+                if (st->wp_receiving && st->wp_rx_buf && cp_load_acq(&st->wp_cmd_pending) == 0U
+                        && off == st->wp_rx_got && dlen <= (st->wp_total_len - off)) {
+                    cp_memcpy(st->wp_rx_buf + off, payload + 5U, dlen);
+                    st->wp_rx_got += dlen;
+                } else {
+                    st->wp_receiving = 0U;
+                }
+            } else if (op == 2U) {
+                if (cp_load_acq(&st->wp_cmd_pending) != 0U) {
+                    st->wp_receiving = 0U;
+                    st->wp_rev_ack_word = ((uint32_t)st->wp_cur_seq << 16) | 3U;
+                    st->wp_rev_ack_pending = 1U;
+                } else if (st->wp_receiving && st->wp_rx_buf
+                           && st->wp_rx_got == st->wp_total_len
+                           && cp_crc32(st->wp_rx_buf, st->wp_total_len) == st->wp_crc32) {
+                    st->wp_receiving = 0U;
+                    cp_store_rel(&st->wp_cmd_pending, 1U);
+                } else {
+                    st->wp_receiving = 0U;
+                    st->wp_rev_ack_word = ((uint32_t)st->wp_cur_seq << 16) | 1U;
+                    st->wp_rev_ack_pending = 1U;
+                }
+            } else if (op == 3U && plen >= 4U) {
+                uint16_t seq = rd_le16(payload + 1U);
+                uint8_t th = payload[3U];
+                if (cp_load_acq(&st->wp_cmd_pending) != 0U) {
+                    st->wp_rev_ack_word = ((uint32_t)seq << 16) | 3U;
+                    st->wp_rev_ack_pending = 1U;
+                } else {
+                    st->wp_receiving = 0U;
+                    st->wp_cur_seq = seq;
+                    cp_store_rel(&st->wp_clear_theme, (th == 1U) ? 1U : 2U);
+                    cp_store_rel(&st->wp_cmd_pending, 2U);
+                }
+            }
         } else if (plen <= 2048U) {
             spsc_push(&st->ctrl_q, (uint8_t)sub, payload, (uint16_t)plen);
         }
@@ -1503,6 +1690,32 @@ static void cp_rev_task(void *param) {
             cp_store_rel(&st->vid_ack_pending, 0U);
             cp_mkframe24(st->vid_ack_frame, 24U, vaw);
             if (OEM_FRT_SEND(st->tcp_sock, st->vid_ack_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                continue;
+            }
+        }
+
+        /* Flush pending Live Wallpaper ACK (subtype 26) back to head unit */
+        if (cp_load_acq(&st->wp_ack_pending)) {
+            uint32_t waw = cp_load_acq(&st->wp_ack_word);
+            cp_store_rel(&st->wp_ack_pending, 0U);
+            cp_mkframe24(st->wp_ack_frame, 26U, waw);
+            if (OEM_FRT_SEND(st->tcp_sock, st->wp_ack_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                continue;
+            }
+        }
+        if (st->wp_rev_ack_pending) {
+            uint32_t waw = st->wp_rev_ack_word;
+            st->wp_rev_ack_pending = 0U;
+            cp_mkframe24(st->wp_ack_frame, 26U, waw);
+            if (OEM_FRT_SEND(st->tcp_sock, st->wp_ack_frame, 24U, 0U) < 1) {
                 OEM_FRT_CLOSE(st->tcp_sock);
                 st->tcp_sock = (void *)0;
                 st->tcp_rx_fill = 0;

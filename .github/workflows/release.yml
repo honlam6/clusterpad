@@ -114,6 +114,9 @@ jobs:
           [ -f firmware/udisk_packages/udisk_rollback_V1.13.zip ] && cp firmware/udisk_packages/udisk_rollback_V1.13.zip "dist/udisk_rollback_V1.13.zip"
           if [ -d firmware/udisk_packages/custom/update ]; then
             cp firmware/cluster_ICsystem_final.zip firmware/udisk_packages/custom/update/instrument.zip
+            CPVER="cp${TAG#v}"; CPVER="${CPVER//./}"
+            printf 'SW:V1.13-%s\n' "$CPVER" > firmware/udisk_packages/custom/update/instrument_versions.txt
+            python3 -c "import json,pathlib; p=pathlib.Path('firmware/udisk_packages/custom/update/update_config.txt'); d=json.loads(p.read_text()); d['ecus'][0]['targetVersion']='V1.13-$CPVER'; p.write_text(json.dumps(d,indent=2)+'\n')"
             MD5="$(md5sum firmware/cluster_ICsystem_final.zip | awk '{print toupper($1)}')"
             printf '%s\n' "$MD5" > firmware/udisk_packages/custom/update/md5.txt
             printf '%s  instrument.zip\n' "$MD5" > firmware/udisk_packages/custom/update/instrument.zip.md5

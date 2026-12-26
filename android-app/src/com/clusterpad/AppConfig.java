@@ -11,9 +11,9 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "3.8";
-    public static final int APP_VERSION_CODE = 38;
-    public static final String BUNDLED_FW_VERSION = "3.7";
+    public static final String APP_VERSION = "3.9";
+    public static final int APP_VERSION_CODE = 39;
+    public static final String BUNDLED_FW_VERSION = "3.9";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
     public static final String DEFAULT_GITHUB_REPO = "honlam6/e260s-clusterpad";
@@ -51,7 +51,7 @@ public final class AppConfig {
             + "   • update/update_config.txt\n"
             + "④ 车辆驻车挂 P 档、保持供电稳定，将 U 盘插入车机 USB 数据口。\n"
             + "⑤ 进入车机工程模式 / 离线升级界面触发仪表升级，等待进度完成并自动重启即可恢复原厂。\n\n"
-            + "💡 提示：自定义壁纸/图标/车模不会实时下发，必须重新打包刷写才生效；如需只改歌词/投屏/日夜同步，可在「③ 刷写仪表」把壁纸/图标/车模选为「原厂」。";
+            + "💡 提示：v3.9+ 固件支持上传壁纸后实时热推预览（仅内存生效，断电重启需重连恢复）；满意后请务必在「③ 刷写仪表」重新打包刷写固定。图标/车模始终需刷写生效。";
 
     private AppConfig() {}
 
