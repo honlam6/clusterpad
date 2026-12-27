@@ -349,10 +349,65 @@ public final class StreamingController {
         return new float[]{optRx, optRy, optRw, optRh};
     }
 
+    public static boolean isFullRegion(float rx, float ry, float rw, float rh) {
+        return rx <= 0.005f && ry <= 0.005f && rw >= 0.99f && rh >= 0.99f;
+    }
+
+    public static boolean hasCustomRegion(Context ctx) {
+        reloadOptions(ctx);
+        return !isFullRegion(optRx, optRy, optRw, optRh);
+    }
+
+    /** Preset normalized crop regions for head-unit split-screen layouts (pure-Java, host-testable). */
+    public static float[] presetRegionForName(String name) {
+        if ("split_map".equals(name)) return new float[]{0.00f, 0.09f, 0.68f, 0.72f};
+        if ("left67".equals(name)) return new float[]{0f, 0f, 0.67f, 1f};
+        if ("right33".equals(name)) return new float[]{0.67f, 0f, 0.33f, 1f};
+        return new float[]{0f, 0f, 1f, 1f};
+    }
+
+    /**
+     * Choose MediaProjection ImageReader size:
+     * - Full screen: GPU-scaled directly to stream resolution (640x352 / 480x320) for max FPS.
+     * - Partial crop (e.g. split-screen map): keep crisp native size (capped at 1280x720) so cropping
+     *   a sub-region never upscales blurry pixels.
+     */
+    public static int[] computeProjectionSize(int realW, int realH, int outW, int outH, boolean hasCrop) {
+        if (!hasCrop || realW <= 0 || realH <= 0) {
+            return new int[]{Math.max(320, outW), Math.max(200, outH)};
+        }
+        int maxW = 1280, maxH = 720;
+        float scale = Math.min(1f, Math.min(maxW / (float) realW, maxH / (float) realH));
+        int w = Math.max(outW, (Math.round(realW * scale) + 1) & ~1);
+        int h = Math.max(outH, (Math.round(realH * scale) + 1) & ~1);
+        return new int[]{w, h};
+    }
+
+    /** Resize PiP rectangle around its center to match the cropped region's aspect ratio within safe bounds. */
+    public static int[] pipRectMatchingAspect(int curX, int curY, int curW, int curH, float srcAspect) {
+        float asp = PixelOps.clampf(srcAspect, 0.6f, 3.0f);
+        int cx = curX + curW / 2;
+        int cy = curY + curH / 2;
+        int w = PixelOps.clamp(curW, 220, 960);
+        int h = Math.round(w / asp);
+        if (h > 440) { h = 440; w = Math.round(h * asp); }
+        if (h < 140) { h = 140; w = Math.round(h * asp); }
+        w = PixelOps.clamp(w, 220, 960);
+        h = PixelOps.clamp(h, 140, 440);
+        int x = PixelOps.clamp(cx - w / 2, 0, Math.max(0, 1280 - w));
+        int y = PixelOps.clamp(cy - h / 2, 0, Math.max(0, 480 - h));
+        return new int[]{x, y, w, h};
+    }
+
     public static String regionLabel(Context ctx) {
         reloadOptions(ctx);
-        if (optRx <= 0.005f && optRy <= 0.005f && optRw >= 0.99f && optRh >= 0.99f) return "整屏";
+        if (isFullRegion(optRx, optRy, optRw, optRh)) return "整屏";
+        if (optRx <= 0.02f && Math.abs(optRy - 0.09f) <= 0.03f
+                && Math.abs(optRw - 0.68f) <= 0.04f && Math.abs(optRh - 0.72f) <= 0.04f) {
+            return "LingOS分屏地图";
+        }
         if (optRx <= 0.005f && optRw >= 0.63f && optRw <= 0.70f && optRh >= 0.95f) return "左侧主窗(地图区)";
+        if (optRx >= 0.64f && optRx <= 0.70f && optRw >= 0.30f && optRh >= 0.95f) return "右侧卡片区";
         return String.format(Locale.US, "%.0f%%,%.0f%% %.0f%%×%.0f%%",
                 optRx * 100, optRy * 100, optRw * 100, optRh * 100);
     }
@@ -550,8 +605,14 @@ public final class StreamingController {
         vc.start(targetPkg, w, h, 160, optFps);
     }
 
-    /** Fast foreground GPU-scaled MediaProjection capture (zero 12 MB screencap copies!). */
+    /** Fast foreground GPU-scaled MediaProjection capture (zero adbd screencap IPC!). */
     public static synchronized void startMediaProjection(Context ctx, int resultCode, Intent data, Stats cb) {
+        boolean shouldLaunch = ctx != null && !hasCustomRegion(ctx) && !targetAppPackage(ctx).isEmpty();
+        startMediaProjection(ctx, resultCode, data, shouldLaunch, cb);
+    }
+
+    public static synchronized void startMediaProjection(Context ctx, int resultCode, Intent data,
+                                                         boolean launchTarget, Stats cb) {
         if (ctx == null || data == null) return;
         String fwErr = checkFirmwareSafety();
         if (fwErr != null) {
@@ -580,8 +641,13 @@ public final class StreamingController {
             }
             mediaProjection = proj;
             ReverseChannel rev = ReverseChannel.get();
-            int w = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
-            int h = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+            int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+            int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+            boolean hasCrop = !isFullRegion(optRx, optRy, optRw, optRh);
+            int[] real = realSize(app);
+            int[] capSize = computeProjectionSize(real[0], real[1], outW, outH, hasCrop);
+            int w = capSize[0];
+            int h = capSize[1];
             HandlerThread ht = new HandlerThread("mp-cast-reader");
             ht.start();
             mpThread = ht;
@@ -608,9 +674,13 @@ public final class StreamingController {
             }, hd);
             mpDisplay = proj.createVirtualDisplay("ClusterPadMP", w, h, 160,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir.getSurface(), null, hd);
-            AppLog.log(app, "MIRROR", "MediaProjection 高速录屏已启动 " + w + "x" + h + " targetFps=" + optFps);
-            report(0, 0, 0, "高速录屏已开启 " + w + "×" + h);
-            new Thread(() -> launchTargetAppIfSelected(ctx), "clusterpad-launch-mp").start();
+            AppLog.log(app, "MIRROR", "MediaProjection 高速录屏已启动 capture=" + w + "x" + h
+                    + " out=" + outW + "x" + outH + " crop=" + (hasCrop ? regionLabel(app) : "full")
+                    + " launchTarget=" + launchTarget + " targetFps=" + optFps);
+            report(0, 0, 0, "高速录屏 " + w + "×" + h + (hasCrop ? " · 局部裁剪" : ""));
+            if (launchTarget && !hasCrop) {
+                new Thread(() -> launchTargetAppIfSelected(app), "clusterpad-launch-mp").start();
+            }
         } catch (Throwable t) {
             AppLog.log(app, "MIRROR", "MediaProjection 启动失败: " + t.getMessage());
             report(0, 0, 0, "录屏启动失败，回退 ADB 截图");
@@ -899,8 +969,18 @@ public final class StreamingController {
         sb.append("壁纸热推状态: ").append(LiveWallpaperPusher.statusSummary()).append("\n");
         sb.append("当前投屏选项: engine=").append(castEngine(ctx))
                 .append(" target=").append(targetAppPackage(ctx))
+                .append(" region=").append(regionLabel(ctx))
                 .append(" fps=").append(fps(ctx)).append(" pip=").append(pipModeEnabled(ctx)).append("\n");
+        sb.append("悬浮框选权限: ").append(RegionOverlayService.canDraw(ctx) ? "已授权" : "未授权").append("\n");
         sb.append("高德离屏服务: ").append(AmapMapSurfaceClient.probeAvailability(ctx)).append("\n");
+        try {
+            String psSvcs = LocalAdb.shell(ctx, "dumpsys package com.sgmw.psmap 2>/dev/null | grep -iE 'widget|surface|mirror|similar|cast|aidl' | head -n 12");
+            sb.append("SGMW导航(psmap)服务探测: ")
+                    .append(psSvcs == null || psSvcs.trim().isEmpty() ? "(无匹配/不可读)" : psSvcs.trim().replace('\n', ' '))
+                    .append("\n");
+        } catch (Throwable t) {
+            sb.append("SGMW导航(psmap)服务探测 err=").append(t.getMessage()).append("\n");
+        }
         sb.append("多屏/虚拟副屏: ").append(VirtualDisplayCast.probeCapabilities(ctx)).append("\n");
         try {
             String wm = LocalAdb.shell(ctx, "wm size; wm density");

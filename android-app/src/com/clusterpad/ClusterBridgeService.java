@@ -77,6 +77,7 @@ public class ClusterBridgeService extends Service {
                 ThemeState.apply(sender, t);
                 syncDate(sender, true);
                 NavNotificationService.onThemeChanged(ClusterBridgeService.this);
+                LiveWallpaperPusher.pushCurrentThemeAsync(ClusterBridgeService.this, false);
                 AppLog.log(ClusterBridgeService.this, "BRIDGE",
                         "跟随车机日夜切换 -> " + ("day".equals(t) ? "白天(黑字)" : "夜间(白字)"));
             });
@@ -106,6 +107,9 @@ public class ClusterBridgeService extends Service {
             sender.sendAllForce(UiStyle.lyricStyleFrames(this));
             sender.sendAllForce(UiStyle.navStyleFrames(this));
             NavNotificationService.replayMediaMeta(this);
+            if (ReverseChannel.get().supportsLiveWallpaper()) {
+                LiveWallpaperPusher.pushIfCustomExistsAsync(this);
+            }
             // Replay last nav card / lyric text + visibility as well (not just styles).
             sender.invalidateCache();
             AppLog.log(this, "BRIDGE", "全量重放完成 (" + reason + ", theme=" + theme + ", geo=" + customGeo.size() + ")");

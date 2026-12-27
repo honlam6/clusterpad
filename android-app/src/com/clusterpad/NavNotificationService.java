@@ -269,6 +269,26 @@ public class NavNotificationService extends NotificationListenerService {
                 || low.contains("douyin") || low.contains("browser") || low.contains("player.tv");
     }
 
+    /**
+     * Detect short-video / podcast titles relayed over Bluetooth AVRCP through com.sgmw.lingos.music
+     * so we don't waste HTTP requests looking up music lyrics for Douyin/Bilibili clips.
+     */
+    static boolean looksLikeNonMusicTitle(String title, String artist) {
+        if (title == null) return false;
+        String t = title.trim();
+        if (t.isEmpty()) return false;
+        int hashes = 0;
+        for (int i = 0; i < t.length(); i++) {
+            if (t.charAt(i) == '#') hashes++;
+        }
+        if (hashes >= 2) return true;
+        if (hashes == 1 && t.length() >= 14) return true;
+        if (t.length() >= 28 && (t.contains("，") || t.contains("。") || t.contains("？") || t.contains("?"))) {
+            return true;
+        }
+        return t.contains("？") && t.length() >= 14 && (t.contains("“") || t.contains("”") || t.contains("哪些") || t.contains("为什么") || t.contains("如何"));
+    }
+
     private static int mediaPriority(String pkg) {
         if (pkg == null) return 0;
         if ("com.sgmw.lingos.music".equals(pkg)) return 3;
@@ -707,8 +727,12 @@ public class NavNotificationService extends NotificationListenerService {
         if (t.isEmpty()) return;
         long dur = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
 
-        boolean video = isVideoPackage(pkg);
+        boolean video = isVideoPackage(pkg) || looksLikeNonMusicTitle(t, a);
         isVideoMode = video;
+
+        if (!video && a.isEmpty() && isCreditLine(t)) {
+            return; // Skip standalone songwriter credit frames relayed over BT AVRCP
+        }
 
         String song, singer;
         boolean slash = !video && a.contains("/");

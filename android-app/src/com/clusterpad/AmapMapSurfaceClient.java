@@ -172,30 +172,30 @@ public final class AmapMapSurfaceClient {
                 cb.onUnavailable("高德未暴露离屏服务 (bindService=false)");
                 return;
             }
-            // Retry legacy type=1 after 4.0s if no frame arrives, then fail cleanly after 3.5s more
+            // Retry legacy type=1 after 2.5s if no frame arrives, then fail cleanly after 2.0s more
             main.postDelayed(() -> {
                 if (stopped || gotFirstFrame) return;
                 IBinder r = remote;
                 if (r != null && activeType == TYPE_3X2_DYNAMIC) {
                     activeType = TYPE_3X2_LEGACY;
-                    AppLog.log(app, "MAPSURF", "4s 未出帧，重试 legacy type=" + TYPE_3X2_LEGACY);
+                    AppLog.log(app, "MAPSURF", "2.5s 未出帧，重试 legacy type=" + TYPE_3X2_LEGACY);
                     new Thread(() -> {
                         callSurfaceTx(r, TX_REMOVED_SURFACE, TYPE_3X2_DYNAMIC);
                         callSurfaceTx(r, TX_ADD_SURFACE, TYPE_3X2_LEGACY);
                     }, "amap-map-retry").start();
                     main.postDelayed(() -> {
                         if (!stopped && !gotFirstFrame) {
-                            AppLog.log(app, "MAPSURF", "7.5s 仍未出帧，放弃高德离屏并回退");
+                            AppLog.log(app, "MAPSURF", "4.5s 仍未出帧，放弃高德离屏并回退");
                             stop();
-                            cb.onUnavailable("高德离屏地图未出帧（可能需先打开高德初始化或版本不兼容）");
+                            cb.onUnavailable("高德离屏地图未出帧（若 isMapRunning=0 请先打开高德；或改用录屏高速+桌面框选区域）");
                         }
-                    }, 3500);
+                    }, 2000);
                 } else if (r == null) {
-                    AppLog.log(app, "MAPSURF", "4s 未连接 onServiceConnected，放弃高德离屏");
+                    AppLog.log(app, "MAPSURF", "2.5s 未连接 onServiceConnected，放弃高德离屏");
                     stop();
                     cb.onUnavailable("高德离屏服务连接超时");
                 }
-            }, 4000);
+            }, 2500);
         } catch (Throwable t) {
             AppLog.log(app, "MAPSURF", "初始化异常: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             stop();
@@ -206,19 +206,24 @@ public final class AmapMapSurfaceClient {
     private void attachSurface(IBinder svc) {
         if (stopped || svc == null || surface == null) return;
         // Probe isMapRunning (tx=3)
+        int mapRunning = -1;
         Parcel d0 = Parcel.obtain();
         Parcel r0 = Parcel.obtain();
         try {
             d0.writeInterfaceToken(DESC_SVC);
             boolean ok = svc.transact(TX_IS_MAP_RUNNING, d0, r0, 0);
             r0.readException();
-            int run = r0.dataAvail() >= 4 ? r0.readInt() : -1;
-            AppLog.log(app, "MAPSURF", "tx isMapRunning ok=" + ok + " val=" + run);
+            mapRunning = r0.dataAvail() >= 4 ? r0.readInt() : -1;
+            AppLog.log(app, "MAPSURF", "tx isMapRunning ok=" + ok + " val=" + mapRunning);
         } catch (Throwable t) {
             AppLog.log(app, "MAPSURF", "tx isMapRunning 忽略: " + t.getMessage());
         } finally {
             try { d0.recycle(); } catch (Throwable ignored) {}
             try { r0.recycle(); } catch (Throwable ignored) {}
+        }
+
+        if (mapRunning == 0) {
+            cb.onStatus("检测到高德引擎未在运行(isMapRunning=0)，尝试激活离屏输出…");
         }
 
         // Register state provider (optional)

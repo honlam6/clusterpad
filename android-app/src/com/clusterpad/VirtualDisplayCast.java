@@ -119,15 +119,18 @@ public final class VirtualDisplayCast {
                 try {
                     img = r.acquireLatestImage();
                     if (img == null) return;
-                    if (!gotFirstFrame) {
-                        gotFirstFrame = true;
-                        AppLog.log(app, "VDISP", "收到虚拟副屏首帧! id=" + displayId
-                                + " " + img.getWidth() + "x" + img.getHeight()
-                                + " 耗时=" + (now - startAt) + "ms");
-                    }
                     if (now >= nextFrameAt) {
                         nextFrameAt = now + minGapMs;
                         frameCount++;
+                        if (!gotFirstFrame && frameCount == 1) {
+                            AppLog.log(app, "VDISP", "收到初始帧(1) id=" + displayId
+                                    + " " + img.getWidth() + "x" + img.getHeight()
+                                    + " 耗时=" + (now - startAt) + "ms（等待第2帧确认未冻结）");
+                        } else if (!gotFirstFrame && frameCount >= 2) {
+                            gotFirstFrame = true;
+                            AppLog.log(app, "VDISP", "确认虚拟副屏持续出帧! id=" + displayId
+                                    + " frame=" + frameCount + " 耗时=" + (now - startAt) + "ms");
+                        }
                         cb.onFrame(img);
                     }
                 } catch (Throwable t) {
@@ -160,14 +163,16 @@ public final class VirtualDisplayCast {
 
             new Thread(() -> launchOnVirtualDisplay(targetPkg, displayId), "vdisp-launch").start();
 
-            // Timeout if ROM blocks launching third-party activity onto virtual display
+            // Require sustained frames (>=2): on spm8666p2_64_mce Android 9, am start --display may
+            // silently ignore --display and leave VirtualDisplay frozen at 1 initial blank frame.
             readerHandler.postDelayed(() -> {
                 if (!stopped && !gotFirstFrame) {
-                    AppLog.log(app, "VDISP", "5s 内虚拟副屏 #" + displayId + " 无帧输出，可能车机 ROM 禁用多屏投放");
+                    AppLog.log(app, "VDISP", "3.5s 内虚拟副屏 #" + displayId + " 仅采集 " + frameCount
+                            + " 帧（车机 ROM 可能不支持副屏启动，放弃并回退）");
                     stop();
-                    cb.onUnavailable("虚拟副屏未出帧（车机 Android 9 可能禁用第三方 App 副屏运行）");
+                    cb.onUnavailable("虚拟副屏未持续出帧（仅 " + frameCount + " 帧，此车机 ROM 不支持后台副屏投屏）");
                 }
-            }, 5000);
+            }, 3500);
         } catch (Throwable t) {
             AppLog.log(app, "VDISP", "创建虚拟副屏失败: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             stop();
@@ -177,6 +182,19 @@ public final class VirtualDisplayCast {
 
     private void launchOnVirtualDisplay(String pkg, int dId) {
         if (stopped) return;
+        String amHelp = LocalAdb.shell(app, "am start --help 2>&1 | grep -i display || echo NO_DISPLAY_FLAG");
+        if (amHelp != null && amHelp.contains("NO_DISPLAY_FLAG")) {
+            AppLog.log(app, "VDISP", "检测到当前车机 am start 不支持 --display 参数，立即回退避免白等");
+            if (readerHandler != null) {
+                readerHandler.post(() -> {
+                    if (!stopped) {
+                        stop();
+                        cb.onUnavailable("车机 ROM 不支持 am start --display 后台副屏");
+                    }
+                });
+            }
+            return;
+        }
         String component = "";
         try {
             Intent launch = app.getPackageManager().getLaunchIntentForPackage(pkg);
@@ -192,7 +210,6 @@ public final class VirtualDisplayCast {
         AppLog.log(app, "VDISP", "ADB cmd=[" + cmd + "] => " + clean(res));
         if (res == null || res.contains("Error") || res.contains("Exception") || res.contains("Unknown option")
                 || res.contains("not allowed")) {
-            // Try fallback query via `dumpsys activity top` / `pm`
             String dump = LocalAdb.shell(app, "dumpsys display | grep -A 5 'ClusterPadBG' || echo NONE");
             AppLog.log(app, "VDISP", "displays check: " + clean(dump));
         }

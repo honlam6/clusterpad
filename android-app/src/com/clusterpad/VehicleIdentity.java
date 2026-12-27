@@ -171,6 +171,14 @@ public final class VehicleIdentity {
             if (sawAnyHv && !sawMatchHv) {
                 // mismatch already populated above
             }
+            // Real-car E260S cmd 112 example: "p 26131554 8450555 E260SP600HA0140007"
+            java.util.regex.Matcher cm = java.util.regex.Pattern.compile("([EFN]\\d{3}[A-Z]?|CN\\d{3}[A-Z]?)").matcher(c112);
+            while (cm.find()) {
+                String code = cm.group(1);
+                if (!code.equals("E260S") && !code.startsWith("E260")) {
+                    mismatch.add("仪表 112 包含其他车型代码=" + code + "（基准为 E260S）");
+                }
+            }
         } else {
             unknown.add("尚未读取到仪表 112 原始版本响应");
         }
@@ -194,6 +202,9 @@ public final class VehicleIdentity {
             r.reasons.addAll(unknown);
             return r;
         }
-        return new MatchResult(Severity.MATCH, "与基准车型/硬件标识一致 (" + EXPECTED_HWID + ")");
+        String matchedTag = c112.contains("E260S") && !c112.contains(EXPECTED_HWID)
+                ? "E260S / " + EXPECTED_HWID
+                : EXPECTED_HWID;
+        return new MatchResult(Severity.MATCH, "与基准车型/硬件标识一致 (" + matchedTag + ")");
     }
 }

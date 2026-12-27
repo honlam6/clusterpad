@@ -583,6 +583,43 @@ public class TestSecurityAndProtocol {
         check(StreamingController.ENGINES.length == 5
                 && "高德离屏(后台)".equals(StreamingController.engineLabel(StreamingController.ENGINE_AMAP_SURFACE)),
                 "StreamingController engine labels");
-        System.out.println("[PASS] v3.8/v3.9 helpers (VehicleIdentity, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26, AssetSpec)");
+
+        // v3.10 real-car cmd 112 E260S match + mismatch detection
+        VehicleIdentity.MatchResult mrReal = VehicleIdentity.evaluateModelMatch(
+                "spm8666p2_64_mce", "spm8666p2_64_mce", "p 26131554 8450555 E260SP600HA0140007", "HV10260P");
+        check(mrReal.severity == VehicleIdentity.Severity.MATCH,
+                "real-car E260S cmd112 must be MATCH, got " + mrReal.severity + " " + mrReal.summary);
+        VehicleIdentity.MatchResult mrOther112 = VehicleIdentity.evaluateModelMatch(
+                "spm8666p2_64_mce", "spm8666p2_64_mce", "p 1234 F510CP100HA0140001", "HV10260P");
+        check(mrOther112.severity == VehicleIdentity.Severity.MISMATCH,
+                "other model code in cmd112 must be MISMATCH");
+
+        // v3.10 split-screen region, sharp MediaProjection sizing, and PiP aspect matching
+        check(StreamingController.isFullRegion(0f, 0f, 1f, 1f), "full region");
+        float[] split = StreamingController.presetRegionForName("split_map");
+        check(!StreamingController.isFullRegion(split[0], split[1], split[2], split[3]), "split_map is partial");
+        int[] fullCap = StreamingController.computeProjectionSize(1280, 720, 640, 352, false);
+        check(fullCap[0] == 640 && fullCap[1] == 352, "full screen uses fast 640x352");
+        int[] cropCap = StreamingController.computeProjectionSize(1280, 720, 640, 352, true);
+        check(cropCap[0] == 1280 && cropCap[1] == 720, "cropped region keeps native 1280x720 sharpness");
+        int[] bigCrop = StreamingController.computeProjectionSize(2325, 1280, 640, 352, true);
+        check(bigCrop[0] <= 1280 && bigCrop[1] <= 720 && bigCrop[0] >= 640, "oversized screen caps cleanly");
+        int[] fitted = StreamingController.pipRectMatchingAspect(368, 108, 544, 300, 1.68f);
+        check(fitted[0] >= 0 && fitted[1] >= 0 && fitted[0] + fitted[2] <= 1280 && fitted[1] + fitted[3] <= 480,
+                "pipRectMatchingAspect bounds");
+        check(Math.abs((fitted[2] / (float) fitted[3]) - 1.68f) < 0.05f, "pipRectMatchingAspect ratio");
+
+        // v3.10 BT AVRCP non-music video/podcast filter
+        check(NavNotificationService.looksLikeNonMusicTitle("每天过着神仙般的日子 #猫咪日常 #萌宠", "三十是只猫"),
+                "douyin hashtags filtered");
+        check(NavNotificationService.looksLikeNonMusicTitle("除了“造假”，拍美食还有哪些门道？", "影视飓风"),
+                "bilibili question title filtered");
+        check(NavNotificationService.looksLikeNonMusicTitle("完全沉浸的双周会，马斯克的独特管理手段 杨硕回忆，在 Optimus，马斯克每两周和团队开一次两小时的会，正式员工和实习生都能上台给他汇报。", "晚点聊"),
+                "podcast long title filtered");
+        check(!NavNotificationService.looksLikeNonMusicTitle("When I Was Your Man", "Bruno Mars"),
+                "normal English song NOT filtered");
+        check(!NavNotificationService.looksLikeNonMusicTitle("可惜我是水瓶座", "杨千嬅"),
+                "normal Chinese song NOT filtered");
+        System.out.println("[PASS] v3.8/v3.9/v3.10 helpers (VehicleIdentity E260S, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26, AssetSpec, split-map projection, AVRCP filter)");
     }
 }

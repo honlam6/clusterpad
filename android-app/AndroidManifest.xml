@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.clusterpad"
-    android:versionCode="39"
-    android:versionName="3.9">
+    android:versionCode="40"
+    android:versionName="3.10">
     <permission
         android:name="com.clusterpad.permission.NAVI_BRIDGE"
         android:protectionLevel="signature" />
@@ -17,6 +17,7 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.car.permission.CAR_INFO" />
     <uses-permission android:name="android.car.permission.CAR_POWERTRAIN" />
     <uses-permission android:name="android.car.permission.CAR_SPEED" />
@@ -51,6 +52,8 @@
             </intent-filter>
         </service>
         <service android:name=".UpgradeService"
+            android:exported="false" />
+        <service android:name=".RegionOverlayService"
             android:exported="false" />
         <!-- OEM protected nav broadcasts only (custom bridge actions require signature permission) -->
         <receiver android:name=".AmapNavReceiver"

@@ -559,15 +559,18 @@ public final class LanLogServer {
                 String newPkg = j.optString("targetPkg", "");
                 String newLbl = j.optString("targetLabel", "当前车机屏幕");
                 StreamingController.setTargetApp(ctx, newPkg, newLbl);
-                if (StreamingController.isRunning() && !newPkg.isEmpty()) {
+                if (StreamingController.isRunning() && !newPkg.isEmpty() && !StreamingController.hasCustomRegion(ctx)) {
                     new Thread(() -> StreamingController.launchTargetAppIfSelected(ctx), "lan-switch-cast").start();
                 }
             }
             if (j.has("regionPreset")) {
                 String rp = j.optString("regionPreset", "full");
-                if ("left67".equals(rp)) StreamingController.setRegion(ctx, 0f, 0f, 0.67f, 1f);
-                else if ("right33".equals(rp)) StreamingController.setRegion(ctx, 0.67f, 0f, 0.33f, 1f);
-                else StreamingController.resetRegion(ctx);
+                if ("split_map".equals(rp) || "left67".equals(rp) || "right33".equals(rp)) {
+                    float[] pr = StreamingController.presetRegionForName(rp);
+                    StreamingController.setRegion(ctx, pr[0], pr[1], pr[2], pr[3]);
+                } else {
+                    StreamingController.resetRegion(ctx);
+                }
             }
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();

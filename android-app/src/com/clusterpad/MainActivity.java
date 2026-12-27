@@ -323,15 +323,67 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private boolean pendingCastNoLaunch = false;
+
+    private void requestMediaProjectionCast() {
+        try {
+            android.media.projection.MediaProjectionManager mpm =
+                    (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIAPROJ);
+            setStatus("请授权系统录屏（高速采集，分屏裁剪清晰不卡顿）…");
+        } catch (Throwable t) {
+            toast("系统录屏不可用，回退 ADB 截图");
+            if (pendingCastNoLaunch) {
+                StreamingController.startAdbNoLaunch(this,
+                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+            } else {
+                StreamingController.startAdb(this,
+                        (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
+            }
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        consumeAutoCastIntent(intent);
+    }
+
+    private void consumeAutoCastIntent(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(RegionOverlayService.EXTRA_AUTO_CAST_AFTER, false)) return;
+        intent.removeExtra(RegionOverlayService.EXTRA_AUTO_CAST_AFTER);
+        if (UpgradeService.isRunning()) {
+            toast("正在刷写固件，暂不可投屏");
+            return;
+        }
+        String fwErr = StreamingController.checkFirmwareSafety();
+        if (fwErr != null) {
+            toast(fwErr);
+            setStatus(fwErr);
+            return;
+        }
+        pendingCastNoLaunch = true;
+        ui.post(this::requestMediaProjectionCast);
+    }
+
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_MEDIAPROJ) {
+            boolean noLaunch = pendingCastNoLaunch;
+            pendingCastNoLaunch = false;
             if (resultCode == RESULT_OK && data != null) {
-                StreamingController.startMediaProjection(this, resultCode, data,
+                boolean hasCrop = StreamingController.hasCustomRegion(this);
+                boolean shouldLaunch = !noLaunch && !hasCrop && !StreamingController.targetAppPackage(this).isEmpty();
+                StreamingController.startMediaProjection(this, resultCode, data, shouldLaunch,
                         (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                setStatus("已启动 MediaProjection 高速录屏（640×352 硬件缩放）");
+                setStatus("已启动高速录屏" + (hasCrop ? "（局部高清裁剪：" + StreamingController.regionLabel(this) + "）" : "（640×352 硬件缩放）"));
+                if (noLaunch || hasCrop) {
+                    ui.postDelayed(() -> {
+                        try { moveTaskToBack(true); } catch (Throwable ignored) {}
+                    }, 180L);
+                }
             } else {
-                toast("已取消系统录屏授权（可切换「自动优选」或「ADB截图」）");
+                toast("已取消系统录屏授权（可再点「开启投屏」或切到「ADB截图」）");
             }
             updateMapUi();
         }
@@ -339,6 +391,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        consumeAutoCastIntent(getIntent());
         refreshBackupStatus();
         refreshPermBanner();
         updateMapUi();
@@ -602,7 +655,7 @@ public class MainActivity extends Activity {
         pvLp.setMargins(0, 0, 0, dp(6));
         left.addView(preview, pvLp);
 
-        left.addView(hint("提示：拖动日期/导航/歌词可调位置；画中画开启时可拖框体移动、拖右下角 ↘ 调大小。壁纸/图标/车模需刷写后生效。"));
+        left.addView(hint("提示：拖动日期/导航/歌词调位置；画中画可拖框体移动、右下角 ↘ 调大小。v3.9+ 上传壁纸支持实时热推（重连自动补推）；图标/车模需刷写生效。"));
 
         tvStatusBar = tv("就绪 · 实时联动已在后台运行", 12, 0xFF93AAC7, false);
         tvStatusBar.setSingleLine(true);
@@ -752,21 +805,18 @@ public class MainActivity extends Activity {
                     setStatus(fwErr);
                     return;
                 }
-                if (StreamingController.ENGINE_MEDIAPROJ.equals(StreamingController.castEngine(this))) {
-                    try {
-                        android.media.projection.MediaProjectionManager mpm =
-                                (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIAPROJ);
-                        setStatus("请授权系统录屏（高速 GPU 硬件缩放，零 12MB 拷贝）…");
-                    } catch (Throwable t) {
-                        toast("系统录屏不可用，回退 ADB 截图");
-                        StreamingController.startAdb(this,
-                                (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                    }
+                String eng = StreamingController.castEngine(this);
+                boolean hasCrop = StreamingController.hasCustomRegion(this);
+                String targetPkg = StreamingController.targetAppPackage(this);
+                boolean preferMp = StreamingController.ENGINE_MEDIAPROJ.equals(eng)
+                        || (StreamingController.ENGINE_AUTO.equals(eng) && (hasCrop || targetPkg.isEmpty()));
+                if (preferMp) {
+                    pendingCastNoLaunch = hasCrop || targetPkg.isEmpty();
+                    requestMediaProjectionCast();
                 } else {
                     StreamingController.startAdb(this,
                             (fps, sent, dropped, note) -> ui.post(() -> onMirrorStats(fps, sent, dropped, note)));
-                    setStatus("正在启动投屏（" + StreamingController.engineLabel(StreamingController.castEngine(this)) + "）…");
+                    setStatus("正在启动投屏（" + StreamingController.engineLabel(eng) + "）…");
                 }
             }
             updateMapUi();
@@ -804,8 +854,9 @@ public class MainActivity extends Activity {
             setStatus("画面比例：" + (isCover ? "完整画面（不变形）" : "居中裁满（不变形无黑边）"));
         });
         btnCropRegion = chipBtn("截屏区域：" + StreamingController.regionLabel(this), this::showCropRegionMenu);
-        addRow(rScreen, btnScaleMode, 0.46f);
-        addRow(rScreen, btnCropRegion, 0.54f);
+        addRow(rScreen, btnScaleMode, 0.34f);
+        addRow(rScreen, btnCropRegion, 0.38f);
+        addRow(rScreen, chipBtn("📐 去桌面框选", this::startDesktopRegionPicker), 0.28f);
         addGap(cNav, rScreen, 4);
 
         LinearLayout rPipBar = row();
@@ -1709,7 +1760,10 @@ public class MainActivity extends Activity {
             btnCropRegion.setText("截屏区：" + StreamingController.regionLabel(this));
         }
         if (tvMapStatus != null && !on) {
-            tvMapStatus.setText("实时投屏：未开启（640×352 高清无黑边 · 保持正确比例 · 低占用防卡顿）");
+            boolean hasCrop = StreamingController.hasCustomRegion(this);
+            tvMapStatus.setText(hasCrop
+                    ? ("实时投屏：未开启（已框选：" + StreamingController.regionLabel(this) + " · 开启后自动使用高速录屏）")
+                    : "实时投屏：未开启（推荐点「📐 去桌面框选」选取分屏地图，或直接高速录屏）");
         }
     }
 
@@ -1831,11 +1885,11 @@ public class MainActivity extends Activity {
             if (StreamingController.ENGINES[i].equals(cur)) { checked = i; break; }
         }
         String[] labels = {
-                "自动优选（高德→离屏，其他App→副屏，失败回退截图）",
-                "高德离屏(后台)：直连 AutoSimilarWidgetService（不抢前台）",
-                "虚拟副屏(后台)：实验 VirtualDisplay + am start --display",
-                "录屏高速(前台)：MediaProjection 640×352 硬件缩放（需授权）",
-                "ADB 截图(兜底)：优化版 screencap（兼容最广，会抓前台）"
+                "自动优选（有裁剪/当前屏幕→高速录屏，其余后台优先）",
+                "高德离屏(后台)：直连 AutoSimilarWidgetService（需高德已运行）",
+                "虚拟副屏(后台)：实验 VirtualDisplay（部分车机ROM不支持）",
+                "录屏高速(推荐分屏)：MediaProjection 局部清晰裁剪 / 640×352",
+                "ADB 截图(兜底)：优化版 screencap（~2-3fps，无需录屏弹窗）"
         };
         AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("选择投屏引擎模式（便于实车对比测速）")
@@ -1940,28 +1994,39 @@ public class MainActivity extends Activity {
 
     private void showCropRegionMenu() {
         String[] opts = {
-                "整屏画面（推荐 · 配合居中裁满不变形）",
-                "车机左侧主窗 / 地图区（左 67%）",
-                "车机右侧卡片区（右 33%）",
-                "自定义手动框选当前车机屏幕…"
+                "📐 去桌面/分屏地图实时框选（推荐 · 悬浮拖框）",
+                "LingOS 分屏地图（去顶栏/底栏/右侧卡）",
+                "⏱ 退回桌面 4 秒后自动截图框选（无悬浮窗兜底）",
+                "整屏画面（配合居中裁满不变形）",
+                "车机左侧主窗（左 67% 全高）",
+                "车机右侧卡片区（右 33% 全高）"
         };
         new AlertDialog.Builder(this)
-                .setTitle("选择截屏区域")
+                .setTitle("选择截屏投屏区域")
                 .setItems(opts, (d, which) -> {
                     if (which == 0) {
+                        startDesktopRegionPicker();
+                    } else if (which == 1) {
+                        float[] pr = StreamingController.presetRegionForName("split_map");
+                        StreamingController.setRegion(this, pr[0], pr[1], pr[2], pr[3]);
+                        updateMapUi();
+                        toast("已设为 LingOS 分屏地图区（建议再去桌面框选微调）");
+                    } else if (which == 2) {
+                        startDelayedDesktopCrop();
+                    } else if (which == 3) {
                         StreamingController.resetRegion(this);
                         updateMapUi();
                         toast("已设为整屏画面");
-                    } else if (which == 1) {
-                        StreamingController.setRegion(this, 0f, 0f, 0.67f, 1f);
+                    } else if (which == 4) {
+                        float[] pr = StreamingController.presetRegionForName("left67");
+                        StreamingController.setRegion(this, pr[0], pr[1], pr[2], pr[3]);
                         updateMapUi();
                         toast("已设为左侧地图主窗 (67%)");
-                    } else if (which == 2) {
-                        StreamingController.setRegion(this, 0.67f, 0f, 0.33f, 1f);
+                    } else {
+                        float[] pr = StreamingController.presetRegionForName("right33");
+                        StreamingController.setRegion(this, pr[0], pr[1], pr[2], pr[3]);
                         updateMapUi();
                         toast("已设为右侧卡片区 (33%)");
-                    } else {
-                        pickMirrorRegion();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -2626,6 +2691,65 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void startDesktopRegionPicker() {
+        if (RegionOverlayService.canDraw(this)) {
+            RegionOverlayService.start(this, false);
+            toast("已开启悬浮框选胶囊：切到地图后点「📐 开始框选」");
+            moveTaskToBack(true);
+            return;
+        }
+        toast("正在检查/申请悬浮窗权限…");
+        io.execute(() -> {
+            try {
+                LocalAdb.shell(this, "appops set com.clusterpad SYSTEM_ALERT_WINDOW allow 2>/dev/null");
+            } catch (Throwable ignored) {}
+            boolean ok = RegionOverlayService.canDraw(this);
+            ui.post(() -> {
+                if (ok) {
+                    RegionOverlayService.start(this, false);
+                    toast("已自动开启悬浮框选：切到地图后点「📐 开始框选」");
+                    moveTaskToBack(true);
+                } else {
+                    new AlertDialog.Builder(this)
+                            .setTitle("需要悬浮窗权限（或使用延时截图）")
+                            .setMessage("要回到桌面/地图上直接拖框选区域，需要「悬浮窗」权限（也可点 Tab ① 顶部「一键开启」通过本地 ADB 自动授权）。\n\n如果不想授权，也可以点「延时4秒截图」：App 会先退回桌面，4 秒后自动抓图再回来让你裁剪。")
+                            .setPositiveButton("延时4秒截图框选", (d, w) -> startDelayedDesktopCrop())
+                            .setNeutralButton("去授权悬浮窗", (d, w) -> {
+                                try {
+                                    startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            android.net.Uri.parse("package:" + getPackageName())));
+                                } catch (Throwable t) {
+                                    toast("系统屏蔽了悬浮窗设置页，请改用「延时4秒截图」或「一键开启」");
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                }
+            });
+        });
+    }
+
+    private void startDelayedDesktopCrop() {
+        toast("4 秒后抓取屏幕：请现在保持在桌面/分屏地图页面！");
+        moveTaskToBack(true);
+        io.execute(() -> {
+            try { Thread.sleep(4000L); } catch (InterruptedException ignored) {}
+            final Bitmap shot = StreamingController.grabScreenshot(this);
+            ui.post(() -> {
+                try {
+                    Intent i = new Intent(this, MainActivity.class);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    startActivity(i);
+                } catch (Throwable ignored) {}
+                if (shot == null) {
+                    toast("延时截图失败: " + LocalAdb.getLastDetail());
+                    return;
+                }
+                openCropDialogWithShot(shot);
+            });
+        });
+    }
+
     private void pickMirrorRegion() {
         toast("正在抓取车机屏幕…");
         io.execute(() -> {
@@ -2634,37 +2758,39 @@ public class MainActivity extends Activity {
                 ui.post(() -> toast("截图失败: " + LocalAdb.getLastDetail()));
                 return;
             }
-            final int sw = Math.max(1, shot.getWidth()), sh = Math.max(1, shot.getHeight());
-            final boolean pip = StreamingController.pipModeEnabled(this);
-            final int[] pr = StreamingController.pipRect(this);
-            final int tw = pip ? Math.max(64, pr[2]) : 1280;
-            final int th = pip ? Math.max(64, pr[3]) : 480;
-            float[] reg = StreamingController.currentRegion(this);
-            final float[] cs = ScreenFrameConverter.cropSpecFromRegion(reg[0], reg[1], reg[2], reg[3],
-                    sw, sh, tw, th);
-            ui.post(() -> {
-                if (isFinishing() || isDestroyed()) {
-                    if (!shot.isRecycled()) shot.recycle();
-                    return;
-                }
-                try {
-                    WallpaperCropDialog.show(this, shot, tw, th,
-                            new ImagePipeline.CropSpec(cs[0], cs[1], cs[2]),
-                            "框选截屏区域（按当前" + (pip ? "画中画" : "全屏") + "比例）",
-                            "拖动画面选择要投屏的车机区域，滑块或双指缩放（1.0×–4.0×），确认后立即生效。",
-                            spec -> {
-                                float[] nr = ScreenFrameConverter.regionFromCropSpec(spec.cx, spec.cy, spec.zoom,
-                                        sw, sh, tw, th);
-                                StreamingController.setRegion(this, nr[0], nr[1], nr[2], nr[3]);
-                                updateMapUi();
-                                toast("截屏区域已保存");
-                            });
-                } catch (Throwable e) {
-                    if (!shot.isRecycled()) shot.recycle();
-                    toast("打开区域框选失败: " + e.getMessage());
-                }
-            });
+            ui.post(() -> openCropDialogWithShot(shot));
         });
+    }
+
+    private void openCropDialogWithShot(final Bitmap shot) {
+        final int sw = Math.max(1, shot.getWidth()), sh = Math.max(1, shot.getHeight());
+        final boolean pip = StreamingController.pipModeEnabled(this);
+        final int[] pr = StreamingController.pipRect(this);
+        final int tw = pip ? Math.max(64, pr[2]) : 1280;
+        final int th = pip ? Math.max(64, pr[3]) : 480;
+        float[] reg = StreamingController.currentRegion(this);
+        final float[] cs = ScreenFrameConverter.cropSpecFromRegion(reg[0], reg[1], reg[2], reg[3],
+                sw, sh, tw, th);
+        if (isFinishing() || isDestroyed()) {
+            if (!shot.isRecycled()) shot.recycle();
+            return;
+        }
+        try {
+            WallpaperCropDialog.show(this, shot, tw, th,
+                    new ImagePipeline.CropSpec(cs[0], cs[1], cs[2]),
+                    "框选截屏区域（按当前" + (pip ? "画中画" : "全屏") + "比例）",
+                    "拖动画面选择要投屏的车机区域，滑块或双指缩放（1.0×–4.0×），确认后立即生效。",
+                    spec -> {
+                        float[] nr = ScreenFrameConverter.regionFromCropSpec(spec.cx, spec.cy, spec.zoom,
+                                sw, sh, tw, th);
+                        StreamingController.setRegion(this, nr[0], nr[1], nr[2], nr[3]);
+                        updateMapUi();
+                        toast("截屏区域已保存");
+                    });
+        } catch (Throwable e) {
+            if (!shot.isRecycled()) shot.recycle();
+            toast("打开区域框选失败: " + e.getMessage());
+        }
     }
 
     private void handleBaseFile(File src) {

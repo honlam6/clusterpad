@@ -95,6 +95,24 @@ public final class LiveWallpaperPusher {
         });
     }
 
+    /** Silent reconnect restore: pushes only if the user actually has an uploaded custom wallpaper for the current theme. */
+    public static void pushIfCustomExistsAsync(Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        lastCtx = app;
+        EXEC.execute(() -> {
+            ReverseChannel rev = ReverseChannel.get();
+            if (!rev.isActive() || !rev.supportsLiveWallpaper() || UpgradeService.isRunning()) return;
+            boolean night = ThemeState.isNight(app);
+            File f = new File(new File(app.getFilesDir(), "wallpapers"), night ? "night.png" : "day.png");
+            if (!f.isFile()) return;
+            String prefDim = app.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                    .getString(PREF_SAFE_DIM, "1280x480");
+            boolean small = "640x240".equals(prefDim);
+            sendFile(app, f, small ? 640 : 1280, small ? 240 : 480, night ? "夜间" : "白天");
+        });
+    }
+
     public static void clearAsync(Context ctx, int theme) {
         if (ctx == null) return;
         final Context app = ctx.getApplicationContext();

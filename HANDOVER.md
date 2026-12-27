@@ -1,26 +1,26 @@
-# ClusterPad 交接文档（App v3.9 / 内置固件 v3.9）
+# ClusterPad 交接文档（App v3.10 / 内置固件 v3.9）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
 
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
-> 车机端：Android 9（MT6771，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-26（对应 **v3.9** App + 固件发布）
+> 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
+> 最后更新：2026-12-27（对应 **v3.10** App + **v3.9** 固件）
 
 ---
 
-## 1. 当前交付状态（v3.9 App / v3.9 固件）
+## 1. 当前交付状态（v3.10 App / v3.9 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v3.9**（`versionCode=39`，`versionName="3.9"`，4 页签主界面 + `⚙ 高级` + `ℹ 免责/帮助`） |
-| 内置固件版本 | **v3.9**（`CP_FW_VER = 0x43500309U`：新增 `sub 26` 上传壁纸分片 JPEG 内存热推 + `DrivingBg` 改 `draw_type="scale"`，保留 v3.7 全部 640×352 投屏/硬件日夜/安全锁能力） |
+| App 版本 | **v3.10**（`versionCode=40`，`versionName="3.10"`，4 页签主界面 + 悬浮桌面框选 + `⚙ 高级` + `ℹ 免责/帮助`） |
+| 内置固件版本 | **v3.9**（**未改动已验证二进制/偏移**；`CP_FW_VER = 0x43500309U`，支持 `sub 26` 上传壁纸内存热推 + 640×352 投屏 + 硬件日夜同步） |
 | 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `20056 B`），3-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8`）；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
 | 仓库地址与可见性 | `honlam6/e260s-clusterpad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键固件与 U 盘包 SHA-256（v3.9 基准）
+### 关键固件与 U 盘包 SHA-256（v3.9 基准，v3.10 未变更）
 
 - 完整动态固件 `firmware/update_final.bin`：`27ea9e258e7fd58c5bcf13161e485aff252ff75a437e64bb62c1287fa6e17c90`
 - 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`a373d7f2ffcc33956c8d7ac967e31838118c22845f648a1f0972dcfcc827ed1b`（MD5：`50649DCCCC5DF9F34E55D5F9B716CA1E`）
@@ -31,13 +31,32 @@
 
 ## 2. 版本重点改动与根因记录
 
+### 2.0a v3.10 核心升级（基于 v3.9 实车日志 `clusterpad_diag_20261227_234550.txt`）
+- **实车投屏根因结论**：
+  - `高德离屏(AutoSimilarWidgetService)`：`bindService` 与 `tx=1` 均返回成功，但实车日志显示 `isMapRunning val=0`，7.5s 收 0 帧（高德未在后台跑起来；且用户平时用的是 LingOS 分屏里的 `com.sgmw.psmap`）。
+  - `虚拟副屏(VirtualDisplay)`：`CAST_PROBE` 显示 **`amDisplay=NO_DISPLAY_FLAG`**（`spm8666p2_64_mce` Android 9 不支持 `am start --display`）；`ImageReader` 在 `76ms` 吐出 1 帧空帧后误置 `gotFirstFrame=true`，导致冻结在 1 帧 27 秒。
+  - `ADB screencap`：`1280×720`（3600KB）实测 `cap=227–335ms`、`enc=55–71ms`、`send=0ms`（总 ~2.5fps），瓶颈 100% 在 `adbd` 跨进程拷贝，编码与 UDP 传输极快。
+  - 仪表 `sub 26` 壁纸热推通道已验证通畅（`20:27:11` 收到 `ACK seq=2 status=5 rtt=327ms`）。
+- **新增悬浮桌面实时框选器 `RegionOverlayService.java`**：
+  - 补齐 `AndroidManifest.xml` 中 `SYSTEM_ALERT_WINDOW` 声明，点击 Tab ① **`📐 去桌面框选`** 自动退回桌面/分屏地图并弹出可拖动悬浮胶囊；点击「开始框选」弹出全屏**透明镂空自由拖框**（四角+四边手柄、自由/锁比例切换、`左分屏`预设、同步画中画比例、`✓ 保存` / `✓ 保存并投屏`）。
+  - 无悬浮窗权限时先尝试 `LocalAdb` 自动 `appops allow`，失败则提供 **4 秒延时退回桌面截图框选**兜底，彻底告别盲选。
+- **优化投屏引擎与局部分屏清晰度**：
+  - `VirtualDisplayCast.java`：立即检查 `am start --help` 是否含 `display`；需连续收到 `>= 2` 帧才认定出帧正常，3.5s 冻结自动回退。
+  - `AmapMapSurfaceClient.java`：`isMapRunning=0` 明确提示并缩短回退等待（7.5s→4.5s）。
+  - `StreamingController.java`：新增 `isFullRegion`、`presetRegionForName("split_map" = 0,0.09,0.68,0.72)`、`computeProjectionSize`（全屏走 `640×352` 硬件直缩，**局部裁剪保留原生 `1280×720` 避免放大发糊**）、`pipRectMatchingAspect`；`ENGINE_AUTO` 在有自定义裁剪或 `<当前屏幕>` 时直接走高速 `MediaProjection`（不抢前台、不再误拉起全屏 App 覆盖分屏）；`CAST_PROBE` 增加 `com.sgmw.psmap` 服务与悬浮窗权限探测。
+  - `MainActivity.java`：新增 `onNewIntent` / `consumeAutoCastIntent` 支持浮层一键保存并启动无抢前台投屏；更新过期文案；`LanLogServer.java` 同步加入 `分屏地图` 预设。
+- **修复实车日志暴露的其余 3 处 Bug**：
+  - `ClusterBridgeService.java` + `LiveWallpaperPusher.java`：新增 `pushIfCustomExistsAsync`，在反向通道重连 (`forceReplayAll`) 与跟随车机日夜切换 (`onOemThemeChanged`) 时自动补推/清除 RAM 热推壁纸（修复此前仅 `MainActivity` 触发的问题）。
+  - `VehicleIdentity.java`：识别实车 `cmd 112` 返回的 `E260S`（`p 26131554 8450555 E260SP600HA0140007`），修复第 7 项车型校验误报“暂无法 100% 确认”。
+  - `NavNotificationService.java`：新增 `looksLikeNonMusicTitle` 过滤通过 `com.sgmw.lingos.music` 蓝牙 AVRCP 转发的抖音/B站/播客长标题，并跳过独立 `作词:` 词曲署名帧，减少无效歌词请求。
+
 ### 2.0 v3.9 核心升级（纠偏动态壁纸 + 实时上传热推 + 后台多引擎投屏 + 车灯坐标规范）
 - **移除程序化动态壁纸**：按用户反馈删除 `DynamicWallpaperRenderer.java` 与极光/星空/轮播卡片，改为真正的**用户上传壁纸实时热推预览**。
 - **固件 `v3.9` 新增 `sub 26` 上传壁纸热推（RAM）**：
   - `DrivingBg` 的 `draw_type` 由 `"default"` 改为 `"scale"`（兼容 `1280×480` 与 `640×240`）；
   - TCP `10004` `sub 26` 支持 `op=0 BEGIN` / `op=1 CHUNK`（8 KB 分片，总上限 128 KB + CRC32）/ `op=2 COMMIT` / `op=3 CLEAR`；
   - 仪表主线程通过 `jdec_decode_rgba8888` 解码至懒分配的 `"WPLV"`（`should_free_data=0`）并绑定 `DrivingBg`；若 `1280×480` 分配返回 OOM（`status=2`）或尺寸不一致（`status=6`），Android 端 `LiveWallpaperPusher.java` 自动降级为 `640×240`（600 KB）重试并记住安全尺寸；
-  - **断电不落盘**（重连或切日夜自动补推），UI 与弹窗始终醒目提示**满意后请到「③ 刷写」重新打包刷写固定**；
+  - **断电不落盘**（v3.10 起后台重连或切日夜自动补推），UI 与弹窗始终醒目提示**满意后请到「③ 刷写」重新打包刷写固定**；
   - 本地验证：GCC ASan/UBSan + TSan **11/11 通过**、`build_dynamic.py --mode=all` 重编通过、Capstone `/usr/bin/python3 analysis/verify_stub.py` **`full suspect branches: 0`**（未新增任何 OEM 外部符号地址）。
 - **多引擎后台投屏 + 流畅度优化 + 全链路诊断日志**：
   - 恢复并升级 `AmapMapSurfaceClient.java`（`640×352` 直连高德 `AutoSimilarWidgetService`，真后台不抢前台，详细 `[MAPSURF]` 日志）；
@@ -100,13 +119,13 @@
 - **配置与状态**：`AppConfig.java`（版本/更新源/免责声明/回滚教程）、`AssetOptions.java`（素材来源与 dirty 版本）、`ThemeState.java`（日夜/自动模式迁移）。
 - **车型/安全/刷写**：`VehicleIdentity.java`、`SafetyGuard.java`、`VehicleState.java`、`BackupManager.java`、`FirmwarePacker.java`、`FirmwareUpdater.java`、`UpgradeService.java`、`OtaExtractor.java`。
 - **更新**：`UpdateChecker.java`、`ApkFileProvider.java`。
-- **控台与UI**：`MainActivity.java`（4 页签总控）、`LanLogServer.java`（HTTP 18080 手机控台）、`ClusterPreviewView.java`（可拖拽/缩放画中画预览）、`WallpaperCropDialog.java`、`QrCode.java`。
-- **投屏与动态壁纸**：`StreamingController.java`、`DynamicWallpaperRenderer.java`、`VideoEncoderV3.java`、`UdpVideoSender.java`、`ScreenFrameConverter.java`、`ScreencapRaw.java`、`LocalAdb.java`。
-- **联动与素材**：`ClusterBridgeService.java`、`Protocol.java`、`ReverseChannel.java`、`PsmapAidlBridge.java`、`NavController.java`、`NavAccessibilityService.java`、`NavNotificationService.java`、`LyricProviders.java`、`LrcCache.java`、`ImagePipeline.java`、`CarModelImporter.java`、`PngCodec.java`、`PixelOps.java`。
+- **控台与UI**：`MainActivity.java`（4 页签总控）、`LanLogServer.java`（HTTP 18080 手机控台）、`ClusterPreviewView.java`（可拖拽/缩放画中画预览）、`RegionOverlayService.java`（v3.10 悬浮桌面透明框选器）、`WallpaperCropDialog.java`、`QrCode.java`。
+- **投屏与实时壁纸**：`StreamingController.java`、`AmapMapSurfaceClient.java`、`VirtualDisplayCast.java`、`LiveWallpaperPusher.java`、`VideoEncoderV3.java`、`UdpVideoSender.java`、`ScreenFrameConverter.java`、`ScreencapRaw.java`、`LocalAdb.java`。
+- **联动与素材**：`ClusterBridgeService.java`、`Protocol.java`、`ReverseChannel.java`、`PsmapAidlBridge.java`、`NavController.java`、`NavAccessibilityService.java`、`NavNotificationService.java`、`LyricProviders.java`、`LrcCache.java`、`ImagePipeline.java`、`CarModelImporter.java`、`PngCodec.java`、`PixelOps.java`、`AssetSpec.java`。
 
 ### 固件与工具
 - `firmware/cp_firmware.c`、`cp_trampoline.s`、`tjpgd_mini.h`、`link_stub.py`、`build_dynamic.py`、`repack.py`、`test_firmware_host.c`。
-- `firmware/udisk_packages/{custom,rollback}/update/` 与 `udisk_custom_v3.7.zip`、`udisk_rollback_V1.13.zip`。
+- `firmware/udisk_packages/{custom,rollback}/update/` 与 `udisk_custom_v3.9.zip`、`udisk_rollback_V1.13.zip`。
 - `analysis/verify_stub.py`、`analysis/ANALYSIS.md`（若在本地运行需 `python3-capstone`）。
 - `.github/workflows/release.yml`：推送 `main` 或 `v*` 标签自动跑 C ASan/UBSan/TSan + 固件重建 + `verify_stub.py` + JVM 单测 + 签名 APK + Release 发布。
 
@@ -119,17 +138,15 @@
 
 ---
 
-## 5. 已知限制与待实车验证（明天实车测试清单）
-1. **上传壁纸实时热推（`sub 26`）**：刷入 v3.9 固件后，从手机控台或 Tab ② 上传壁纸，观察 `[WP_LIVE]` 日志中是否返回 `status=0` 以及是否命中 `1280×480` 还是自动降级 `640×240`（`status=2` OOM）。
-2. **后台投屏与测速对比**：在 Tab ① 点 **「🧪 探测投屏」** 记录 `[CAST_PROBE]`，然后依次切换测试：
-   - **高德离屏(后台)** → 切去桌面/B站看 `[MAPSURF]` 是否收到首帧；
-   - **虚拟副屏(后台)** → 选中任意 App 看 `[VDISP]` 是否允许 `am start --display <id>`；
-   - **录屏高速(前台)** → 授权 `MediaProjection` 对比 `fps` 与 `enc+tx ms`；
-   - **ADB 截图(兜底)** → 对比 `cap`/`enc`/`send ms`。
-   测试完导出诊断日志发回分析即可进一步针对性调优！
-3. **仓库可见性**：`honlam6/e260s-clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
-4. **画中画拖拽/缩放、OTA 缓存路径、`cmd 112` 原始响应格式**：待实车一并核对确认。
-5. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。
+## 5. 已知限制与待实车验证（v3.10 实车测试清单）
+1. **上传壁纸实时热推（`sub 26`）**：已验证 v3.9 仪表 ACK 通道正常（`status=5, rtt=327ms`）。待实车在 Tab ②/手机控台真正上传一张自定义壁纸，观察 `[WP_LIVE]` 是否返回 `status=0` 及分辨率是否命中 `1280×480` 还是降级 `640×240`；并验证熄火重连与切换日夜后 `ClusterBridgeService` 是否自动补推。
+2. **悬浮桌面框选 + 局部高清 `MediaProjection`**：在 Tab ① 点 **「📐 去桌面框选」** → 回到 LingOS 分屏地图框选左侧地图 → 点 **「✓ 保存并投屏」**，实测 `MediaProjection` 捕获 `1280×720` 局部裁剪后的 `fps`、`enc+tx ms` 与清晰度。
+3. **高德离屏 & `psmap` 服务探测**：在先手动打开高德地图（使 `isMapRunning=1`）后再测 `高德离屏(后台)`；同时点一次 **「🧪 探测投屏」** 查看新增的 `com.sgmw.psmap` 服务列表，确认内置导航是否暴露离屏 Surface。
+4. **虚拟副屏结论**：已实测 `spm8666p2_64_mce` Android 9 上 `amDisplay=NO_DISPLAY_FLAG`（不支持 `am start --display` 投放第三方 Activity）。
+5. **仓库可见性**：`honlam6/e260s-clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
+6. **`cmd 112` 已确认**：实车返回 `p 26131554 8450555 E260SP600HA0140007`（已接入 `VehicleIdentity` 精确匹配）；`NavAccessibilityService` 实车显示 `已授权·待连接`（`psmap` AIDL 与高德广播正常工作，无障碍服务后续可按需排查重绑）。
+7. **外部参考 `xiaoling-assistant`（Gitee）**：本环境无法访问 Gitee 仓库，如需逐行对比其免刷机推壁纸方案（如是否写 Flash/LittleFS 分区），请上传其压缩包或贴出关键代码。
+8. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。
 
 ---
 
