@@ -144,6 +144,39 @@ void host_bitmap_mark_dirty(void *bmp, const char *name) {
     bm->flags |= 8U;
     g_dirty_marks++;
 }
+static uint32_t g_mock_tick_ms = 0U;
+static int g_sp_render_calls = 0;
+static uint32_t g_sp_last_rendered_idx = 99U;
+
+int host_subpage_render(void *prev, const void *cur, void *win) {
+    (void)prev; (void)win;
+    g_sp_render_calls++;
+    if (cur) {
+        uint32_t w40 = 0;
+        memcpy(&w40, (const uint8_t *)cur + 0x40, 4);
+        g_sp_last_rendered_idx = (w40 >> 1) & 0x0FU;
+    }
+    return 0;
+}
+
+uint32_t host_tick_ms(void) { return g_mock_tick_ms; }
+
+static mock_widget_t g_sp_widgets[64];
+static int g_n_sp_widgets = 0;
+
+void *host_find_child(void *win, const char *name) {
+    (void)win;
+    for (int i = 0; i < g_n_sp_widgets; i++) {
+        if (strcmp(g_sp_widgets[i].name, name) == 0) return &g_sp_widgets[i];
+    }
+    assert(g_n_sp_widgets < 64);
+    mock_widget_t *w = &g_sp_widgets[g_n_sp_widgets++];
+    memset(w, 0, sizeof(*w));
+    w->opacity = 255;
+    strncpy(w->name, name, sizeof(w->name) - 1);
+    return w;
+}
+
 void *host_malloc(uint32_t sz) { return malloc(sz); }
 void  host_free(void *p) { free(p); }
 
@@ -546,6 +579,143 @@ int main(int argc, char **argv) {
         assert(st->wp_active == 0U && strcmp(wbg->img, "Bg_1") == 0);
         assert(st->wp_ack_pending == 1U && st->wp_ack_word == ((5U << 16) | 5U));
         printf("[PASS] 11. Subtype 26 Live Uploaded Wallpaper (bad param/CRC, chunked WPLV, dim guard, clear)\n");
+    }
+
+    /* 12. Native EV Subpage Ring (Hook #4), Lyric Mirror + Progress, Trip/Energy (>1.5 kWh) & Charging */
+    {
+        uint8_t prev[112], cur[112];
+        memset(prev, 0, sizeof(prev));
+        memset(cur, 0, sizeof(cur));
+        void *win = (void *)0x5555;
+        /* Set EV mcu_tot=3, mcu_idx=0, Night theme (1), chrg=0 */
+        wr_le32(cur + 0x40, (0U << 1) | (3U << 6));
+        wr_le32(cur + 0x44, (0U << 8));
+        cur[0x68] = 1U;
+        wr_le32(cur + 0x18, 100U); /* OEM trip = 10.0 km */
+        /* 350 V, +50 A -> 17.5 kW (raw curr = 1050), spd = 36 km/h, range = 320 km, SOC = 80% */
+        wr_le32(cur + 0x1C, 36U | ((32768U + 2500U) << 16));
+        wr_le32(cur + 0x20, (100U) | (350U << 16));
+        wr_le32(cur + 0x24, (1050U) | (320U << 16));
+        wr_le32(cur + 0x28, (0U) | (80U << 16));
+
+        /* Enable 5-page mode (lyric + trip, keep global=0) via sub 27 op=0 */
+        uint8_t cfg5[3] = { 0, 3, 1 };
+        st->tcp_rx_fill = 0;
+        append_frame(st, 27, cfg5, 3);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        cp_subpage_hook(prev, cur, win);
+        mock_widget_t *w_o1 = (mock_widget_t *)host_find_child(win, "subpage1");
+        mock_widget_t *w_o2 = (mock_widget_t *)host_find_child(win, "subpage2");
+        mock_widget_t *w_o3 = (mock_widget_t *)host_find_child(win, "subpage3EV");
+        mock_widget_t *w_ly = (mock_widget_t *)host_find_child(win, "custom_sp_lyric");
+        mock_widget_t *w_tr = (mock_widget_t *)host_find_child(win, "custom_sp_trip");
+        mock_widget_t *w_ch = (mock_widget_t *)host_find_child(win, "custom_sp_chrg");
+        mock_widget_t *w_dt = (mock_widget_t *)host_find_child(win, "custom_sp_dots");
+        assert(w_o1->visible == 1 && w_ly->visible == 0 && w_tr->visible == 0 && w_dt->visible == 1);
+
+        /* Right clicks: 0 -> 1 -> 2 -> 3 (Lyric) -> 4 (Trip) -> 0 (wrap!) */
+        uint32_t seq_mcu[5] = { 1, 2, 0, 1, 2 };
+        uint32_t exp_pos[5] = { 1, 2, 3, 4, 0 };
+        for (int i = 0; i < 5; i++) {
+            wr_le32(cur + 0x40, (seq_mcu[i] << 1) | (3U << 6));
+            cp_subpage_hook(prev, cur, win);
+            assert(st->sp_virt_pos == exp_pos[i]);
+            if (exp_pos[i] == 3) assert(w_ly->visible == 1 && w_o1->visible == 0 && w_o2->visible == 0 && w_o3->visible == 0);
+            if (exp_pos[i] == 4) assert(w_tr->visible == 1 && w_ly->visible == 0);
+            if (exp_pos[i] == 0) assert(w_o1->visible == 1 && w_tr->visible == 0);
+        }
+        /* Left click from 0 wraps straight to 4 (Trip), then 3 (Lyric) */
+        wr_le32(cur + 0x40, (1U << 1) | (3U << 6)); /* 2 -> 1 is delta=2 (Left) */
+        cp_subpage_hook(prev, cur, win);
+        assert(st->sp_virt_pos == 4 && w_tr->visible == 1);
+        wr_le32(cur + 0x40, (0U << 1) | (3U << 6));
+        cp_subpage_hook(prev, cur, win);
+        assert(st->sp_virt_pos == 3 && w_ly->visible == 1);
+
+        /* Verify global lyric suppression & lyric mirror + progress bar */
+        uint8_t lyr_txt[1 + 6] = { 7, 'H', 'e', 'l', 'l', 'o', 0 };
+        uint8_t lyr_vis[2] = { 12, '1' };
+        uint8_t prog[7] = { 2, 0xF4, 0x01, 65, 0, 130, 0 }; /* 500 permille, 01:05 / 02:10 */
+        st->tcp_rx_fill = 0;
+        append_frame(st, 1, lyr_txt, 7);
+        append_frame(st, 2, lyr_vis, 2);
+        append_frame(st, 27, prog, 7);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        assert(strcmp(((mock_widget_t *)host_find_child(win, "sp_lyric_cur"))->text, "Hello") == 0);
+        assert(((mock_widget_t *)host_find_widget("custom_lyric_box"))->visible == 0);
+        assert(((mock_widget_t *)host_find_child(win, "sp_lyric_prog_fg"))->w == 134);
+        assert(strcmp(((mock_widget_t *)host_find_child(win, "sp_lyric_time_l"))->text, "01:05") == 0);
+        assert(strcmp(((mock_widget_t *)host_find_child(win, "sp_lyric_time_r"))->text, "02:10") == 0);
+
+        /* 4-page mode (lyric only) */
+        uint8_t cfg4[3] = { 0, 1, 0 };
+        st->tcp_rx_fill = 0;
+        append_frame(st, 27, cfg4, 3);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        assert(cp_sp_total_pages(st->sp_flags) == 4U);
+
+        /* Restore 5-page mode & test pure-integer >1.5 kWh integration (tests uint64_t net_mws!) */
+        st->tcp_rx_fill = 0;
+        append_frame(st, 27, cfg5, 3);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        uint8_t rst[1] = { 3 };
+        st->tcp_rx_fill = 0;
+        append_frame(st, 27, rst, 1);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+
+        /* Jump to trip page (4) and integrate 400s @ 17.5 kW (350V*50A) -> ~1.94 kWh, then 40s regen @ -10.5 kW */
+        uint8_t jmp4[2] = { 1, 4 };
+        st->tcp_rx_fill = 0;
+        append_frame(st, 27, jmp4, 2);
+        cp_parse_tcp_frames(st);
+        cp_ui_tick();
+        g_mock_tick_ms = 10000U;
+        st->tr_inited = 0U;
+        cp_sample_telemetry(st, cur, g_mock_tick_ms);
+        wr_le32(cur + 0x18, 200U); /* +10.0 km trip */
+        for (int s = 0; s < 400; s++) {
+            g_mock_tick_ms += 1000U;
+            cp_sample_telemetry(st, cur, g_mock_tick_ms);
+        }
+        /* Switch to regen: -30A -> -10.5 kW for 40s (~0.116 kWh) */
+        wr_le32(cur + 0x24, (970U) | (320U << 16));
+        for (int s = 0; s < 40; s++) {
+            g_mock_tick_ms += 1000U;
+            cp_sample_telemetry(st, cur, g_mock_tick_ms);
+        }
+        cp_trip_refresh_ui(st, win);
+        st->trip_tx_pending = 0U; /* Simulate rev_task having flushed the earlier reset snapshot */
+        cp_trip_queue_snapshot(st);
+        assert(st->tr_dis_mws > 6000000000ULL); /* > 1.67 kWh, proves no 32-bit truncation! */
+        assert(st->tr_reg_mws > 350000000ULL);
+        assert(st->trip_tx_pending == 1U && rd_le32(st->trip_tx_frame + 8) == 28U && rd_le32(st->trip_tx_frame + 16) == 100U);
+        assert(rd_le32(st->trip_tx_frame + 24) > 16000U); /* > 1600.0 Wh discharged */
+        assert(rd_le32(st->trip_tx_frame + 28) > 1000U);  /* > 100.0 Wh regenerated */
+        assert(strstr(((mock_widget_t *)host_find_child(win, "sp_tr_km_val"))->text, "10.0 km") != NULL);
+        assert(strcmp(((mock_widget_t *)host_find_child(win, "sp_tr_avg_val"))->text, "--.-") != 0);
+
+        /* Charging passthrough (chrg=3) hides custom subpages, shows custom_sp_chrg, integrates 7.0 kW */
+        wr_le32(cur + 0x44, (3U << 8));
+        wr_le32(cur + 0x20, (70U) | (350U << 16)); /* 7.0 kW charging */
+        cp_subpage_hook(prev, cur, win);
+        assert(w_ch->visible == 1 && w_ly->visible == 0 && w_tr->visible == 0 && w_dt->visible == 0);
+        for (int s = 0; s < 10; s++) {
+            g_mock_tick_ms += 1000U;
+            cp_sample_telemetry(st, cur, g_mock_tick_ms);
+        }
+        assert(st->tr_chrg_mws == 70000000ULL); /* 7000W * 10s */
+
+        /* Non-EV cluster (mcu_tot=6) passes through untouched */
+        wr_le32(cur + 0x44, 0U);
+        wr_le32(cur + 0x40, (0U << 1) | (6U << 6));
+        cp_subpage_hook(prev, cur, win);
+        assert(w_ly->visible == 0 && w_tr->visible == 0 && w_dt->visible == 0 && w_ch->visible == 0);
+        printf("[PASS] 12. Native Subpage Ring (3/4/5), Lyric Mirror/Progress, Trip/Energy (>1.5 kWh), Charging & Non-EV guards\n");
     }
 
     for (int i = 0; i < 2; i++) {

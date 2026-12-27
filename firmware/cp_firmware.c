@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500309U /* 'CP' + v3.9 (live uploaded wallpaper sub 26, HD 640x352 stream, OEM Day/Night sub 25) */
+#define CP_FW_VER           0x43500400U /* 'CP' + v4.0 (native subpage ring sub 27, trip/energy telemetry sub 28, charging monitor) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -88,6 +88,9 @@ extern void *host_image_mgr_get(void);
 extern void  host_image_mgr_add(void *m, const char *name, void *bm);
 extern void  host_bitmap_mark_dirty(void *bm, const char *name);
 extern uint32_t host_read_oem_theme(void);
+extern int      host_subpage_render(void *prev, const void *cur, void *win);
+extern uint32_t host_tick_ms(void);
+extern void    *host_find_child(void *win, const char *name);
 extern void *host_malloc(uint32_t sz);
 extern void  host_free(void *p);
 #define BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
@@ -103,6 +106,9 @@ static inline uint8_t *cp_bm_lock_write(void *bm) {
 static inline void cp_bm_unlock(void *bm) {
     host_bitmap_unlock(bm);
 }
+static inline uint32_t cp_get_tick_ms(void) {
+    return host_tick_ms();
+}
 #else
 
 typedef void *(*fn_look_a_t)(void);
@@ -114,6 +120,8 @@ typedef int   (*fn_w_setopac_t)(void *w, uint8_t opacity);
 typedef int   (*fn_w_setstyle_t)(void *w, const char *key, const char *val);
 typedef int   (*fn_img_set_t)(void *w, const char *name);
 typedef int   (*fn_w_inval_t)(void *w);
+typedef int   (*fn_subpage_render_t)(void *prev, const void *cur, void *win);
+typedef uint32_t (*fn_tick_get_t)(void);
 typedef void *(*fn_bm_create_t)(uint32_t w, uint32_t h, uint32_t line_len, uint32_t fmt);
 typedef uint8_t *(*fn_bm_lock_w_t)(void *bm);
 typedef int   (*fn_bm_unlock_t)(void *bm);
@@ -147,6 +155,8 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_W_SETSTYLE  ((fn_w_setstyle_t)0x20159cd4U)
 #define OEM_IMG_SET     ((fn_img_set_t)0x201b429cU)
 #define OEM_W_INVAL     ((fn_w_inval_t)0x20157358U)
+#define OEM_SUBPAGE_RENDER ((fn_subpage_render_t)0x201907e8U) /* Verified @ 0x2019191c: bl 0x201907e8 */
+#define OEM_TICK_GET    ((fn_tick_get_t)0x200526acU)          /* Verified xTaskGetTickCount (92 callers) */
 #define OEM_BM_CREATE   ((fn_bm_create_t)0x200a48ccU)
 #define OEM_BM_LOCK_W   ((fn_bm_lock_w_t)0x200a4b20U) /* Verified in app.asm: bitmap_lock_buffer_for_write */
 #define OEM_BM_UNLOCK   ((fn_bm_unlock_t)0x200a4ba4U) /* Verified in app.asm: bitmap_unlock_buffer */
@@ -154,8 +164,12 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 #define OEM_MGR_ADD     ((fn_mgr_add_t)0x200aa2ccU)
 #define OEM_DARRAY_FIND ((fn_darray_find_t)0x20113f48U)
 #define CP_CMP_BY_BUF   0x200aa024U /* Verified @ 0x200aabb4 inside image_manager_update_specific */
-/* Verified @ 0x201898e0 & 0x2019ca60: (*(u8 *)(0x2207df78 + 0x68) & 0x3F) == 1 -> Night (Bg_1), else Day (Bg_2) */
+/* Verified @ 0x2006f02c & 0x201898e0 & 0x2019ca60: 112B live MCU struct @ 0x2207df78, day/night @ +0x68 */
+#define OEM_MCU_CUR_ADDR   0x2207df78U
 #define OEM_DAY_NIGHT_ADDR 0x2207dfe0U
+static inline uint32_t cp_get_tick_ms(void) {
+    return OEM_TICK_GET();
+}
 
 #define OEM_XTASKCREATE ((fn_xtask_create_t)0x20051d98U)
 #define OEM_VTASKDELAY  ((fn_vtask_delay_t)0x200521b8U)
@@ -264,8 +278,137 @@ static uint32_t cp_crc32(const uint8_t *data, uint32_t len) {
     return ~crc;
 }
 
+/* Freestanding integer division & formatting (zero libgcc / __aeabi_* helpers!) */
+static uint32_t cp_udiv32(uint32_t n, uint32_t d) {
+    if (d == 0U) return 0U;
+    uint32_t q = 0U, r = 0U;
+    for (int i = 31; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1U);
+        if (r >= d) {
+            r -= d;
+            q |= (1U << i);
+        }
+    }
+    return q;
+}
+
+static uint32_t cp_udiv64_32(uint64_t n, uint32_t d) {
+    if (d == 0U) return 0U;
+    uint64_t r = 0ULL;
+    uint32_t q = 0U;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= (uint64_t)d) {
+            r -= (uint64_t)d;
+            if (i < 32) q |= (1U << i);
+            else q = 0xFFFFFFFFU;
+        }
+    }
+    return q;
+}
+
+static char *cp_put_str(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+static char *cp_put_u32(char *p, uint32_t v) {
+    char tmp[12];
+    int k = 0;
+    if (v == 0U) {
+        *p++ = '0';
+        return p;
+    }
+    while (v > 0U && k < 12) {
+        uint32_t q = cp_udiv32(v, 10U);
+        tmp[k++] = (char)('0' + (v - q * 10U));
+        v = q;
+    }
+    while (k > 0) *p++ = tmp[--k];
+    return p;
+}
+
+static char *cp_put_u2(char *p, uint32_t v) {
+    if (v >= 100U) return cp_put_u32(p, v);
+    uint32_t tens = cp_udiv32(v, 10U);
+    *p++ = (char)('0' + tens);
+    *p++ = (char)('0' + (v - tens * 10U));
+    return p;
+}
+
+static void cp_fmt_fixed1(char *dst, uint32_t v_x10, const char *suffix) {
+    uint32_t ip = cp_udiv32(v_x10, 10U);
+    uint32_t fp = v_x10 - ip * 10U;
+    char *p = cp_put_u32(dst, ip);
+    *p++ = '.';
+    *p++ = (char)('0' + fp);
+    p = cp_put_str(p, suffix);
+    *p = '\0';
+}
+
+static void cp_fmt_fixed2(char *dst, uint32_t v_x100, const char *suffix) {
+    uint32_t ip = cp_udiv32(v_x100, 100U);
+    uint32_t fp = v_x100 - ip * 100U;
+    char *p = cp_put_u32(dst, ip);
+    *p++ = '.';
+    p = cp_put_u2(p, fp);
+    p = cp_put_str(p, suffix);
+    *p = '\0';
+}
+
+static void cp_fmt_mmss(char *dst, uint32_t sec) {
+    uint32_t m = cp_udiv32(sec, 60U);
+    uint32_t s = sec - m * 60U;
+    char *p = cp_put_u2(dst, m);
+    *p++ = ':';
+    p = cp_put_u2(p, s);
+    *p = '\0';
+}
+
 /* =====================================================================
- * Widget Name Table (IDs 1..27; 1..24 100% compatible with v2.17)
+ * Native Subpage Ring Constants & Internal Widget Cache
+ * ===================================================================== */
+#define SP_FLAG_LYRIC       1U
+#define SP_FLAG_TRIP        2U
+#define SP_KIND_OEM1        0U
+#define SP_KIND_OEM2        1U
+#define SP_KIND_OEM3        2U
+#define SP_KIND_LYRIC       3U
+#define SP_KIND_TRIP        4U
+#define SP_PROG_MAX_W       268
+#define SP_W_COUNT          43U
+
+enum {
+    SPW_OEM1 = 0, SPW_OEM2 = 1, SPW_OEM3 = 2, SPW_CHRG = 3, SPW_ICON_EV = 4,
+    SPW_DOTS = 5, SPW_DOT0 = 6,
+    SPW_LYRIC = 11, SPW_ART = 12, SPW_ART_FRAME = 13, SPW_SONG_TITLE = 14, SPW_SONG_ARTIST = 15,
+    SPW_LYR_PREV = 16, SPW_LYR_CUR = 17, SPW_LYR_NEXT = 18,
+    SPW_PROG_BG = 19, SPW_PROG_FG = 20, SPW_TIME_L = 21, SPW_TIME_R = 22,
+    SPW_TRIP = 23, SPW_TR_HDR = 24, SPW_TR_AVG_LBL = 25, SPW_TR_AVG_VAL = 26, SPW_TR_AVG_UNIT = 27,
+    SPW_TR_KM_LBL = 28, SPW_TR_KM_VAL = 29, SPW_TR_TM_LBL = 30, SPW_TR_TM_VAL = 31,
+    SPW_TR_NET_LBL = 32, SPW_TR_NET_VAL = 33, SPW_TR_REG_LBL = 34, SPW_TR_REG_VAL = 35,
+    SPW_TR_SPD_LBL = 36, SPW_TR_SPD_VAL = 37, SPW_TR_PK_LBL = 38, SPW_TR_PK_VAL = 39,
+    SPW_CHRG_BOX = 40, SPW_CHRG_KWH = 41, SPW_CHRG_META = 42
+};
+
+static const char *const SP_WIDGET_NAMES[SP_W_COUNT] = {
+    "subpage1", "subpage2", "subpage3EV", "subpageChrg", "SubpageICON_EV",
+    "custom_sp_dots",
+    "sp_dot_0", "sp_dot_1", "sp_dot_2", "sp_dot_3", "sp_dot_4",
+    "custom_sp_lyric",
+    "sp_album_art", "sp_album_frame", "sp_song_title", "sp_song_artist",
+    "sp_lyric_prev", "sp_lyric_cur", "sp_lyric_next",
+    "sp_lyric_prog_bg", "sp_lyric_prog_fg", "sp_lyric_time_l", "sp_lyric_time_r",
+    "custom_sp_trip",
+    "sp_trip_hdr", "sp_trip_avg_lbl", "sp_trip_avg_val", "sp_trip_avg_unit",
+    "sp_tr_km_lbl", "sp_tr_km_val", "sp_tr_time_lbl", "sp_tr_time_val",
+    "sp_tr_net_lbl", "sp_tr_net_val", "sp_tr_reg_lbl", "sp_tr_reg_val",
+    "sp_tr_spd_lbl", "sp_tr_spd_val", "sp_tr_pk_lbl", "sp_tr_pk_val",
+    "custom_sp_chrg", "sp_chrg_kwh", "sp_chrg_meta"
+};
+
+/* =====================================================================
+ * Widget Name Table (IDs 1..31; 1..24 100% compatible with v2.17)
  * ===================================================================== */
 static const char *const CP_WIDGET_NAMES[CP_MAX_WIDGETS] = {
     "custom_date",       /* 1  */
@@ -488,11 +631,58 @@ typedef struct {
     /* AWTK main-thread-only state */
     void    *last_root_win;
     void    *wcache[CP_MAX_WIDGETS];
+    void    *sp_root_win;
+    void    *sp_w[SP_W_COUNT];
     uint32_t dyn_alloc_mask;
     char     dyn_names[8][24];
     void    *stream_bm_pip;            /* Single shared 640x352 RGBA8888 GPU bitmap (901 KB) for PiP & Fullscreen */
     volatile uint32_t stream_mode;     /* 0=off, 1=PiP, 2=fullscreen */
     uint32_t last_ui_oem_theme;        /* UI-thread cached OEM theme (1=night, 2=day) */
+
+    /* Native subpage ring (Hook #4 @ 0x2019191c, AWTK main thread only) */
+    uint8_t  sp_flags;                 /* bit0=native lyric page, bit1=native trip/energy page */
+    uint8_t  sp_hide_global_lyric;     /* 1=suppress center lyric overlay when native lyric enabled */
+    uint8_t  sp_inited;
+    uint8_t  sp_last_mcu_idx;
+    uint8_t  sp_virt_pos;              /* 0..N-1 */
+    uint8_t  sp_last_chrg;
+    uint8_t  sp_last_theme;
+    uint8_t  sp_force_refresh;
+    uint8_t  sp_last_tx_sig_valid;
+    uint32_t sp_last_tx_word;
+    volatile uint32_t sp_state_pending;
+    volatile uint32_t sp_state_word;
+    uint8_t  sp_state_frame[24];
+    const void *mcu_cur_ptr;           /* Live 112B MCU struct captured from Hook #4 */
+
+    /* Native trip/energy/charging accumulator (pure integer, AWTK main thread only) */
+    uint8_t  tr_inited;
+    uint8_t  tr_in_chrg;
+    uint8_t  tr_soc_pct;
+    uint8_t  tr_chrg_flag;
+    uint32_t tr_last_tick;
+    uint32_t tr_last_ui_tick;
+    uint32_t tr_last_tx_tick;
+    uint32_t tr_trip_base_d10;
+    uint32_t tr_trip_d10;
+    uint32_t tr_drive_ms;
+    uint32_t tr_max_spd;
+    uint32_t tr_max_pwr_w;
+    int32_t  tr_prev_pwr_w;
+    uint32_t tr_spd_kmh;
+    uint32_t tr_range_km;
+    uint32_t tr_volt_v;
+    int32_t  tr_curr_a;
+    int32_t  tr_motor_rpm;
+    uint32_t tr_chrg_min;
+    uint64_t tr_dis_mws;               /* Positive discharge energy in milliwatt-seconds */
+    uint64_t tr_reg_mws;               /* Regen energy in milliwatt-seconds */
+    uint64_t tr_chrg_mws;              /* Current charging session energy in mWs */
+    uint64_t tr_spd_ms;                /* Moving speed * ms integral for average speed */
+    uint32_t tr_move_ms;               /* Time with speed > 0 */
+    volatile uint32_t trip_tx_pending;
+    uint8_t  trip_tx_frame[52];
+
     jdec_ctx_t jdec;
     uint8_t  ui_scratch[512];
     uint8_t  ui_msg_buf[2048];
@@ -811,6 +1001,525 @@ static void ui_process_video(cp_state_t *st, uint8_t fmt, uint16_t fid, const ui
 }
 
 /* =====================================================================
+ * Native Subpage Ring + Trip/Energy/Charging Helpers (AWTK Main Thread)
+ * ===================================================================== */
+static void *cp_sp_find(cp_state_t *st, void *win, uint32_t idx) {
+    if (idx >= SP_W_COUNT) return (void *)0;
+#ifdef HOST_TEST
+    if (win != st->sp_root_win) {
+        st->sp_root_win = win;
+        for (uint32_t i = 0; i < SP_W_COUNT; i++) st->sp_w[i] = (void *)0;
+    }
+    if (!st->sp_w[idx]) {
+        st->sp_w[idx] = host_find_child(win, SP_WIDGET_NAMES[idx]);
+    }
+    return st->sp_w[idx];
+#else
+    if (!win) {
+        void *a = OEM_LOOK_A();
+        win = OEM_LOOK_B(a);
+    }
+    if (!win) return (void *)0;
+    if (win != st->sp_root_win) {
+        st->sp_root_win = win;
+        for (uint32_t i = 0; i < SP_W_COUNT; i++) st->sp_w[i] = (void *)0;
+    }
+    if (!st->sp_w[idx]) {
+        st->sp_w[idx] = OEM_WIDGET_FIND(win, SP_WIDGET_NAMES[idx], 1);
+    }
+    return st->sp_w[idx];
+#endif
+}
+
+static uint32_t cp_sp_total_pages(uint8_t flags) {
+    uint32_t n = 3U;
+    if (flags & SP_FLAG_LYRIC) n++;
+    if (flags & SP_FLAG_TRIP) n++;
+    return n;
+}
+
+static uint32_t cp_sp_kind_at(uint8_t flags, uint32_t pos) {
+    if (pos < 3U) return pos;
+    uint32_t cur = 3U;
+    if (flags & SP_FLAG_LYRIC) {
+        if (pos == cur) return SP_KIND_LYRIC;
+        cur++;
+    }
+    if (flags & SP_FLAG_TRIP) {
+        if (pos == cur) return SP_KIND_TRIP;
+    }
+    return SP_KIND_OEM1;
+}
+
+static void cp_sp_set_vis(cp_state_t *st, void *win, uint32_t idx, int vis) {
+    void *w = cp_sp_find(st, win, idx);
+    if (w) {
+        ui_set_vis(w, vis);
+        ui_inval(w);
+    }
+}
+
+static void cp_sp_set_text(cp_state_t *st, void *win, uint32_t idx, const char *txt) {
+    void *w = cp_sp_find(st, win, idx);
+    if (w) {
+        ui_set_text(w, txt);
+        ui_inval(w);
+    }
+}
+
+static void cp_sp_set_color(cp_state_t *st, void *win, uint32_t idx, const char *color) {
+    void *w = cp_sp_find(st, win, idx);
+    if (w) {
+        ui_set_style(w, "text_color", color);
+        ui_inval(w);
+    }
+}
+
+static void cp_sp_apply_theme(cp_state_t *st, void *win, uint32_t theme) {
+    int night = (theme == 1U);
+    const char *fg = night ? "#F2F7FF" : "#080D11";
+    const char *mut = night ? "#9AB2CE" : "#4E5D70";
+    const char *acc = night ? "#62D8FF" : "#0066CC";
+    const char *reg = night ? "#54E3A0" : "#008A52";
+
+    void *fr = cp_sp_find(st, win, SPW_ART_FRAME);
+    if (fr) { ui_set_img(fr, night ? "AlbumFrame_Night" : "AlbumFrame_Day"); ui_inval(fr); }
+    cp_sp_set_color(st, win, SPW_SONG_TITLE, fg);
+    cp_sp_set_color(st, win, SPW_SONG_ARTIST, mut);
+    cp_sp_set_color(st, win, SPW_LYR_PREV, mut);
+    cp_sp_set_color(st, win, SPW_LYR_CUR, fg);
+    cp_sp_set_color(st, win, SPW_LYR_NEXT, mut);
+    cp_sp_set_color(st, win, SPW_TIME_L, mut);
+    cp_sp_set_color(st, win, SPW_TIME_R, mut);
+    void *pbg = cp_sp_find(st, win, SPW_PROG_BG);
+    if (pbg) { ui_set_style(pbg, "bg_color", night ? "#2A3E57" : "#C9D4E2"); ui_inval(pbg); }
+    void *pfg = cp_sp_find(st, win, SPW_PROG_FG);
+    if (pfg) { ui_set_style(pfg, "bg_color", acc); ui_inval(pfg); }
+
+    cp_sp_set_color(st, win, SPW_TR_HDR, mut);
+    cp_sp_set_color(st, win, SPW_TR_AVG_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_AVG_VAL, acc);
+    cp_sp_set_color(st, win, SPW_TR_AVG_UNIT, mut);
+    cp_sp_set_color(st, win, SPW_TR_KM_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_KM_VAL, fg);
+    cp_sp_set_color(st, win, SPW_TR_TM_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_TM_VAL, fg);
+    cp_sp_set_color(st, win, SPW_TR_NET_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_NET_VAL, fg);
+    cp_sp_set_color(st, win, SPW_TR_REG_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_REG_VAL, reg);
+    cp_sp_set_color(st, win, SPW_TR_SPD_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_SPD_VAL, fg);
+    cp_sp_set_color(st, win, SPW_TR_PK_LBL, mut);
+    cp_sp_set_color(st, win, SPW_TR_PK_VAL, fg);
+
+    cp_sp_set_color(st, win, SPW_CHRG_KWH, reg);
+    cp_sp_set_color(st, win, SPW_CHRG_META, mut);
+}
+
+static void cp_sp_update_dots(cp_state_t *st, void *win, uint32_t virt_pos, uint32_t total, uint32_t theme) {
+    int night = (theme == 1U);
+    const char *act_c = night ? "#FFFFFF" : "#080D11";
+    const char *ina_c = night ? "#566C87" : "#9AA7B8";
+    /* Center inside custom_sp_dots (x=152, w=80 -> center=40, matching OEM SubpageICON_EV @ x=167..217) */
+    int32_t total_w = (int32_t)(total * 6U + 8U + (total > 0U ? (total - 1U) * 6U : 0U));
+    int32_t cx = (80 - total_w) / 2;
+    if (cx < 0) cx = 0;
+
+    for (uint32_t i = 0; i < 5U; i++) {
+        void *d = cp_sp_find(st, win, SPW_DOT0 + i);
+        if (!d) continue;
+        if (i < total) {
+            int active = (i == virt_pos);
+            int32_t dw = active ? 14 : 6;
+            int32_t *f = (int32_t *)d;
+            f[0] = cx; f[1] = 2; f[2] = dw; f[3] = 6;
+            ui_set_style(d, "bg_color", active ? act_c : ina_c);
+            ui_set_vis(d, 1);
+            ui_inval(d);
+            cx += dw + 6;
+        } else {
+            ui_set_vis(d, 0);
+            ui_inval(d);
+        }
+    }
+    cp_sp_set_vis(st, win, SPW_DOTS, 1);
+}
+
+static void cp_sp_emit_state(cp_state_t *st, uint32_t virt_pos, uint32_t total, uint32_t kind, uint32_t chrg) {
+    uint32_t word = (virt_pos & 0xFFU) | ((total & 0xFFU) << 8)
+                  | ((kind & 0xFFU) << 16) | ((chrg & 0xFFU) << 24);
+    if (!st->sp_last_tx_sig_valid || word != st->sp_last_tx_word) {
+        st->sp_last_tx_sig_valid = 1U;
+        st->sp_last_tx_word = word;
+        cp_store_rel(&st->sp_state_word, word);
+        cp_store_rel(&st->sp_state_pending, 1U);
+    }
+}
+
+static void cp_sp_apply_visibility(cp_state_t *st, void *win, uint32_t kind, uint32_t total,
+                                   uint32_t theme, uint32_t chrg) {
+    if (st->sp_last_theme != (uint8_t)theme) {
+        st->sp_last_theme = (uint8_t)theme;
+        cp_sp_apply_theme(st, win, theme);
+    }
+    if (chrg == 3U) {
+        cp_sp_set_vis(st, win, SPW_DOTS, 0);
+        cp_sp_set_vis(st, win, SPW_LYRIC, 0);
+        cp_sp_set_vis(st, win, SPW_TRIP, 0);
+        cp_sp_set_vis(st, win, SPW_CHRG_BOX, 1);
+        cp_sp_emit_state(st, st->sp_virt_pos, total, kind, chrg);
+        return;
+    }
+    cp_sp_set_vis(st, win, SPW_CHRG_BOX, 0);
+    if (st->sp_flags == 0U || total <= 3U) {
+        cp_sp_set_vis(st, win, SPW_DOTS, 0);
+        cp_sp_set_vis(st, win, SPW_LYRIC, 0);
+        cp_sp_set_vis(st, win, SPW_TRIP, 0);
+        cp_sp_emit_state(st, st->sp_virt_pos, 3U, kind, chrg);
+        return;
+    }
+    cp_sp_set_vis(st, win, SPW_ICON_EV, 0);
+    cp_sp_set_vis(st, win, SPW_CHRG, 0);
+    cp_sp_set_vis(st, win, SPW_OEM1, kind == SP_KIND_OEM1 ? 1 : 0);
+    cp_sp_set_vis(st, win, SPW_OEM2, kind == SP_KIND_OEM2 ? 1 : 0);
+    cp_sp_set_vis(st, win, SPW_OEM3, kind == SP_KIND_OEM3 ? 1 : 0);
+    cp_sp_set_vis(st, win, SPW_LYRIC, kind == SP_KIND_LYRIC ? 1 : 0);
+    cp_sp_set_vis(st, win, SPW_TRIP, kind == SP_KIND_TRIP ? 1 : 0);
+    cp_sp_update_dots(st, win, st->sp_virt_pos, total, theme);
+    if (kind == SP_KIND_LYRIC && st->sp_hide_global_lyric) {
+        void *lb = ui_find_widget(st, 12U);
+        if (lb) { ui_set_vis(lb, 0); ui_inval(lb); }
+    }
+    cp_sp_emit_state(st, st->sp_virt_pos, total, kind, chrg);
+}
+
+static void cp_trip_reset(cp_state_t *st, uint32_t cur_trip_raw_d10) {
+    st->tr_trip_base_d10 = cur_trip_raw_d10;
+    st->tr_trip_d10 = 0U;
+    st->tr_drive_ms = 0U;
+    st->tr_move_ms = 0U;
+    st->tr_max_spd = 0U;
+    st->tr_max_pwr_w = 0U;
+    st->tr_dis_mws = 0ULL;
+    st->tr_reg_mws = 0ULL;
+    st->tr_spd_ms = 0ULL;
+    st->tr_last_ui_tick = 0U;
+    st->tr_last_tx_tick = 0U;
+}
+
+static void cp_trip_refresh_ui(cp_state_t *st, void *win) {
+    char buf[48];
+    uint64_t net_mws = (st->tr_dis_mws >= st->tr_reg_mws) ? (st->tr_dis_mws - st->tr_reg_mws) : 0ULL;
+    uint32_t net_x100 = cp_udiv64_32(net_mws, 36000000U);
+    uint32_t reg_x100 = cp_udiv64_32(st->tr_reg_mws, 36000000U);
+    uint32_t chrg_x100 = cp_udiv64_32(st->tr_chrg_mws, 36000000U);
+    uint32_t drive_sec = cp_udiv32(st->tr_drive_ms, 1000U);
+    uint32_t avg_spd = (st->tr_move_ms >= 1000U) ? cp_udiv64_32(st->tr_spd_ms, st->tr_move_ms) : 0U;
+
+    if (st->tr_chrg_flag == 3U) {
+        char *p = cp_put_str(buf, "已充 ");
+        cp_fmt_fixed2(p, chrg_x100, " kWh");
+        cp_sp_set_text(st, win, SPW_CHRG_KWH, buf);
+        p = cp_put_str(buf, "SOC ");
+        p = cp_put_u32(p, st->tr_soc_pct);
+        p = cp_put_str(p, "%");
+        *p = '\0';
+        cp_sp_set_text(st, win, SPW_CHRG_META, buf);
+        return;
+    }
+
+    /* Header: SOC + remaining range */
+    char *p = cp_put_str(buf, "本次行程 · SOC ");
+    p = cp_put_u32(p, st->tr_soc_pct);
+    p = cp_put_str(p, "% · ");
+    p = cp_put_u32(p, st->tr_range_km);
+    p = cp_put_str(p, "km");
+    *p = '\0';
+    cp_sp_set_text(st, win, SPW_TR_HDR, buf);
+
+    /* Avg consumption kWh/100km (exact Wh/km * 10 = net_mws / (trip_d10 * 360000)) */
+    if (st->tr_trip_d10 >= 2U) {
+        uint32_t wh_x10 = cp_udiv64_32(net_mws, 360000U);
+        uint32_t avg_x10 = cp_udiv32(wh_x10, st->tr_trip_d10);
+        if (avg_x10 > 999U) avg_x10 = 999U;
+        cp_fmt_fixed1(buf, avg_x10, "");
+    } else {
+        cp_name_copy(buf, "--.-", sizeof(buf));
+    }
+    cp_sp_set_text(st, win, SPW_TR_AVG_VAL, buf);
+
+    cp_fmt_fixed1(buf, st->tr_trip_d10, " km");
+    cp_sp_set_text(st, win, SPW_TR_KM_VAL, buf);
+
+    cp_fmt_mmss(buf, drive_sec);
+    cp_sp_set_text(st, win, SPW_TR_TM_VAL, buf);
+
+    cp_fmt_fixed2(buf, net_x100, " kWh");
+    cp_sp_set_text(st, win, SPW_TR_NET_VAL, buf);
+
+    cp_fmt_fixed2(buf, reg_x100, " kWh");
+    cp_sp_set_text(st, win, SPW_TR_REG_VAL, buf);
+
+    p = cp_put_u32(buf, avg_spd);
+    p = cp_put_str(p, " / ");
+    p = cp_put_u32(p, st->tr_max_spd);
+    p = cp_put_str(p, " km/h");
+    *p = '\0';
+    cp_sp_set_text(st, win, SPW_TR_SPD_VAL, buf);
+
+    cp_fmt_fixed1(buf, cp_udiv32(st->tr_max_pwr_w, 100U), " kW");
+    cp_sp_set_text(st, win, SPW_TR_PK_VAL, buf);
+}
+
+static void cp_trip_queue_snapshot(cp_state_t *st) {
+    if (cp_load_acq(&st->trip_tx_pending) != 0U) return;
+    uint8_t *f = st->trip_tx_frame;
+    f[0] = 0xFF; f[1] = 0x5A; f[2] = 0xFF; f[3] = 0xA5;
+    wr_le32(f + 4U, CP_FRAME_TYPE);
+    wr_le32(f + 8U, 28U);
+    wr_le32(f + 12U, 32U);
+    uint8_t *p = f + 16U;
+    uint32_t drive_sec = cp_udiv32(st->tr_drive_ms, 1000U);
+    uint32_t dis_wh_x10 = cp_udiv64_32(st->tr_dis_mws, 360000U);
+    uint32_t reg_wh_x10 = cp_udiv64_32(st->tr_reg_mws, 360000U);
+    uint32_t chrg_wh_x10 = cp_udiv64_32(st->tr_chrg_mws, 360000U);
+    uint64_t net_mws = (st->tr_dis_mws >= st->tr_reg_mws) ? (st->tr_dis_mws - st->tr_reg_mws) : 0ULL;
+    uint32_t avg_x10 = 0U;
+    if (st->tr_trip_d10 >= 2U) {
+        avg_x10 = cp_udiv32(cp_udiv64_32(net_mws, 360000U), st->tr_trip_d10);
+        if (avg_x10 > 999U) avg_x10 = 999U;
+    }
+    wr_le32(p + 0U, st->tr_trip_d10);
+    wr_le32(p + 4U, drive_sec);
+    wr_le32(p + 8U, dis_wh_x10);
+    wr_le32(p + 12U, reg_wh_x10);
+    wr_le32(p + 16U, chrg_wh_x10);
+    p[20] = (uint8_t)(avg_x10 & 0xFFU); p[21] = (uint8_t)(avg_x10 >> 8);
+    p[22] = (uint8_t)(st->tr_volt_v & 0xFFU); p[23] = (uint8_t)(st->tr_volt_v >> 8);
+    uint16_t cu = (uint16_t)((int16_t)st->tr_curr_a);
+    p[24] = (uint8_t)(cu & 0xFFU); p[25] = (uint8_t)(cu >> 8);
+    p[26] = st->tr_soc_pct; p[27] = st->tr_chrg_flag;
+    p[28] = (uint8_t)(st->tr_spd_kmh & 0xFFU); p[29] = (uint8_t)(st->tr_spd_kmh >> 8);
+    p[30] = (uint8_t)(st->tr_range_km & 0xFFU); p[31] = (uint8_t)(st->tr_range_km >> 8);
+    f[48] = 0xFF; f[49] = 0xA5; f[50] = 0xFF; f[51] = 0x5A;
+    cp_store_rel(&st->trip_tx_pending, 1U);
+}
+
+/* Sample live 112B MCU struct (0x2207df78) at 5 Hz with pure-integer trapezoidal integration */
+static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_ms) {
+    if (!c) return;
+    if (!st->tr_inited) {
+        st->tr_inited = 1U;
+        st->tr_last_tick = now_ms;
+        st->tr_trip_base_d10 = rd_le32(c + 0x18U);
+        return;
+    }
+    uint32_t dt_ms = now_ms - st->tr_last_tick;
+    if (dt_ms < 200U) return;
+    st->tr_last_tick = now_ms;
+    if (dt_ms > 5000U) return; /* Ignore boot/sleep jumps */
+
+    uint32_t trip_raw_d10 = rd_le32(c + 0x18U);
+    uint32_t w1c = rd_le32(c + 0x1CU);
+    uint32_t w20 = rd_le32(c + 0x20U);
+    uint32_t w24 = rd_le32(c + 0x24U);
+    uint32_t w28 = rd_le32(c + 0x28U);
+    uint32_t chrg = (rd_le32(c + 0x44U) >> 8) & 0xFFU;
+
+    uint32_t spd_kmh = w1c & 0xFFFFU;
+    int32_t  motor_rpm = (int32_t)(w1c >> 16) - 32768;
+    uint32_t pwr_raw = w20 & 0x7FFFU;
+    uint32_t volt_v = w20 >> 16;
+    uint32_t curr_raw = w24 & 0xFFFFU;
+    int32_t  curr_a = (int32_t)curr_raw - 1000;
+    if (curr_a < -1000) curr_a = -1000;
+    if (curr_a > 1000) curr_a = 1000;
+    uint32_t range_km = w24 >> 16;
+    uint32_t chrg_min = w28 & 0xFFFFU;
+    uint32_t soc_pct = (w28 >> 16) & 0xFFU;
+    if (soc_pct > 100U) soc_pct = 100U;
+
+    st->tr_spd_kmh = spd_kmh;
+    st->tr_motor_rpm = motor_rpm;
+    st->tr_volt_v = volt_v;
+    st->tr_curr_a = curr_a;
+    st->tr_range_km = range_km;
+    st->tr_chrg_min = chrg_min;
+    st->tr_soc_pct = (uint8_t)soc_pct;
+    st->tr_chrg_flag = (uint8_t)chrg;
+
+    int valid_vi = (volt_v >= 100U && volt_v <= 1000U);
+    int32_t p_watts = valid_vi ? ((int32_t)volt_v * curr_a) : 0;
+
+    if (chrg == 3U) {
+        if (!st->tr_in_chrg) {
+            st->tr_in_chrg = 1U;
+            st->tr_chrg_mws = 0ULL;
+        }
+        uint32_t chrg_p_w = (pwr_raw > 0U && pwr_raw < 3000U)
+                ? (pwr_raw * 100U)
+                : (uint32_t)(p_watts < 0 ? -p_watts : p_watts);
+        st->tr_chrg_mws += (uint64_t)chrg_p_w * dt_ms;
+        st->tr_prev_pwr_w = 0;
+    } else {
+        st->tr_in_chrg = 0U;
+        if (trip_raw_d10 < st->tr_trip_base_d10) {
+            st->tr_trip_base_d10 = trip_raw_d10;
+        }
+        st->tr_trip_d10 = trip_raw_d10 - st->tr_trip_base_d10;
+        if (spd_kmh > 0U || p_watts > 500 || p_watts < -500) {
+            st->tr_drive_ms += dt_ms;
+        }
+        if (spd_kmh > 0U && spd_kmh < 300U) {
+            st->tr_move_ms += dt_ms;
+            st->tr_spd_ms += (uint64_t)spd_kmh * dt_ms;
+            if (spd_kmh > st->tr_max_spd) st->tr_max_spd = spd_kmh;
+        }
+        if (valid_vi) {
+            int32_t avg_p = (p_watts + st->tr_prev_pwr_w) / 2;
+            if (avg_p >= 0) {
+                st->tr_dis_mws += (uint64_t)avg_p * dt_ms;
+                if ((uint32_t)p_watts > st->tr_max_pwr_w) st->tr_max_pwr_w = (uint32_t)p_watts;
+            } else {
+                st->tr_reg_mws += (uint64_t)(-avg_p) * dt_ms;
+            }
+            st->tr_prev_pwr_w = p_watts;
+        }
+    }
+
+    if (st->tr_last_ui_tick == 0U || (now_ms - st->tr_last_ui_tick) >= 1000U) {
+        st->tr_last_ui_tick = now_ms;
+        uint32_t kind = cp_sp_kind_at(st->sp_flags, st->sp_virt_pos);
+        if (chrg == 3U || kind == SP_KIND_TRIP) {
+            cp_trip_refresh_ui(st, st->sp_root_win);
+        }
+    }
+    if (st->tr_last_tx_tick == 0U || (now_ms - st->tr_last_tx_tick) >= 2000U) {
+        st->tr_last_tx_tick = now_ms;
+        cp_trip_queue_snapshot(st);
+    }
+}
+
+/* Hook #4 C handler (replaces bl 0x201907e8 at 0x2019191c) */
+int cp_subpage_hook(void *prev, const void *cur, void *win) {
+    cp_state_t *st = g_cp;
+    if (!st || !cur || !win) {
+#ifdef HOST_TEST
+        return host_subpage_render(prev, cur, win);
+#else
+        return OEM_SUBPAGE_RENDER(prev, cur, win);
+#endif
+    }
+    const uint8_t *c = (const uint8_t *)cur;
+    st->mcu_cur_ptr = cur;
+
+    uint32_t w40 = rd_le32(c + 0x40U);
+    uint32_t mcu_idx = (w40 >> 1) & 0x0FU;
+    uint32_t mcu_tot = (w40 >> 6) & 0xFFU;
+    uint32_t chrg = (rd_le32(c + 0x44U) >> 8) & 0xFFU;
+    uint32_t theme = ((c[0x68U] & 0x3FU) == 1U) ? 1U : 2U;
+
+    /* Passthrough untouched on non-EV clusters (mcu_tot != 3) or when all custom subpages are off */
+    if (mcu_tot != 3U || st->sp_flags == 0U) {
+        cp_sp_set_vis(st, win, SPW_DOTS, 0);
+        cp_sp_set_vis(st, win, SPW_LYRIC, 0);
+        cp_sp_set_vis(st, win, SPW_TRIP, 0);
+        cp_sp_set_vis(st, win, SPW_CHRG_BOX, (chrg == 3U) ? 1 : 0);
+        st->sp_last_chrg = (uint8_t)chrg;
+        st->sp_last_mcu_idx = (uint8_t)mcu_idx;
+#ifdef HOST_TEST
+        return host_subpage_render(prev, cur, win);
+#else
+        return OEM_SUBPAGE_RENDER(prev, cur, win);
+#endif
+    }
+
+    uint32_t total = cp_sp_total_pages(st->sp_flags);
+    if (!st->sp_inited) {
+        st->sp_inited = 1U;
+        st->sp_last_mcu_idx = (uint8_t)mcu_idx;
+        st->sp_virt_pos = (mcu_idx < 3U) ? (uint8_t)mcu_idx : 0U;
+        st->sp_last_chrg = (uint8_t)chrg;
+        st->sp_force_refresh = 1U;
+    }
+
+    if (chrg == 3U) {
+        st->sp_last_chrg = 3U;
+        st->sp_last_mcu_idx = (uint8_t)mcu_idx;
+        cp_sp_apply_visibility(st, win, cp_sp_kind_at(st->sp_flags, st->sp_virt_pos), total, theme, chrg);
+#ifdef HOST_TEST
+        return host_subpage_render(prev, cur, win);
+#else
+        return OEM_SUBPAGE_RENDER(prev, cur, win);
+#endif
+    }
+
+    int chrg_exited = (st->sp_last_chrg == 3U);
+    if (chrg_exited) {
+        st->sp_last_chrg = (uint8_t)chrg;
+        st->sp_last_mcu_idx = (uint8_t)mcu_idx;
+        st->sp_force_refresh = 1U;
+    }
+
+    int changed = st->sp_force_refresh || (st->sp_last_theme != (uint8_t)theme);
+    st->sp_force_refresh = 0U;
+
+    if (st->sp_virt_pos >= total) {
+        st->sp_virt_pos = 0U;
+        changed = 1;
+    }
+    if (mcu_idx < 3U && mcu_idx != st->sp_last_mcu_idx) {
+        uint32_t last_idx = (st->sp_last_mcu_idx < 3U) ? st->sp_last_mcu_idx : 0U;
+        uint32_t delta = mcu_idx + 3U - last_idx;
+        if (delta >= 3U) delta -= 3U;
+        if (delta == 1U) {
+            uint32_t nxt = (uint32_t)st->sp_virt_pos + 1U;
+            st->sp_virt_pos = (uint8_t)(nxt >= total ? 0U : nxt);
+            changed = 1;
+        } else if (delta == 2U) {
+            st->sp_virt_pos = (uint8_t)(st->sp_virt_pos == 0U ? (total - 1U) : (st->sp_virt_pos - 1U));
+            changed = 1;
+        }
+        st->sp_last_mcu_idx = (uint8_t)mcu_idx;
+    }
+
+    uint32_t kind = cp_sp_kind_at(st->sp_flags, st->sp_virt_pos);
+    int ret = 0;
+    if (chrg_exited || changed || kind < 3U) {
+        uint8_t fake_cur[112];
+        cp_memcpy(fake_cur, c, 112U);
+        uint32_t fw40 = rd_le32(fake_cur + 0x40U);
+        uint32_t oem_idx = (kind < 3U) ? kind : 0U;
+        fw40 = (fw40 & ~(0x0FU << 1)) | (oem_idx << 1);
+        wr_le32(fake_cur + 0x40U, fw40);
+#ifdef HOST_TEST
+        ret = host_subpage_render(prev, fake_cur, win);
+#else
+        ret = OEM_SUBPAGE_RENDER(prev, fake_cur, win);
+#endif
+    }
+
+    if (changed || chrg_exited || win != st->sp_root_win) {
+        cp_sp_apply_visibility(st, win, kind, total, theme, chrg);
+        if (kind == SP_KIND_TRIP) cp_trip_refresh_ui(st, win);
+    }
+    return ret;
+}
+
+static void cp_mirror_lyric_widget(cp_state_t *st, uint8_t wid, const char *txt) {
+    uint32_t target = 0xFFFFFFFFU;
+    if (wid == 6U) target = SPW_LYR_PREV;
+    else if (wid == 7U) target = SPW_LYR_CUR;
+    else if (wid == 8U) target = SPW_LYR_NEXT;
+    else if (wid == 30U) target = SPW_SONG_TITLE;
+    else if (wid == 31U) target = SPW_SONG_ARTIST;
+    if (target != 0xFFFFFFFFU) {
+        cp_sp_set_text(st, st->sp_root_win, target, txt);
+    }
+}
+
+/* =====================================================================
  * Single Widget Command Execution (runs strictly on AWTK main thread)
  * Returns touched widget pointer (for coalesced invalidation in batches).
  * ===================================================================== */
@@ -828,8 +1537,13 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
 
         if (sub == 1U) {
             ui_set_text(w, (const char *)tmp);
+            cp_mirror_lyric_widget(st, wid, (const char *)tmp);
         } else if (sub == 2U) {
-            ui_set_vis(w, (slen > 0 && tmp[0] == '1') ? 1 : 0);
+            int vis = (slen > 0 && tmp[0] == '1') ? 1 : 0;
+            if (wid == 12U && vis && st->sp_hide_global_lyric && (st->sp_flags & SP_FLAG_LYRIC)) {
+                vis = 0;
+            }
+            ui_set_vis(w, vis);
         } else if (sub == 3U) {
             ui_set_style(w, "text_color", (const char *)tmp);
         } else if (sub == 4U) {
@@ -1002,6 +1716,67 @@ static void *ui_exec_one(cp_state_t *st, uint8_t sub, const uint8_t *p, uint16_t
         return (void *)0;
     }
 
+    if (sub == 27U && len >= 1U) { /* Native subpage & lyric progress control */
+        uint8_t op = p[0];
+        void *win = st->sp_root_win;
+        uint32_t theme = (st->last_ui_oem_theme == 1U) ? 1U : 2U;
+        if (op == 0U && len >= 3U) {
+            uint8_t flags = (uint8_t)(p[1] & 0x03U);
+            uint8_t hide_g = (uint8_t)(p[2] ? 1U : 0U);
+            st->sp_flags = flags;
+            st->sp_hide_global_lyric = hide_g;
+            uint32_t total = cp_sp_total_pages(flags);
+            if (st->sp_virt_pos >= total) st->sp_virt_pos = 0U;
+            st->sp_force_refresh = 1U;
+            if (win) {
+                uint32_t kind = cp_sp_kind_at(flags, st->sp_virt_pos);
+                cp_sp_apply_visibility(st, win, kind, total, theme, st->tr_chrg_flag);
+                if (kind == SP_KIND_TRIP) cp_trip_refresh_ui(st, win);
+            }
+            if (hide_g && (flags & SP_FLAG_LYRIC)) {
+                void *lb = ui_find_widget(st, 12U);
+                if (lb) { ui_set_vis(lb, 0); ui_inval(lb); }
+            }
+        } else if (op == 1U && len >= 2U) {
+            uint32_t total = cp_sp_total_pages(st->sp_flags);
+            uint32_t target = (uint32_t)p[1];
+            if (target < total) {
+                st->sp_virt_pos = (uint8_t)target;
+                st->sp_force_refresh = 1U;
+                if (win) {
+                    uint32_t kind = cp_sp_kind_at(st->sp_flags, target);
+                    cp_sp_apply_visibility(st, win, kind, total, theme, st->tr_chrg_flag);
+                    if (kind == SP_KIND_TRIP) cp_trip_refresh_ui(st, win);
+                }
+            }
+        } else if (op == 2U && len >= 7U) {
+            uint32_t permille = rd_le16(p + 1U);
+            if (permille > 1000U) permille = 1000U;
+            uint32_t pos_sec = rd_le16(p + 3U);
+            uint32_t dur_sec = rd_le16(p + 5U);
+            void *pfg = cp_sp_find(st, win, SPW_PROG_FG);
+            if (pfg) {
+                int32_t pw = (int32_t)cp_udiv32(permille * (uint32_t)SP_PROG_MAX_W, 1000U);
+                ((int32_t *)pfg)[2] = pw;
+                ui_set_vis(pfg, pw > 0 ? 1 : 0);
+                ui_inval(pfg);
+            }
+            char tb[16];
+            cp_fmt_mmss(tb, pos_sec);
+            cp_sp_set_text(st, win, SPW_TIME_L, tb);
+            if (dur_sec > 0U) cp_fmt_mmss(tb, dur_sec);
+            else cp_name_copy(tb, "--:--", sizeof(tb));
+            cp_sp_set_text(st, win, SPW_TIME_R, tb);
+        } else if (op == 3U) {
+            const uint8_t *mc = (const uint8_t *)st->mcu_cur_ptr;
+            uint32_t base = mc ? rd_le32(mc + 0x18U) : (st->tr_trip_base_d10 + st->tr_trip_d10);
+            cp_trip_reset(st, base);
+            if (win) cp_trip_refresh_ui(st, win);
+            cp_trip_queue_snapshot(st);
+        }
+        return (void *)0;
+    }
+
     return (void *)0;
 }
 
@@ -1037,6 +1812,11 @@ static void ui_process_album_art(cp_state_t *st, const uint8_t *payload, uint32_
         if (aw) {
             ui_set_img(aw, "ALBM");
             ui_inval(aw);
+        }
+        void *saw = cp_sp_find(st, st->sp_root_win, SPW_ART);
+        if (saw) {
+            ui_set_img(saw, "ALBM");
+            ui_inval(saw);
         }
     }
 }
@@ -1183,6 +1963,25 @@ void cp_ui_tick(void) {
             st->last_ui_oem_theme = cur_theme;
             cp_store_rel(&st->oem_theme_val, cur_theme);
             cp_store_rel(&st->oem_theme_pending, 1U);
+            if (st->sp_root_win && st->sp_inited) {
+                uint32_t total = cp_sp_total_pages(st->sp_flags);
+                cp_sp_apply_visibility(st, st->sp_root_win,
+                                       cp_sp_kind_at(st->sp_flags, st->sp_virt_pos),
+                                       total, cur_theme, st->tr_chrg_flag);
+            }
+        }
+    }
+
+    /* 6. Sample live MCU telemetry struct (0x2207df78) for native trip/energy/charging monitor */
+    {
+#ifdef HOST_TEST
+        const uint8_t *mc = (const uint8_t *)st->mcu_cur_ptr;
+#else
+        const uint8_t *mc = st->mcu_cur_ptr ? (const uint8_t *)st->mcu_cur_ptr
+                                            : (const uint8_t *)OEM_MCU_CUR_ADDR;
+#endif
+        if (mc) {
+            cp_sample_telemetry(st, mc, cp_get_tick_ms());
         }
     }
 }
@@ -1589,6 +2388,7 @@ static void cp_rev_task(void *param) {
     cp_store_rel(&st->rev_enabled, 1U);
     cp_store_rel(&st->target_ip, CP_DEF_IP);
     cp_store_rel(&st->target_port, CP_DEF_TCP_PORT);
+    st->sp_flags = SP_FLAG_LYRIC | SP_FLAG_TRIP;
     st->backoff_ms = CP_BACKOFF_MIN;
 
     spsc_init(&st->ctrl_q, st->ctrl_buf, CP_CTRL_Q_SIZE);
@@ -1716,6 +2516,34 @@ static void cp_rev_task(void *param) {
             st->wp_rev_ack_pending = 0U;
             cp_mkframe24(st->wp_ack_frame, 26U, waw);
             if (OEM_FRT_SEND(st->tcp_sock, st->wp_ack_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                continue;
+            }
+        }
+
+        /* Flush pending native subpage state (subtype 27) back to head unit */
+        if (cp_load_acq(&st->sp_state_pending)) {
+            uint32_t sw = cp_load_acq(&st->sp_state_word);
+            cp_store_rel(&st->sp_state_pending, 0U);
+            cp_mkframe24(st->sp_state_frame, 27U, sw);
+            if (OEM_FRT_SEND(st->tcp_sock, st->sp_state_frame, 24U, 0U) < 1) {
+                OEM_FRT_CLOSE(st->tcp_sock);
+                st->tcp_sock = (void *)0;
+                st->tcp_rx_fill = 0;
+                OEM_VTASKDELAY(CP_BACKOFF_MIN);
+                continue;
+            }
+        }
+
+        /* Flush pending trip/energy/charging snapshot (subtype 28, 52B frame) */
+        if (cp_load_acq(&st->trip_tx_pending)) {
+            uint8_t tbuf[52];
+            cp_memcpy(tbuf, st->trip_tx_frame, 52U);
+            cp_store_rel(&st->trip_tx_pending, 0U);
+            if (OEM_FRT_SEND(st->tcp_sock, tbuf, 52U, 0U) < 1) {
                 OEM_FRT_CLOSE(st->tcp_sock);
                 st->tcp_sock = (void *)0;
                 st->tcp_rx_fill = 0;

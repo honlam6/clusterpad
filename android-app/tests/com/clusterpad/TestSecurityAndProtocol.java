@@ -620,6 +620,50 @@ public class TestSecurityAndProtocol {
                 "normal English song NOT filtered");
         check(!NavNotificationService.looksLikeNonMusicTitle("可惜我是水瓶座", "杨千嬅"),
                 "normal Chinese song NOT filtered");
-        System.out.println("[PASS] v3.8/v3.9/v3.10 helpers (VehicleIdentity E260S, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26, AssetSpec, split-map projection, AVRCP filter)");
+
+        // v4.0 sub 27 native subpages + TripHistoryStore sub 28 decode/archive/cost + AppConfig v4.0
+        byte[] spCfg = Protocol.subpageConfig(3, true);
+        check((spCfg[8] & 0xFF) == 27 && spCfg[16] == 0 && spCfg[17] == 3 && spCfg[18] == 1 && spCfg.length == 23,
+                "subpageConfig framing");
+        byte[] spJmp = Protocol.subpageJump(4);
+        check((spJmp[8] & 0xFF) == 27 && spJmp[16] == 1 && spJmp[17] == 4 && spJmp.length == 22,
+                "subpageJump framing");
+        byte[] spProg = Protocol.lyricProgress(500, 65, 130);
+        check((spProg[8] & 0xFF) == 27 && spProg[16] == 2 && spProg.length == 27,
+                "lyricProgress framing");
+        byte[] spRst = Protocol.tripReset();
+        check((spRst[8] & 0xFF) == 27 && spRst[16] == 3 && spRst.length == 21,
+                "tripReset framing");
+        List<byte[]> unbatched27 = Protocol.packAtomicBatches(Arrays.asList(spCfg, spJmp));
+        check(unbatched27.size() == 2 && (unbatched27.get(0)[8] & 0xFF) == 27, "sub 27 must NOT be batched");
+
+        java.nio.ByteBuffer tb = java.nio.ByteBuffer.allocate(32).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        tb.putInt(125);      // 12.5 km
+        tb.putInt(900);      // 15 min
+        tb.putInt(18500);    // 1.85 kWh discharged
+        tb.putInt(2500);     // 0.25 kWh regenerated -> net 1.60 kWh
+        tb.putInt(5000);     // 0.50 kWh charged
+        tb.putShort((short) 128);  // 12.8 kWh/100km
+        tb.putShort((short) 356);  // 356 V
+        tb.putShort((short) -25);  // -25 A regen
+        tb.put((byte) 78);         // 78% SOC
+        tb.put((byte) 0);          // driving
+        tb.putShort((short) 50);   // 50 km/h
+        tb.putShort((short) 310);  // 310 km range
+        TripHistoryStore.TripSnapshot snap = TripHistoryStore.TripSnapshot.decode(tb.array(), 0, 32, 1000L);
+        check(snap != null && Math.abs(snap.tripKm() - 12.5) < 0.001, "TripSnapshot km");
+        check(Math.abs(snap.netKwh() - 1.60) < 0.001 && Math.abs(snap.regenKwh() - 0.25) < 0.001, "TripSnapshot kWh");
+        check(Math.abs(snap.avgKwhPer100Km() - 12.8) < 0.001 && snap.currA == -25 && snap.socPct == 78, "TripSnapshot avg/curr/soc");
+        check(Math.abs(snap.estCostYuan(0.60) - 0.96) < 0.001, "TripSnapshot cost");
+        TripHistoryStore.TripRecord rec = new TripHistoryStore.TripRecord(123456L, 125, 900, 16000, 2500, 128);
+        List<TripHistoryStore.TripRecord> parsedRecs = TripHistoryStore.parseHistory(
+                TripHistoryStore.serializeHistory(java.util.Collections.singletonList(rec)));
+        check(parsedRecs.size() == 1 && parsedRecs.get(0).tripD10 == 125 && parsedRecs.get(0).netWhX10 == 16000,
+                "TripHistoryStore roundtrip");
+        check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
+                && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
+                && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
+        check("4.0".equals(AppConfig.APP_VERSION) && "4.0".equals(AppConfig.BUNDLED_FW_VERSION), "AppConfig v4.0");
+        System.out.println("[PASS] v3.8/v3.9/v3.10/v4.0 helpers (VehicleIdentity E260S, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26/27/28, TripHistoryStore, AssetSpec, split-map projection, AVRCP filter)");
     }
 }

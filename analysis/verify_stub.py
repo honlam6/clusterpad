@@ -22,12 +22,14 @@ STUB_SCAN = 0x10000
 HOOK1_VA = 0x2008EC80
 HOOK2_VA = 0x200524CC
 HOOK3_VA = 0x201B34A8
+HOOK4_VA = 0x2019191C
 HOOK2_STOCK = 0xE5850000
 HOOK3_STOCK = 0xEBFC04CD
+HOOK4_STOCK = 0xEBFFFBB1
 
 # Verified OEM target addresses used by cp_trampoline.s / cp_firmware.c
 ALLOWED_EXT = {
-    0x2008F7A0, 0x200524D0, 0x200B47E4,
+    0x2008F7A0, 0x200524D0, 0x200B47E4, 0x201907E8, 0x200526AC,
     0x2014CBF8, 0x2014D1E8, 0x20150E50, 0x2014F32C, 0x2015108C,
     0x2015039C, 0x20159CD4, 0x201B429C, 0x20157358, 0x200A48CC,
     0x200A4B20, 0x200A4BA4, 0x200AA0E8, 0x200AA2CC, 0x20113F48,
@@ -60,6 +62,7 @@ def verify_full():
         ("HOOK1(cmd114)", HOOK1_VA, 0xEA, syms["hook114"] if syms else None),
         ("HOOK2(sched)", HOOK2_VA, 0xEA, syms["rev_init"] if syms else None),
         ("HOOK3(awtk_step)", HOOK3_VA, 0xEB, syms["awtk_step_hook"] if syms else None),
+        ("HOOK4(subpage)", HOOK4_VA, 0xEB, syms["subpage_hook"] if syms else None),
     ]
     for name, va, want_op, want_target in expected:
         word = struct.unpack_from("<I", blob, va - BASE)[0]
@@ -80,11 +83,14 @@ def verify_full():
     md.skipdata = True
     insns = list(md.disasm(stub, STUB_VA))
 
-    # Use exact rodata boundary when available (fallback to string search)
-    rodata_off = stub.find(b"custom_date")
-    if syms and "JDEC_ZIGZAG" in syms:
-        rodata_off = min(rodata_off if rodata_off > 0 else len(stub), syms["JDEC_ZIGZAG"] - STUB_VA)
-    code_end_va = STUB_VA + (rodata_off if rodata_off > 0 else len(stub))
+    # Use exact .text end boundary exported by link_stub.py (fallback to symbol/string scan)
+    if syms and "__code_end" in syms:
+        code_end_va = int(syms["__code_end"])
+    else:
+        rodata_off = stub.find(b"custom_date")
+        if syms and "JDEC_ZIGZAG" in syms:
+            rodata_off = min(rodata_off if rodata_off > 0 else len(stub), syms["JDEC_ZIGZAG"] - STUB_VA)
+        code_end_va = STUB_VA + (rodata_off if rodata_off > 0 else len(stub))
     print(f"code region: 0x{STUB_VA:08x}..0x{code_end_va:08x} ({code_end_va - STUB_VA} bytes)")
 
     bad = 0
@@ -111,13 +117,16 @@ def verify_recovery():
     w1 = struct.unpack_from("<I", blob, HOOK1_VA - BASE)[0]
     w2 = struct.unpack_from("<I", blob, HOOK2_VA - BASE)[0]
     w3 = struct.unpack_from("<I", blob, HOOK3_VA - BASE)[0]
+    w4 = struct.unpack_from("<I", blob, HOOK4_VA - BASE)[0]
     op1, t1 = decode_branch(HOOK1_VA, w1)
     print(f"  HOOK1 @ 0x{HOOK1_VA:08x} = 0x{w1:08x} -> 0x{t1:08x}")
     print(f"  HOOK2 @ 0x{HOOK2_VA:08x} = 0x{w2:08x} (must be stock 0x{HOOK2_STOCK:08x})")
     print(f"  HOOK3 @ 0x{HOOK3_VA:08x} = 0x{w3:08x} (must be stock 0x{HOOK3_STOCK:08x})")
+    print(f"  HOOK4 @ 0x{HOOK4_VA:08x} = 0x{w4:08x} (must be stock 0x{HOOK4_STOCK:08x})")
     assert op1 == 0xEA and t1 == STUB_VA, f"recovery HOOK1 invalid: 0x{w1:08x} -> 0x{t1:08x}"
     assert w2 == HOOK2_STOCK, f"recovery HOOK2 mutated: 0x{w2:08x}"
     assert w3 == HOOK3_STOCK, f"recovery HOOK3 mutated: 0x{w3:08x}"
+    assert w4 == HOOK4_STOCK, f"recovery HOOK4 mutated: 0x{w4:08x}"
     assert app_off == 0x40000 and app_off + app_size <= 0x3C0000
     print("recovery checks PASSED")
     return True

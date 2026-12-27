@@ -51,6 +51,12 @@ public final class ReverseChannel {
 
         /** Received subtype 26 live uploaded wallpaper ACK from v3.9+ firmware. */
         default void onLiveWpAck(int seq, int status) {}
+
+        /** Received subtype 27 native subpage ring state from v4.0+ firmware. */
+        default void onSubpageState(int virtPos, int total, int kind, int chrgFlag) {}
+
+        /** Received subtype 28 trip/energy/charging snapshot from v4.0+ firmware. */
+        default void onTripTelemetry(TripHistoryStore.TripSnapshot snap) {}
     }
 
     public static final int DEFAULT_PORT = 10004;
@@ -233,6 +239,14 @@ public final class ReverseChannel {
         if (v <= 0) return false;
         int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
         return major > 3 || (major == 3 && minor >= 9);
+    }
+
+    /** v4.0+ adds Hook #4 native EV subpage ring (sub 27) and trip/energy/charging telemetry (sub 28). */
+    public boolean supportsNativeSubpages() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF;
+        return major >= 4;
     }
 
     /** Live OEM cluster Day/Night state reported by v3.7+ subtype 25 (0=unknown, 1=night Bg_1, 2=day Bg_2). */
@@ -710,16 +724,18 @@ public final class ReverseChannel {
                         int full = (major << 16) | minor;
                         if (full != fwVersion) {
                             fwVersion = full;
-                            String cap = supportsLiveWallpaper()
+                            String cap = supportsNativeSubpages()
+                                    ? " (v4.0 C引擎·原生4/5功能块·实时行程电耗·热推壁纸·640×352投屏)"
+                                    : supportsLiveWallpaper()
                                     ? " (v3.9 C引擎·实时热推壁纸sub26·640×352高清投屏·硬件日夜同步)"
                                     : supportsHdStream()
                                     ? " (v3.7 C引擎·640×352高清无黑边·硬件日夜同步·真实透明)"
                                     : supportsSafeBitmap()
                                     ? " (v3.6 C引擎·graphic_buffer安全锁·RGBA8888·可靠UDP+ACK)"
                                     : supportsVideoAck()
-                                    ? " (v3.4旧版·请升级v3.9修复投屏显存崩溃)"
+                                    ? " (v3.4旧版·请升级v4.0修复投屏显存崩溃)"
                                     : supportsV3()
-                                    ? " (v3.x旧版·请升级v3.9修复投屏显存崩溃)"
+                                    ? " (v3.x旧版·请升级v4.0修复投屏显存崩溃)"
                                     : (supportsGeometryFix() ? " (支持安全几何/自动排版)" : " (旧固件)");
                             AppLog.log(appCtx, "REV", "仪表固件版本: " + firmwareVersionLabel() + cap);
                         }
@@ -774,6 +790,35 @@ public final class ReverseChannel {
                     Listener pl = primaryListener;
                     if (pl != null) pl.onLiveWpAck(seq, status);
                     for (Listener l : listeners) l.onLiveWpAck(seq, status);
+                }
+                break;
+            }
+            case 27: {
+                if (plen >= 4) {
+                    int vpos = data[off] & 0xFF;
+                    int tot = data[off + 1] & 0xFF;
+                    int kind = data[off + 2] & 0xFF;
+                    int chrg = data[off + 3] & 0xFF;
+                    TripHistoryStore.updateSubpageState(vpos, tot, kind, chrg);
+                    Listener pl = primaryListener;
+                    if (pl != null) pl.onSubpageState(vpos, tot, kind, chrg);
+                    for (Listener l : listeners) l.onSubpageState(vpos, tot, kind, chrg);
+                }
+                break;
+            }
+            case 28: {
+                TripHistoryStore.TripSnapshot snap = TripHistoryStore.TripSnapshot.decode(
+                        data, off, plen, System.currentTimeMillis());
+                if (snap != null) {
+                    TripHistoryStore.TripRecord archived = TripHistoryStore.onSnapshot(appCtx, snap);
+                    if (archived != null && appCtx != null) {
+                        AppLog.log(appCtx, "TRIP", String.format(java.util.Locale.US,
+                                "已自动归档行程: %.1fkm · 净%.2fkWh · %.1f/百km",
+                                archived.tripD10 / 10.0, archived.netWhX10 / 10000.0, archived.avgKwh100X10 / 10.0));
+                    }
+                    Listener pl = primaryListener;
+                    if (pl != null) pl.onTripTelemetry(snap);
+                    for (Listener l : listeners) l.onTripTelemetry(snap);
                 }
                 break;
             }

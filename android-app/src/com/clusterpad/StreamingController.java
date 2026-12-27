@@ -965,7 +965,11 @@ public final class StreamingController {
         sb.append("=== ClusterPad v").append(AppConfig.APP_VERSION).append(" 投屏与壁纸热推探测 ===\n");
         sb.append("仪表固件: ").append(rev.firmwareVersionLabel())
                 .append(" | hd=").append(rev.supportsHdStream())
-                .append(" | liveWp(sub26)=").append(rev.supportsLiveWallpaper()).append("\n");
+                .append(" | liveWp(sub26)=").append(rev.supportsLiveWallpaper())
+                .append(" | nativeSubpage(sub27/28)=").append(rev.supportsNativeSubpages()).append("\n");
+        sb.append("原生功能块: 第").append(TripHistoryStore.getSubpagePos() + 1)
+                .append("/").append(TripHistoryStore.getSubpageTotal())
+                .append("块 (").append(TripHistoryStore.subpageKindLabel(TripHistoryStore.getSubpageKind(), TripHistoryStore.getSubpageChrg())).append(")\n");
         sb.append("壁纸热推状态: ").append(LiveWallpaperPusher.statusSummary()).append("\n");
         sb.append("当前投屏选项: engine=").append(castEngine(ctx))
                 .append(" target=").append(targetAppPackage(ctx))
@@ -999,6 +1003,7 @@ public final class StreamingController {
         } catch (Throwable t) {
             sb.append("ADB screencap 测速 err=").append(t.getMessage()).append("\n");
         }
+        sb.append("VHAL 只读探测: ").append(VhalProbe.runReadOnlyProbe(ctx)).append("\n");
         String out = sb.toString();
         AppLog.log(ctx, "CAST_PROBE", "\n" + out);
         return out;

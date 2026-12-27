@@ -15,6 +15,7 @@
 .global hook114
 .global rev_init
 .global awtk_step_hook
+.global subpage_hook
 
 /* ------------------------------------------------------------------
  * Hook #1: cmd 114 dispatcher @ 0x2008EC80 -> b STUB_VA (hook114)
@@ -56,5 +57,15 @@ awtk_step_hook:
     pop     {r0-r3, r12, lr}
     ldr     r12, =MAIN_LOOP_STEP
     bx      r12
+
+/* ------------------------------------------------------------------
+ * Hook #4: driving-page subpage wrapper @ 0x2019191C (replaces bl 0x201907e8)
+ * Entry regs: r0 = prev (112B), r1 = cur (112B), r2 = driving_page win.
+ * Preserves 8-byte AAPCS stack alignment and returns r0 from cp_subpage_hook.
+ * ------------------------------------------------------------------ */
+subpage_hook:
+    push    {r4, lr}
+    bl      cp_subpage_hook
+    pop     {r4, pc}
 
     .ltorg

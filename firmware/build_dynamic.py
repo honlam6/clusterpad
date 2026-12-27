@@ -36,6 +36,10 @@ HOOK3_VA = 0x201B34A8                # main_loop_simple_run -> bl awtk_step_hook
 HOOK3_OFF = HOOK3_VA - BASE
 HOOK3_DISP = 0xEBFC04CD              # displaced insn: bl 0x200b47e4 (main_loop_step)
 
+HOOK4_VA = 0x2019191C                # subpage wrapper -> bl subpage_hook
+HOOK4_OFF = HOOK4_VA - BASE
+HOOK4_DISP = 0xEBFFFBB1              # displaced insn: bl 0x201907e8 (subpage renderer)
+
 APP_OFF = 0x40000
 BANI_OFF = 0x3C0000
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -154,6 +158,14 @@ def patch_code(blob, stub, syms):
         struct.pack_into("<I", blob, HOOK3_OFF, enc_bl(HOOK3_VA, syms["awtk_step_hook"]))
     else:
         print("hook3 skipped (recovery stub)")
+
+    # Hook #4: driving-page subpage wrapper -> bl subpage_hook (native 4th/5th subpages!)
+    if "subpage_hook" in syms:
+        disp4 = struct.unpack_from("<I", blob, HOOK4_OFF)[0]
+        assert disp4 == HOOK4_DISP, "unexpected insn at HOOK4: 0x%08x" % disp4
+        struct.pack_into("<I", blob, HOOK4_OFF, enc_bl(HOOK4_VA, syms["subpage_hook"]))
+    else:
+        print("hook4 skipped (recovery stub)")
 
     new_app_end = (STUB_OFF + len(stub) + 63) & ~63
     assert new_app_end <= BANI_OFF, "stub overflows into BANI section"
@@ -322,19 +334,103 @@ def build_ui(fw):
     for w in dyn_children:
         w.props = [(k, "false" if k == "visible" else v) for k, v in w.props]
 
+    # 5. Native EV Left-Wing Subpages (x=44..348, y=114..400, zero overlap with PiP @ x=368!)
+    #    a) Rounded pill indicator bar centered at x=192, y=409 (exact SubpageICON_EV row)
+    sp_dots = mk("view", 152, 409, 80, 10, {
+        "name": "custom_sp_dots",
+        "visible": "false",
+    }, [
+        mk("view", 0, 2, 6, 6, {
+            "name": f"sp_dot_{i}",
+            "visible": "false",
+            "style:normal:bg_color": "#566C87",
+            "style:normal:round_radius": "3",
+        }) for i in range(5)
+    ])
+
+    #    b) Native 4th subpage: Lyrics + Album cover + Progress bar + timers
+    sp_lyric = mk("view", 44, 114, 304, 286, {
+        "name": "custom_sp_lyric",
+        "visible": "false",
+    }, [
+        mk("image", 14, 16, 68, 68, {
+            "name": "sp_album_art",
+            "visible": "true",
+            "draw_type": "scale",
+            "image": "AlbumDefault",
+        }),
+        mk("image", 14, 16, 68, 68, {
+            "name": "sp_album_frame",
+            "visible": "true",
+            "draw_type": "scale",
+            "image": "AlbumFrame_Night",
+        }),
+        label("sp_song_title", 94, 20, 200, 30, "", 22, "#F2F7FF", "left"),
+        label("sp_song_artist", 94, 52, 200, 24, "", 16, "#9AB2CE", "left"),
+        label("sp_lyric_prev", 8, 102, 288, 28, "", 17, "#9AB2CE", "center"),
+        label("sp_lyric_cur", 6, 136, 292, 66, "等待歌词同步", 25, "#F2F7FF", "center"),
+        label("sp_lyric_next", 8, 208, 288, 28, "", 17, "#9AB2CE", "center"),
+        mk("view", 18, 250, 268, 5, {
+            "name": "sp_lyric_prog_bg",
+            "visible": "true",
+            "style:normal:bg_color": "#2A3E57",
+            "style:normal:round_radius": "3",
+        }),
+        mk("view", 18, 250, 0, 5, {
+            "name": "sp_lyric_prog_fg",
+            "visible": "false",
+            "style:normal:bg_color": "#62D8FF",
+            "style:normal:round_radius": "3",
+        }),
+        label("sp_lyric_time_l", 18, 259, 80, 20, "00:00", 14, "#9AB2CE", "left"),
+        label("sp_lyric_time_r", 206, 259, 80, 20, "--:--", 14, "#9AB2CE", "right"),
+    ])
+
+    #    c) Native 5th subpage: Real-time Trip & Energy consumption card (100% MCU struct derived)
+    sp_trip = mk("view", 44, 114, 304, 286, {
+        "name": "custom_sp_trip",
+        "visible": "false",
+    }, [
+        label("sp_trip_hdr", 16, 12, 272, 24, "本次行程", 17, "#9AB2CE", "left"),
+        label("sp_trip_avg_lbl", 16, 42, 96, 20, "平均电耗", 15, "#9AB2CE", "left"),
+        label("sp_trip_avg_val", 16, 62, 130, 40, "--.-", 34, "#62D8FF", "left"),
+        label("sp_trip_avg_unit", 148, 76, 130, 22, "kWh/100km", 15, "#9AB2CE", "left"),
+        label("sp_tr_km_lbl", 16, 114, 108, 24, "本次里程", 17, "#9AB2CE", "left"),
+        label("sp_tr_km_val", 130, 114, 158, 24, "0.0 km", 19, "#F2F7FF", "right"),
+        label("sp_tr_time_lbl", 16, 144, 108, 24, "行车时长", 17, "#9AB2CE", "left"),
+        label("sp_tr_time_val", 130, 144, 158, 24, "00:00", 19, "#F2F7FF", "right"),
+        label("sp_tr_net_lbl", 16, 174, 108, 24, "净耗电量", 17, "#9AB2CE", "left"),
+        label("sp_tr_net_val", 130, 174, 158, 24, "0.00 kWh", 19, "#F2F7FF", "right"),
+        label("sp_tr_reg_lbl", 16, 204, 108, 24, "动能回收", 17, "#9AB2CE", "left"),
+        label("sp_tr_reg_val", 130, 204, 158, 24, "0.00 kWh", 19, "#54E3A0", "right"),
+        label("sp_tr_spd_lbl", 16, 234, 108, 24, "均速/极速", 17, "#9AB2CE", "left"),
+        label("sp_tr_spd_val", 130, 234, 158, 24, "0 / 0 km/h", 18, "#F2F7FF", "right"),
+        label("sp_tr_pk_lbl", 16, 260, 108, 24, "峰值功率", 17, "#9AB2CE", "left"),
+        label("sp_tr_pk_val", 130, 260, 158, 24, "0.0 kW", 18, "#F2F7FF", "right"),
+    ])
+
+    #    d) Charging extra monitor row (sits cleanly beneath OEM subpageChrg @ y=372..404)
+    sp_chrg = mk("view", 60, 372, 260, 32, {
+        "name": "custom_sp_chrg",
+        "visible": "false",
+    }, [
+        label("sp_chrg_kwh", 0, 2, 152, 26, "已充 0.00 kWh", 18, "#54E3A0", "left"),
+        label("sp_chrg_meta", 152, 2, 108, 26, "SOC --%", 17, "#9AB2CE", "right"),
+    ])
+
     # Insert before OEM fault popups so safety alerts ALWAYS stay on top!
     insert_at = len(root.children)
     for i, ch in enumerate(root.children):
         if "Popups" in (ch.get("name") or ""):
             insert_at = i
             break
-    added = [date, nav_card, lyric_box] + dyn_children
+    added = [date, nav_card, lyric_box, sp_dots, sp_lyric, sp_trip, sp_chrg] + dyn_children
     root.children[insert_at:insert_at] = added
     new_page = repack.serialize_ui(root)
     rp = repack.parse_ui(new_page)
     assert repack.serialize_ui(rp) == new_page, "UI roundtrip mismatch"
     added_count = len(list(repack.walk(rp))) - before
-    assert added_count == 30, f"expected 30 added widgets, got {added_count}"
+    assert added_count == 68, f"expected 68 added widgets, got {added_count}"
     print("driving_page.bin: %d -> %d widgets (+%d), %d bytes" % (before, before + added_count, added_count, len(new_page)))
     fw.set_asset(page_name, new_page)
 
@@ -525,7 +621,7 @@ def sync_android_assets(stock_bytes, full_bytes, recovery_bytes, assets_bytes):
 
     manifest = "\n".join([
         "# Auto-generated by firmware/build_dynamic.py — DO NOT EDIT BY HAND",
-        "version=3.9",
+        "version=4.0",
         f"stock_code_sha256={code_region_sha256(stock_bytes)}",
         f"full_code_sha256={code_region_sha256(full_bytes)}",
         f"recovery_code_sha256={code_region_sha256(recovery_bytes)}",
@@ -534,9 +630,11 @@ def sync_android_assets(stock_bytes, full_bytes, recovery_bytes, assets_bytes):
         f"full_hook1=0x{read_u32(full_bytes, HOOK1_OFF):08x}",
         f"full_hook2=0x{read_u32(full_bytes, HOOK2_OFF):08x}",
         f"full_hook3=0x{read_u32(full_bytes, HOOK3_OFF):08x}",
+        f"full_hook4=0x{read_u32(full_bytes, HOOK4_OFF):08x}",
         f"recovery_hook1=0x{read_u32(recovery_bytes, HOOK1_OFF):08x}",
         f"recovery_hook2=0x{read_u32(recovery_bytes, HOOK2_OFF):08x}",
         f"recovery_hook3=0x{read_u32(recovery_bytes, HOOK3_OFF):08x}",
+        f"recovery_hook4=0x{read_u32(recovery_bytes, HOOK4_OFF):08x}",
         "",
     ])
     open(os.path.join(app_assets, "firmware_manifest.properties"), "w", encoding="utf-8").write(manifest)

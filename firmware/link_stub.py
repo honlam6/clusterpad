@@ -181,6 +181,7 @@ def link_flat(obj_paths, base_va=STUB_VA):
 
     image = bytearray()
     sec_va = {}
+    code_end_va = base_va
     for oi, si, s in placed:
         align = max(4, s["align"])
         pad = (-len(image)) & (align - 1)
@@ -189,13 +190,15 @@ def link_flat(obj_paths, base_va=STUB_VA):
         va = base_va + len(image)
         sec_va[(oi, si)] = (va, len(image))
         image.extend(s["data"])
+        if s["name"].startswith(".text"):
+            code_end_va = base_va + len(image)
 
     # Pad total size to 4-byte boundary
     if len(image) & 3:
         image.extend(b"\x00" * (4 - (len(image) & 3)))
 
     # Build global symbol table
-    global_syms = {}
+    global_syms = {"__code_end": code_end_va}
     for oi, obj in enumerate(objs):
         for sym in obj["syms"]:
             if sym["shndx"] != 0 and sym["bind"] in (1, 2) and sym["name"]:
@@ -265,6 +268,7 @@ def link_flat(obj_paths, base_va=STUB_VA):
     )
     assert "rev_init" in global_syms, "missing rev_init"
     assert "awtk_step_hook" in global_syms, "missing awtk_step_hook"
+    assert "subpage_hook" in global_syms, "missing subpage_hook"
     return bytes(image), global_syms
 
 
@@ -284,7 +288,7 @@ def build_stub(base_va=STUB_VA):
 
 if __name__ == "__main__":
     blob, syms = build_stub()
-    print(f"Built v3.0 C stub: {len(blob)} bytes @ 0x{STUB_VA:08x}..0x{STUB_VA + len(blob):08x}")
-    for k in ("hook114", "rev_init", "awtk_step_hook", "cp_boot_init", "cp_ui_tick", "cp_hook114_enqueue"):
+    print(f"Built v4.0 C stub: {len(blob)} bytes @ 0x{STUB_VA:08x}..0x{STUB_VA + len(blob):08x}")
+    for k in ("hook114", "rev_init", "awtk_step_hook", "subpage_hook", "cp_boot_init", "cp_ui_tick", "cp_hook114_enqueue", "cp_subpage_hook"):
         if k in syms:
             print(f"  {k:22s} = 0x{syms[k]:08x}")

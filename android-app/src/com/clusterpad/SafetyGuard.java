@@ -33,11 +33,13 @@ public class SafetyGuard {
     public static final long HOOK_VA = 0x2008EC80L;
     public static final long HOOK2_VA = 0x200524CCL;
     public static final long HOOK3_VA = 0x201B34A8L;
+    public static final long HOOK4_VA = 0x2019191CL;
     public static final long STUB_VA = 0x20289700L;
     public static final long STUB_FILE_OFF = 0x2C9700L;
     public static final long HOOK_FILE_OFF = HOOK_VA - 0x1FFC0000L;  // 0x0CEC80
     public static final long HOOK2_FILE_OFF = HOOK2_VA - 0x1FFC0000L; // 0x0924CC
     public static final long HOOK3_FILE_OFF = HOOK3_VA - 0x1FFC0000L; // 0x1F34A8
+    public static final long HOOK4_FILE_OFF = HOOK4_VA - 0x1FFC0000L; // 0x1D191C
 
     /** Official build manifest loaded from assets/firmware_manifest.properties (or injected in tests). */
     public static class Manifest {
@@ -46,14 +48,24 @@ public class SafetyGuard {
         public final String recoveryCodeSha256;
         public final String mcuappSha256;
         public final long mcuappSize;
-        public final int fullHook1, fullHook2, fullHook3;
-        public final int recoveryHook1, recoveryHook2, recoveryHook3;
+        public final int fullHook1, fullHook2, fullHook3, fullHook4;
+        public final int recoveryHook1, recoveryHook2, recoveryHook3, recoveryHook4;
         public final String version;
 
         public Manifest(String stockCodeSha256, String fullCodeSha256, String recoveryCodeSha256,
                         String mcuappSha256, long mcuappSize,
                         int fullHook1, int fullHook2, int fullHook3,
                         int recoveryHook1, int recoveryHook2, int recoveryHook3,
+                        String version) {
+            this(stockCodeSha256, fullCodeSha256, recoveryCodeSha256, mcuappSha256, mcuappSize,
+                    fullHook1, fullHook2, fullHook3, 0,
+                    recoveryHook1, recoveryHook2, recoveryHook3, 0, version);
+        }
+
+        public Manifest(String stockCodeSha256, String fullCodeSha256, String recoveryCodeSha256,
+                        String mcuappSha256, long mcuappSize,
+                        int fullHook1, int fullHook2, int fullHook3, int fullHook4,
+                        int recoveryHook1, int recoveryHook2, int recoveryHook3, int recoveryHook4,
                         String version) {
             this.stockCodeSha256 = norm(stockCodeSha256);
             this.fullCodeSha256 = norm(fullCodeSha256);
@@ -63,10 +75,12 @@ public class SafetyGuard {
             this.fullHook1 = fullHook1;
             this.fullHook2 = fullHook2;
             this.fullHook3 = fullHook3;
+            this.fullHook4 = fullHook4;
             this.recoveryHook1 = recoveryHook1;
             this.recoveryHook2 = recoveryHook2;
             this.recoveryHook3 = recoveryHook3;
-            this.version = version == null ? "3.3" : version;
+            this.recoveryHook4 = recoveryHook4;
+            this.version = version == null ? "4.0" : version;
         }
 
         private static String norm(String s) {
@@ -85,10 +99,12 @@ public class SafetyGuard {
                     parseHex32(p.getProperty("full_hook1", "0")),
                     parseHex32(p.getProperty("full_hook2", "0")),
                     parseHex32(p.getProperty("full_hook3", "0")),
+                    parseHex32(p.getProperty("full_hook4", "0")),
                     parseHex32(p.getProperty("recovery_hook1", "0")),
                     parseHex32(p.getProperty("recovery_hook2", "0")),
                     parseHex32(p.getProperty("recovery_hook3", "0")),
-                    p.getProperty("version", "3.3")
+                    parseHex32(p.getProperty("recovery_hook4", "0")),
+                    p.getProperty("version", "4.0")
             );
         }
 
@@ -295,6 +311,7 @@ public class SafetyGuard {
             int hook1 = readIntAt(raf, HOOK_FILE_OFF);
             int hook2 = readIntAt(raf, HOOK2_FILE_OFF);
             int hook3 = readIntAt(raf, HOOK3_FILE_OFF);
+            int hook4 = readIntAt(raf, HOOK4_FILE_OFF);
             long appEnd = (long) appOff + appSize;
 
             if (manifest == null || manifest.stockCodeSha256.isEmpty()) {
@@ -312,7 +329,8 @@ public class SafetyGuard {
             } else if (codeSha.equals(manifest.fullCodeSha256)
                     && hook1 == manifest.fullHook1
                     && hook2 == manifest.fullHook2
-                    && hook3 == manifest.fullHook3) {
+                    && hook3 == manifest.fullHook3
+                    && (manifest.fullHook4 == 0 || hook4 == manifest.fullHook4)) {
                 r.detectedMode = "full";
                 r.boundaryOk = true;
                 r.lines.add("3. 代码哈希: OK (v" + manifest.version + " C引擎完整包逐字节匹配, appEnd=0x"
@@ -320,7 +338,8 @@ public class SafetyGuard {
             } else if (codeSha.equals(manifest.recoveryCodeSha256)
                     && hook1 == manifest.recoveryHook1
                     && hook2 == manifest.recoveryHook2
-                    && hook3 == manifest.recoveryHook3) {
+                    && hook3 == manifest.recoveryHook3
+                    && (manifest.recoveryHook4 == 0 || hook4 == manifest.recoveryHook4)) {
                 r.detectedMode = "recovery";
                 r.boundaryOk = true;
                 r.lines.add("3. 代码哈希: OK (恢复模式包逐字节匹配, sha256=" + codeSha.substring(0, 12) + "…)");

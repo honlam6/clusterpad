@@ -110,8 +110,27 @@ public class NavNotificationService extends NotificationListenerService {
     private boolean ticking = false;
     private int tickCount = 0;
 
+    public static final String KEY_LYRIC_MODE = "lyric_display_mode"; // "both" | "native" | "overlay"
+    public static final String KEY_SUBPAGE_TRIP = "subpage_trip_enabled";
+
     private static volatile boolean listenerConnected = false;
     public static boolean isListenerConnected() { return listenerConnected; }
+    private long lastProgSentAt = 0;
+
+    public static void syncSubpageConfig(Context ctx) {
+        if (ctx == null) return;
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        String mode = sp.getString(KEY_LYRIC_MODE, "both");
+        boolean lyricOn = !"overlay".equals(mode);
+        boolean tripOn = sp.getBoolean(KEY_SUBPAGE_TRIP, true);
+        boolean hideGlobal = "native".equals(mode);
+        int flags = (lyricOn ? 1 : 0) | (tripOn ? 2 : 0);
+        Protocol.Sender s = Protocol.fromPrefs(ctx);
+        s.send(Protocol.subpageConfig(flags, hideGlobal));
+        if (hideGlobal) {
+            s.send(Protocol.setVisible(Protocol.ID_LYRIC_BOX, false));
+        }
+    }
 
     /** Last lyric lines pushed to the cluster, for the live preview. */
     private static volatile String lastPrev2 = "", lastPrev = "", lastCur = "", lastNext = "", lastNext2 = "";
@@ -142,6 +161,11 @@ public class NavNotificationService extends NotificationListenerService {
             (sp, key) -> {
                 if (ThemeState.KEY_BT_LYRICS.equals(key)) {
                     if (!sp.getBoolean(ThemeState.KEY_BT_LYRICS, true)) hideLyricBox();
+                } else if (KEY_LYRIC_MODE.equals(key) || KEY_SUBPAGE_TRIP.equals(key)) {
+                    syncSubpageConfig(this);
+                    styleDirty = true;
+                    lastShownKey = "";
+                    ui.post(this::mediaTick);
                 } else if (ThemeState.KEY_THEME.equals(key)
                         || ThemeState.KEY_THEME_AUTO.equals(key)
                         || ThemeState.KEY_THEME_MODE.equals(key)) {
@@ -559,6 +583,15 @@ public class NavNotificationService extends NotificationListenerService {
                 lastShownKey = sig;
                 showLyrics(prev2, prev, cur, next, next2);
             }
+        }
+        if (ReverseChannel.get().supportsNativeSubpages() && (now - lastProgSentAt >= 1000L)) {
+            lastProgSentAt = now;
+            long posMs = Math.max(0L, posBase + (long) ((now - wallBase) * speed));
+            long durMs = Math.max(0L, curDuration);
+            int pm = durMs > 0 ? (int) Math.min(1000L, (posMs * 1000L) / durMs) : 0;
+            int ps = (int) Math.min(65535L, posMs / 1000L);
+            int ds = (int) Math.min(65535L, durMs / 1000L);
+            Protocol.fromPrefs(this).send(Protocol.lyricProgress(pm, ps, ds));
         }
         runMarquee(now);
     }

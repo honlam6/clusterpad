@@ -427,6 +427,21 @@ public final class LanLogServer {
             j.put("castEngine", StreamingController.castEngine(ctx));
             j.put("liveWpSupported", rev.supportsLiveWallpaper());
             j.put("liveWpStatus", LiveWallpaperPusher.statusSummary());
+            j.put("nativeSubpages", rev.supportsNativeSubpages());
+            j.put("subpagePos", TripHistoryStore.getSubpagePos());
+            j.put("subpageTotal", TripHistoryStore.getSubpageTotal());
+            j.put("subpageLabel", TripHistoryStore.subpageKindLabel(TripHistoryStore.getSubpageKind(), TripHistoryStore.getSubpageChrg()));
+            j.put("lyricMode", sp.getString(NavNotificationService.KEY_LYRIC_MODE, "both"));
+            j.put("subpageTrip", sp.getBoolean(NavNotificationService.KEY_SUBPAGE_TRIP, true));
+            j.put("elecPrice", TripHistoryStore.getPricePerKwh(ctx));
+            TripHistoryStore.TripSnapshot ts = TripHistoryStore.getLatest();
+            if (ts != null) {
+                j.put("tripSummary", String.format(Locale.US,
+                        "%.1fkm · 净%.2fkWh · 回收%.2f · %.1f/百km · %dV %dA · SOC %d%%",
+                        ts.tripKm(), ts.netKwh(), ts.regenKwh(), ts.avgKwhPer100Km(), ts.voltV, ts.currA, ts.socPct));
+            } else {
+                j.put("tripSummary", "等待 v4.0+ 仪表遥测…");
+            }
             j.put("pipMode", StreamingController.pipModeEnabled(ctx));
             int[] pr = StreamingController.pipRect(ctx);
             j.put("pipX", pr[0]); j.put("pipY", pr[1]); j.put("pipW", pr[2]); j.put("pipH", pr[3]);
@@ -534,6 +549,20 @@ public final class LanLogServer {
                 int v = PixelOps.clamp(j.optInt("lyricOffsetMs", 0), -10000, 10000);
                 sp.edit().putInt("lyric_offset_ms", v).apply();
             }
+            if (j.has("lyricMode")) {
+                String lm = j.optString("lyricMode", "both");
+                if ("both".equals(lm) || "native".equals(lm) || "overlay".equals(lm)) {
+                    sp.edit().putString(NavNotificationService.KEY_LYRIC_MODE, lm).apply();
+                    NavNotificationService.syncSubpageConfig(ctx);
+                }
+            }
+            if (j.has("subpageTrip")) {
+                sp.edit().putBoolean(NavNotificationService.KEY_SUBPAGE_TRIP, j.optBoolean("subpageTrip", true)).apply();
+                NavNotificationService.syncSubpageConfig(ctx);
+            }
+            if (j.has("elecPrice")) {
+                TripHistoryStore.setPricePerKwh(ctx, j.optDouble("elecPrice", TripHistoryStore.DEFAULT_PRICE));
+            }
             if (j.has("pipMode")) {
                 StreamingController.setPipMode(ctx, j.optBoolean("pipMode", true));
             }
@@ -599,6 +628,18 @@ public final class LanLogServer {
                 LiveWallpaperPusher.pushCurrentThemeAsync(ctx, true);
             } else if ("live_wp_clear".equals(act)) {
                 LiveWallpaperPusher.clearAsync(ctx, ThemeState.isNight(ctx) ? 1 : 2);
+            } else if ("subpage_jump".equals(act)) {
+                Protocol.fromPrefs(ctx).send(Protocol.subpageJump(j.optInt("pos", 0)));
+            } else if ("trip_reset".equals(act)) {
+                TripHistoryStore.archiveCurrent(ctx);
+                Protocol.fromPrefs(ctx).send(Protocol.tripReset());
+            } else if ("vhal_probe".equals(act)) {
+                String rep = VhalProbe.runReadOnlyProbe(ctx);
+                JSONObject ok = new JSONObject();
+                ok.put("ok", true);
+                ok.put("report", rep);
+                ok.put("state", buildStateJson(ctx));
+                return ok.toString();
             } else if ("reset_wp_day".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day.png"));
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day_src"));

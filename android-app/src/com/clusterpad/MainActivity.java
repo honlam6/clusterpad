@@ -95,9 +95,10 @@ public class MainActivity extends Activity {
     private LinearLayout permBanner, pipTunerBox;
     private TextView tvPermStatus, tvMapStatus, tvLyricFontVal, tvLyricOffset;
     private TextView tvPipWVal, tvPipHVal, tvPipXVal, tvPipYVal, tvPipOpVal;
-    private Button btnMapToggle, btnMapShape, btnTargetApp, btnCastEngine, btnScaleMode, btnCropRegion, btnPipFold;
+    private TextView tvSubpageInfo, tvTripSummary;
+    private Button btnMapToggle, btnMapShape, btnTargetApp, btnCastEngine, btnScaleMode, btnCropRegion, btnPipFold, btnLyricMode;
     private final Button[] presetButtons = new Button[3];
-    private CheckBox cbAmap, cbBt, cbShowAlbum, cbDate;
+    private CheckBox cbAmap, cbBt, cbShowAlbum, cbDate, cbSubpageTrip;
     private SeekBar sbLyricFont, sbPipW, sbPipH, sbPipX, sbPipY, sbPipOp;
     private RadioGroup rgDayNight;
     private RadioButton rbFollowCar, rbForceDay, rbForceNight;
@@ -256,6 +257,14 @@ public class MainActivity extends Activity {
                     setStatus("壁纸已实时热推预览（建议满意后到「③ 刷写」固定）");
                 }
             });
+        }
+
+        @Override public void onSubpageState(int virtPos, int total, int kind, int chrgFlag) {
+            ui.post(MainActivity.this::refreshSubpageTripUi);
+        }
+
+        @Override public void onTripTelemetry(TripHistoryStore.TripSnapshot snap) {
+            ui.post(MainActivity.this::refreshSubpageTripUi);
         }
     };
 
@@ -1016,8 +1025,54 @@ public class MainActivity extends Activity {
             setStatus("已发送测试歌词");
         }), 0.24f);
         cMusic.addView(rLyrAct);
+        LinearLayout rLyrMode = row();
+        btnLyricMode = chipBtn(lyricModeLabel(), () -> {
+            String cur = sp.getString(NavNotificationService.KEY_LYRIC_MODE, "both");
+            String next = "both".equals(cur) ? "native" : ("native".equals(cur) ? "overlay" : "both");
+            sp.edit().putString(NavNotificationService.KEY_LYRIC_MODE, next).apply();
+            NavNotificationService.syncSubpageConfig(this);
+            refreshSubpageTripUi();
+            setStatus("歌词位置已设为：" + lyricModeLabel());
+        });
+        cbSubpageTrip = makeCheck("原生第5块：行程/实时电耗",
+                sp.getBoolean(NavNotificationService.KEY_SUBPAGE_TRIP, true), (v, checked) -> {
+                    if (loadingUi) return;
+                    sp.edit().putBoolean(NavNotificationService.KEY_SUBPAGE_TRIP, checked).apply();
+                    NavNotificationService.syncSubpageConfig(this);
+                    refreshSubpageTripUi();
+                });
+        addRow(rLyrMode, btnLyricMode, 0.44f);
+        addRow(rLyrMode, cbSubpageTrip, 0.56f);
+        addGap(cMusic, rLyrMode, 4);
         updateLyricOffsetLabel();
         addGap(l, cMusic, 8);
+
+        // 5. Native Subpage Ring & Real-Time Trip / Energy Card (v4.0+)
+        LinearLayout cTrip = card("原生功能块与实时能耗（v4.0+ 方向盘左/右切换）");
+        tvSubpageInfo = tv("当前功能块：等待 v4.0+ 仪表连接…", 12, 0xFF9AB4D1, false);
+        cTrip.addView(tvSubpageInfo);
+        tvTripSummary = tv("本次行程：暂无数据（需刷入 v4.0+ 固件后从仪表 MCU 实时采集）", 12, 0xFFEAF2FF, true);
+        addGap(cTrip, tvTripSummary, 3);
+        LinearLayout rTripAct = row();
+        addRow(rTripAct, chipBtn("归档清零", () -> {
+            TripHistoryStore.TripRecord rec = TripHistoryStore.archiveCurrent(this);
+            Protocol.fromPrefs(this).send(Protocol.tripReset());
+            refreshSubpageTripUi();
+            setStatus(rec != null ? String.format(Locale.US, "已归档 %.1fkm / %.2fkWh 并清零",
+                    rec.tripD10 / 10.0, rec.netWhX10 / 10000.0) : "已发送行程清零指令");
+        }), 0.25f);
+        addRow(rTripAct, chipBtn("行程账本", () ->
+                showTextScrollDialog("历史行程与电费账本", TripHistoryStore.formatHistoryReport(this))), 0.25f);
+        addRow(rTripAct, chipBtn("电价设置", this::showElecPriceDialog), 0.25f);
+        addRow(rTripAct, chipBtn("探测车况", () -> {
+            toast("正在只读探测车机 VHAL 属性…");
+            io.execute(() -> {
+                String rep = VhalProbe.runReadOnlyProbe(this);
+                ui.post(() -> showTextScrollDialog("车机 VHAL 只读属性探测（已写入日志）", rep));
+            });
+        }), 0.25f);
+        addGap(cTrip, rTripAct, 4);
+        addGap(l, cTrip, 8);
 
         // 5. Date & Day/Night Theme Card
         LinearLayout cDate = card("日期与日夜配色");
@@ -1786,6 +1841,73 @@ public class MainActivity extends Activity {
         sp.edit().putInt("lyric_offset_ms", nv).apply();
         updateLyricOffsetLabel();
         setStatus("歌词时间偏移：" + (nv >= 0 ? "+" : "") + (nv / 1000f) + "s");
+    }
+
+    private String lyricModeLabel() {
+        String m = sp.getString(NavNotificationService.KEY_LYRIC_MODE, "both");
+        if ("native".equals(m)) return "歌词：仅原生第4块";
+        if ("overlay".equals(m)) return "歌词：仅全局浮层";
+        return "歌词：双显(浮层+第4块)";
+    }
+
+    private void refreshSubpageTripUi() {
+        if (btnLyricMode != null) btnLyricMode.setText(lyricModeLabel());
+        if (cbSubpageTrip != null) {
+            boolean prev = loadingUi;
+            loadingUi = true;
+            cbSubpageTrip.setChecked(sp.getBoolean(NavNotificationService.KEY_SUBPAGE_TRIP, true));
+            loadingUi = prev;
+        }
+        if (tvSubpageInfo != null) {
+            if (!ReverseChannel.get().supportsNativeSubpages()) {
+                tvSubpageInfo.setText("当前固件：" + ReverseChannel.get().firmwareVersionLabel()
+                        + "（刷入 v4.0+ 后解锁原生 4/5 功能块与实时能耗）");
+            } else {
+                tvSubpageInfo.setText("当前功能块：第 " + (TripHistoryStore.getSubpagePos() + 1)
+                        + "/" + TripHistoryStore.getSubpageTotal() + " 块 · "
+                        + TripHistoryStore.subpageKindLabel(
+                                TripHistoryStore.getSubpageKind(), TripHistoryStore.getSubpageChrg()));
+            }
+        }
+        if (tvTripSummary != null) {
+            TripHistoryStore.TripSnapshot ts = TripHistoryStore.getLatest();
+            if (ts == null) {
+                tvTripSummary.setText("本次行程：暂无数据（需刷入 v4.0+ 固件后从仪表 MCU 实时采集）");
+            } else if (ts.isCharging()) {
+                tvTripSummary.setText(String.format(Locale.US,
+                        "充电中 · 已充 %.2f kWh · SOC %d%% · %dV %dA",
+                        ts.chargedKwh(), ts.socPct, ts.voltV, ts.currA));
+            } else {
+                double price = TripHistoryStore.getPricePerKwh(this);
+                tvTripSummary.setText(String.format(Locale.US,
+                        "本次 %.1fkm · 净%.2fkWh(回收%.2f) · %.1f/百km · 约¥%.2f · %dV %dA · SOC %d%%",
+                        ts.tripKm(), ts.netKwh(), ts.regenKwh(), ts.avgKwhPer100Km(),
+                        ts.estCostYuan(price), ts.voltV, ts.currA, ts.socPct));
+            }
+        }
+    }
+
+    private void showElecPriceDialog() {
+        EditText et = new EditText(this);
+        et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        et.setText(String.format(Locale.US, "%.2f", TripHistoryStore.getPricePerKwh(this)));
+        et.setTextColor(0xFFFFFFFF);
+        new AlertDialog.Builder(this)
+                .setTitle("设置电价（元 / kWh）")
+                .setMessage("用于估算本次行程及历史账本电费（默认 0.60 元/度）")
+                .setView(et)
+                .setPositiveButton("保存", (d, w) -> {
+                    try {
+                        double p = Double.parseDouble(et.getText().toString().trim());
+                        TripHistoryStore.setPricePerKwh(this, p);
+                        refreshSubpageTripUi();
+                        setStatus(String.format(Locale.US, "电价已设为 %.2f 元/度", TripHistoryStore.getPricePerKwh(this)));
+                    } catch (Exception ignored) {
+                        toast("请输入有效数字");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void selectTheme(String theme, boolean applyToCluster) {

@@ -107,6 +107,9 @@ public class ClusterBridgeService extends Service {
             sender.sendAllForce(UiStyle.lyricStyleFrames(this));
             sender.sendAllForce(UiStyle.navStyleFrames(this));
             NavNotificationService.replayMediaMeta(this);
+            if (ReverseChannel.get().supportsNativeSubpages()) {
+                NavNotificationService.syncSubpageConfig(this);
+            }
             if (ReverseChannel.get().supportsLiveWallpaper()) {
                 LiveWallpaperPusher.pushIfCustomExistsAsync(this);
             }

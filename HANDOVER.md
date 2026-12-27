@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v3.10 / 内置固件 v3.9）
+# ClusterPad 交接文档（App v4.0 / 内置固件 v4.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,30 +6,47 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-27（对应 **v3.10** App + **v3.9** 固件）
+> 最后更新：2026-12-27（对应 **v4.0** App + **v4.0** 固件）
 
 ---
 
-## 1. 当前交付状态（v3.10 App / v3.9 固件）
+## 1. 当前交付状态（v4.0 App / v4.0 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v3.10**（`versionCode=40`，`versionName="3.10"`，4 页签主界面 + 悬浮桌面框选 + `⚙ 高级` + `ℹ 免责/帮助`） |
-| 内置固件版本 | **v3.9**（**未改动已验证二进制/偏移**；`CP_FW_VER = 0x43500309U`，支持 `sub 26` 上传壁纸内存热推 + 640×352 投屏 + 硬件日夜同步） |
-| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `20056 B`），3-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8`）；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
+| App 版本 | **v4.0**（`versionCode=41`，`versionName="4.0"`，4 页签主界面 + 原生功能块/行程账本/VHAL 只读探测 + 悬浮桌面框选 + `⚙ 高级` + `ℹ 免责/帮助`） |
+| 内置固件版本 | **v4.0**（`CP_FW_VER = 0x43500400U`，新增 Hook #4 原生左翼功能块轮转 `sub 27` + 纯整数实时行程/电耗/充电监控 `sub 28`，保留 `sub 26` 壁纸热推 + `640×352` 投屏 + 硬件日夜同步） |
+| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `32104 B`，`.text` `30420 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
 | 仓库地址与可见性 | `honlam6/e260s-clusterpad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键固件与 U 盘包 SHA-256（v3.9 基准，v3.10 未变更）
+### 关键固件与 U 盘包 SHA-256（v4.0 基准）
 
-- 完整动态固件 `firmware/update_final.bin`：`27ea9e258e7fd58c5bcf13161e485aff252ff75a437e64bb62c1287fa6e17c90`
-- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`a373d7f2ffcc33956c8d7ac967e31838118c22845f648a1f0972dcfcc827ed1b`（MD5：`50649DCCCC5DF9F34E55D5F9B716CA1E`）
-- U 盘定制包 `firmware/udisk_packages/udisk_custom_v3.9.zip`：`a1ce6fb1079e20d646c6eedea3ceaea00abf36447d58f6e09ad4e233f67c16d1`（标准 `update/` 根目录结构 + `SW:V1.13-cp39` + 大写 MD5 格式；`release.yml` 已支持按 TAG 动态写入版本）
+- 完整动态固件 `firmware/update_final.bin`：`2d87013c5e2e85984f7357809c45333d6c097f6c1bfb9f1796fd28436ffa02c9`（`15551744 B`，`driving_page.bin` 294 → 362 控件）
+- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`63d5073558babf090f9b75f88cf5f16e660f5c13a4bf1e7f0accf06288a5d95d`（MD5：`3AC7915E755E0FA8844ED76B493C959D`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0b v4.0 核心升级（原生 4/5 功能块 + 纯整数行程/电耗/充电监控 + VHAL 只读探测）
+- **固件 Hook #4 原生左翼功能块轮转（`cp_trampoline.s` + `cp_firmware.c`）**：
+  - 经 `analysis/app.asm` 核验：`0x201918c8` 仅在 `0x2019191c` 调用 `bl 0x201907e8`（`0xEBFFFBB1`）渲染驾驶页左翼子页面；实车 `0x2207df78` 112B MCU 结构中 `+0x40` bits `[4:1]` 为 `subpage_idx`、`[13:6]` 为 `subpage_total`（EV=3）、`+0x44` bits `[15:8]` 为充电标志（`3` 显示 `subpageChrg`）、`+0x68` bits `[5:0]` 为日夜标志（`1`=夜间）。
+  - Hook #4（`subpage_hook` → `cp_subpage_hook`）**零修改 MCU**，通过 `(mcu_idx + 3 - last_mcu_idx) % 3` 方向差分驱动 3 / 4 / 5 页虚拟循环（`1`=右切，`2`=左切）；对 `chrg == 3` 或非 EV 集群（`mcu_tot != 3`）原样透传；使用栈拷贝 `fake_cur[112]` 调用原厂 `0x201907e8`，绝不改写全局 `0x2207df78`。
+  - ROMA 内置 `SubpageNum4_*`/`SubpageNum5_*` 实为 `3×90` 竖排资源，与 EV 横向 `SubpageICON_EV (50×8)` 不兼容；因此在 `driving_page.bin` 内 `x=152, y=409` 新增 5 颗圆角胶囊指示点 `custom_sp_dots`（激活点 `14×6`、其余 `6×6`），并自适应日夜配色。
+  - 全部 38 个新增原生子页控件均位于左翼安全区 `x=44..348, y=114..400`（与中央投屏画中画 `x=368` **零重叠**），且统一插入在 OEM `*Popups*` 之前，确保故障安全弹窗永远置顶。
+- **原生第 4 功能块：歌词 + 专辑封面 + 进度条（`custom_sp_lyric`）**：
+  - 自动镜像 `custom_lyric_1/2/3`、`custom_song_title/artist` 与 `ALBM`（`sub 23`）实时封面；通过 `sub 27 op=2` 接收播放进度千分比与 `mm:ss` 时间戳驱动 `sp_lyric_prog_fg`（`0..268px`）。
+  - App 支持 `双显(浮层+第4块)` / `仅原生第4块` / `仅全局浮层` 三档切换；`仅原生第4块` 会自动屏蔽中央 `custom_lyric_box`。
+- **原生第 5 功能块：实时行程/电耗/动能回收 + 充电增量监控（`custom_sp_trip` / `custom_sp_chrg`）**：
+  - 经 `analysis/app.asm` 核验 `0x2207df78` 字段偏移：`+0x14` `ODO_data`（km）、`+0x18` `Trip_data`（`0.1 km`）、`+0x1C` 低 16 位车速（km/h）与高 16 位电机转速（`raw - 32768`）、`+0x20` 低 15 位功率（`0.1 kW`）与高 16 位电池电压（V）、`+0x24` 低 16 位电流（`raw - 1000` A）与高 16 位剩余续航（km）、`+0x28` 低 16 位充电剩余分钟与 bits `[23:16]` SOC%。
+  - 通过 FreeRTOS `xTaskGetTickCount`（`0x200526ac`，92 处调用核验）在 `cp_ui_tick()` 以 **5 Hz 纯整数/64 位梯形积分**（自研 `cp_udiv32` / `cp_udiv64_32`，**零浮点、零 `__aeabi_*` 依赖**）累计本次里程、行车时长、净耗电量、动能回收、均速/极速、峰值功率，并在 `chrg == 3` 时于 `subpageChrg` 下方 `y=372..404` 展示本段已充 kWh 与 SOC。
+  - 通过 TCP `10004` `sub 27`（4B 功能块状态）与 `sub 28`（32B 遥测快照，52B 帧）回传车机；`TripHistoryStore.java` 负责解码、行程清零自动归档（最多 50 条）、电价估算（默认 `0.60 ¥/kWh`）与账本展示。
+- **VHAL 只读探测与安全门禁**：
+  - 新增 `VhalProbe.java`（反射只读调用 `CarPropertyManager.getPropertyList()` / `getProperty()`，绝不写入任何属性，也不假设任何第三方 App 数据可用），已接入 Tab ①「探测车况」按钮、手机控台 `vhal_probe` 与 `[CAST_PROBE]`。
+  - `SafetyGuard.java` 同步扩展 `HOOK4_VA = 0x2019191CL` 及 `firmware_manifest.properties` `full_hook4` / `recovery_hook4` 校验（保持全部硬门禁不变）；`link_stub.py` 导出精确 `.text` 结束边界 `__code_end` 供 `analysis/verify_stub.py` 避免误报 `.rodata` 数据表。
+- **验证状态**：GCC ASan/UBSan + TSan **12/12 通过**（含 >1.5 kWh 64 位无截断校验）；`build_dynamic.py --mode=all` 通过；精确 `.text` 分支扫描（`30420 B`）**`suspect=0`**；`run_tests.sh` **全部通过**；`build_apk.sh` 生成 APK v3 签名包 `ClusterPad.apk`（v4.0 / code 41）。待实车刷入 v4.0 固件后重点核验 `电流极性(+放电/-回收)`、`subpageChrg` 显示间距及 `[VHAL_PROBE]` 可读属性列表。
 
 ### 2.0a v3.10 核心升级（基于 v3.9 实车日志 `clusterpad_diag_20261227_234550.txt`）
 - **实车投屏根因结论**：

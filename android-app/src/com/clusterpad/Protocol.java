@@ -189,6 +189,34 @@ public class Protocol {
         return frame(26, p.array());
     }
 
+    /** subtype 27 (v4.0+): configure native subpage ring [op=0][u8 flags (bit0=lyric, bit1=trip)][u8 hideGlobal]. */
+    public static byte[] subpageConfig(int flags, boolean hideGlobalLyric) {
+        return frame(27, new byte[]{0, (byte) (flags & 0x03), (byte) (hideGlobalLyric ? 1 : 0)});
+    }
+
+    /** subtype 27 (v4.0+): jump directly to virtual subpage [op=1][u8 targetPos]. */
+    public static byte[] subpageJump(int targetPos) {
+        return frame(27, new byte[]{1, (byte) Math.max(0, targetPos)});
+    }
+
+    /** subtype 27 (v4.0+): update native lyric progress bar & timers [op=2][u16 permille][u16 posSec][u16 durSec]. */
+    public static byte[] lyricProgress(int permille, int posSec, int durSec) {
+        int pm = Math.max(0, Math.min(1000, permille));
+        int ps = Math.max(0, Math.min(65535, posSec));
+        int ds = Math.max(0, Math.min(65535, durSec));
+        ByteBuffer p = ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN);
+        p.put((byte) 2);
+        p.putShort((short) pm);
+        p.putShort((short) ps);
+        p.putShort((short) ds);
+        return frame(27, p.array());
+    }
+
+    /** subtype 27 (v4.0+): reset cluster trip/energy accumulator [op=3]. */
+    public static byte[] tripReset() {
+        return frame(27, new byte[]{3});
+    }
+
     /**
      * subtype 22 (v3.0+): Atomic Batch Commit! Packs multiple framed control messages
      * into one atomic AWTK main-thread transaction (coalesced single invalidate, zero flicker).
@@ -247,7 +275,7 @@ public class Protocol {
         int sub = (f[8] & 0xFF) | ((f[9] & 0xFF) << 8);
         int plen = (f[12] & 0xFF) | ((f[13] & 0xFF) << 8)
                 | ((f[14] & 0xFF) << 16) | ((f[15] & 0xFF) << 24);
-        if (sub <= 0 || sub == 10 || sub == 11 || sub == 20 || sub == 22 || sub == 23 || sub == 26) return false;
+        if (sub <= 0 || sub == 10 || sub == 11 || sub == 20 || sub == 22 || sub == 23 || sub == 26 || sub == 27) return false;
         return plen >= 0 && plen <= 1850 && plen + 20 == f.length;
     }
 
