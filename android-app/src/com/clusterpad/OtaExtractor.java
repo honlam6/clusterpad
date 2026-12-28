@@ -35,6 +35,8 @@ public final class OtaExtractor {
     private static final String KEY_LAST_ZIP = "last_ota_extract_zip";
 
     private static final String[] SCAN_DIRS = {
+            "/otadata",
+            "/data/otadata",
             "/cache",
             "/cache/recovery",
             "/data/ota_package",
@@ -93,12 +95,24 @@ public final class OtaExtractor {
         return out;
     }
 
+    private static String baseNameOf(String path) {
+        if (path == null) return "";
+        String low = path.toLowerCase(Locale.ROOT);
+        int slash = low.lastIndexOf('/');
+        return slash >= 0 ? low.substring(slash + 1) : low;
+    }
+
+    /** SGMW /otadata caches store full OTA zips named by their own 32-hex MD5 (no extension). */
+    public static boolean isMd5Named(String path) {
+        String base = baseNameOf(path);
+        return base.matches("[0-9a-f]{32}") || base.matches("[0-9a-f]{32}\\.zip");
+    }
+
     /** Returns true when a file name matches known cluster OTA package files. */
     public static boolean isInterestingName(String path) {
         if (path == null) return false;
         String low = path.toLowerCase(Locale.ROOT);
-        int slash = low.lastIndexOf('/');
-        String base = slash >= 0 ? low.substring(slash + 1) : low;
+        String base = baseNameOf(path);
         return base.equals("instrument.zip")
                 || base.equals("instrument.zip.md5")
                 || base.equals("instrument_versions.txt")
@@ -106,6 +120,7 @@ public final class OtaExtractor {
                 || base.equals("md5.txt")
                 || base.equals("update.bin")
                 || base.equals("mcuapp.bin")
+                || base.matches("[0-9a-f]{32}")
                 || (base.endsWith(".zip") && (base.contains("instrument") || base.contains("cluster")
                     || base.contains("ic") || base.contains("ota") || base.matches("[0-9a-f]{32}\\.zip")));
     }
@@ -155,7 +170,7 @@ public final class OtaExtractor {
                 // 2. Read-only LocalAdb scan for /cache, /data/ota*, /data/data/com.sgmw*
                 if (listener != null) listener.onProgress("正在通过 LocalAdb 只读探测系统 OTA 目录…");
                 String adbOut = LocalAdb.shell(ctx,
-                        "find /cache /data/ota_package /data/fota /data/update /data/vendor "
+                        "find /otadata /data/otadata /cache /data/ota_package /data/fota /data/update /data/vendor "
                         + "/data/data/com.sgmw.fota /data/data/com.sgmw.ota /data/data/com.sgmw.update "
                         + "-maxdepth 4 -type f 2>/dev/null | head -n 400");
                 if (adbOut != null) {
@@ -230,7 +245,8 @@ public final class OtaExtractor {
                         continue;
                     }
                     String low = path.toLowerCase(Locale.ROOT);
-                    if (low.endsWith(".zip") && !low.endsWith("instrument.zip") && !zipContainsClusterPayload(toPack)) {
+                    if ((low.endsWith(".zip") || isMd5Named(path)) && !low.endsWith("instrument.zip")
+                            && !zipContainsClusterPayload(toPack)) {
                         if (copiedTmp != null) {
                             //noinspection ResultOfMethodCallIgnored
                             copiedTmp.delete();

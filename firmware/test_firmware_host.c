@@ -594,7 +594,7 @@ int main(int argc, char **argv) {
         wr_le32(cur + 0x18, 100U); /* OEM trip = 10.0 km */
         /* 350 V, +50 A -> 17.5 kW (raw curr = 1050), spd = 36 km/h, range = 320 km, SOC = 80% */
         wr_le32(cur + 0x1C, 36U | ((32768U + 2500U) << 16));
-        wr_le32(cur + 0x20, (100U) | (350U << 16));
+        wr_le32(cur + 0x20, (175U) | (350U << 16));
         wr_le32(cur + 0x24, (1050U) | (320U << 16));
         wr_le32(cur + 0x28, (0U) | (80U << 16));
 
@@ -682,7 +682,8 @@ int main(int argc, char **argv) {
             g_mock_tick_ms += 1000U;
             cp_sample_telemetry(st, cur, g_mock_tick_ms);
         }
-        /* Switch to regen: -30A -> -10.5 kW for 40s (~0.116 kWh) */
+        /* Switch to regen: -30A / 10.5 kW for 40s (~0.116 kWh) */
+        wr_le32(cur + 0x20, (105U) | (350U << 16));
         wr_le32(cur + 0x24, (970U) | (320U << 16));
         for (int s = 0; s < 40; s++) {
             g_mock_tick_ms += 1000U;

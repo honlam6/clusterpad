@@ -80,6 +80,30 @@ public final class PermissionAutoGrant {
         return "未授权";
     }
 
+    /**
+     * Toggle the accessibility component off then on in Secure settings to force
+     * AccessibilityManagerService to rebind the service. Requires WRITE_SECURE_SETTINGS
+     * (granted once via ADB/su); returns true if the settings write succeeded.
+     */
+    public static boolean tryRebindAccessibility(Context ctx) {
+        if (ctx == null || !isAccessibilityGranted(ctx)) return false;
+        try {
+            android.content.ContentResolver cr = ctx.getContentResolver();
+            String acc = Settings.Secure.getString(cr, "enabled_accessibility_services");
+            if (acc == null || acc.isEmpty()) return false;
+            String stripped = acc.replace(A11Y_COMP, "");
+            while (stripped.contains("::")) stripped = stripped.replace("::", ":");
+            if (stripped.startsWith(":")) stripped = stripped.substring(1);
+            if (stripped.endsWith(":")) stripped = stripped.substring(0, stripped.length() - 1);
+            Settings.Secure.putString(cr, "enabled_accessibility_services", stripped);
+            Settings.Secure.putString(cr, "enabled_accessibility_services", acc);
+            Settings.Secure.putInt(cr, "accessibility_enabled", 1);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** One-line ADB command users can paste in any PC/phone ADB tool to grant ALL permissions permanently. */
     public static String adbGrantOneLiner() {
         return "adb shell \"" + buildFullGrantShell() + "\"";

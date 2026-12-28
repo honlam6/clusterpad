@@ -17,3 +17,7 @@ __pycache__/
 .venv/
 /build/
 /custom_assets/
+
+# wrangler local state
+.wrangler/
+worker/.dev.vars

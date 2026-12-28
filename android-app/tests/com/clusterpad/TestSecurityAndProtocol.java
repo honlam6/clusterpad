@@ -38,6 +38,7 @@ public class TestSecurityAndProtocol {
         testVehicleStatePolicy();
         testProtocolKeysAndBatches();
         testNavArbiterAndIcons();
+        testA11yNavParser();
         testMultiTimestampLrc();
         testFirmwareUpdaterMockServer();
         testQrCodeEncoder();
@@ -206,6 +207,44 @@ public class TestSecurityAndProtocol {
         check(!"NavTurn_Uturn".equals(NavController.iconName(-1, 100, "进入环岛第2出口")),
                 "roundabout must not map to U-turn");
         System.out.println("[PASS] NavController priority arbiter & icon mapping");
+    }
+
+    private static void testA11yNavParser() {
+        // Fragmented nodes as real map apps expose them via accessibility
+        List<String> merged = NavController.mergeAccessibilityFragments(Arrays.asList(
+                "100", "米", "后右转", "进入", "深南大道", "剩余", "1.2公里", "·", "4分钟"));
+        check(merged.contains("100米后右转"), "fragments must merge 100+米+后右转: " + merged);
+        check(merged.contains("进入深南大道"), "fragments must merge 进入+深南大道: " + merged);
+        check(merged.contains("剩余1.2公里·4分钟"), "fragments must merge 剩余+1.2公里+·+4分钟: " + merged);
+
+        NavController.A11yParse p = NavController.parseAccessibilityTexts(Arrays.asList(
+                "100", "米", "后右转", "进入", "深南大道", "剩余", "1.2公里", "·", "4分钟"));
+        check(p != null, "turn-by-turn fragments must parse");
+        check("NavTurn_Right".equals(p.icon), "icon must be Right, got " + p.icon);
+        check(p.segDis == 100, "segDis must be 100, got " + p.segDis);
+        check(p.routeDis == 1200, "routeDis must be 1200, got " + p.routeDis);
+        check(p.routeTime == 240, "routeTime must be 240, got " + p.routeTime);
+        check("深南大道".equals(p.road), "road must be 深南大道, got " + p.road);
+
+        // ETA split across nodes ("18:29" + "到")
+        NavController.A11yParse p2 = NavController.parseAccessibilityTexts(Arrays.asList(
+                "200米", "右转", "进入", "科技园路", "18:29", "到"));
+        check(p2 != null, "ETA fragments must parse");
+        check("NavTurn_Right".equals(p2.icon) && p2.segDis == 200, "adjacent turn/distance mismatch: " + p2.icon + "/" + p2.segDis);
+        check("科技园路".equals(p2.road), "road must be 科技园路, got " + p2.road);
+        check("18:29到达".equals(p2.eta), "eta must be 18:29到达, got " + p2.eta);
+
+        // Search/planning pages must NOT be treated as navigation HUD
+        check(NavController.parseAccessibilityTexts(Arrays.asList(
+                "开始导航", "路线规划", "附近", "加油站", "停车场", "200米")) == null,
+                "planning/search page must be filtered out");
+
+        // Turn word adjacent to distance wins over an earlier unrelated word
+        NavController.A11yParse p3 = NavController.parseAccessibilityTexts(Arrays.asList(
+                "左转", "沿科技园路直行", "500米", "右转", "剩余3公里", "10分钟"));
+        check(p3 != null && "NavTurn_Right".equals(p3.icon),
+                "icon near 500米 must be Right, got " + (p3 == null ? "null" : p3.icon));
+        System.out.println("[PASS] NavController a11y fragment merge, planning-page filter & distance-adjacent icon");
     }
 
     private static void testMultiTimestampLrc() {
@@ -536,10 +575,20 @@ public class TestSecurityAndProtocol {
                         && cands.get(1).equals("https://gh-proxy.com/https://github.com/a/b/releases/download/v3.8/x.apk")
                         && cands.get(2).equals("https://github.com/a/b/releases/download/v3.8/x.apk"),
                 "buildCandidateUrls ordering");
+        List<String> workerCands = UpdateChecker.buildCandidateUrls(
+                "https://clusterpad-stats.honlam627.workers.dev/update/download/ClusterPad.apk",
+                Arrays.asList("https://ghfast.top", "https://gh-proxy.com/"));
+        check(workerCands.size() == 1
+                        && workerCands.get(0).equals("https://clusterpad-stats.honlam627.workers.dev/update/download/ClusterPad.apk"),
+                "non-GitHub worker URL must not be mirror-prefixed");
 
         // OtaExtractor
         check(OtaExtractor.isInterestingName("/cache/update/instrument.zip"), "instrument.zip interesting");
         check(OtaExtractor.isInterestingName("/data/ota/49def1b56610b7224544cd183f6e46d5.zip"), "md5 zip interesting");
+        check(OtaExtractor.isInterestingName("/otadata/49def1b56610b7224544cd183f6e46d5"), "bare md5 /otadata name interesting");
+        check(OtaExtractor.isMd5Named("/otadata/49def1b56610b7224544cd183f6e46d5"), "isMd5Named bare");
+        check(OtaExtractor.isMd5Named("/otadata/49DEF1B56610B7224544CD183F6E46D5.ZIP"), "isMd5Named upper zip");
+        check(!OtaExtractor.isInterestingName("/otadata/readme.txt"), "non-md5 /otadata file not interesting");
         check(OtaExtractor.isInterestingName("/sdcard/update_config.txt"), "update_config.txt interesting");
         check(!OtaExtractor.isInterestingName("/sdcard/DCIM/photo.jpg"), "photo.jpg not interesting");
         String redacted = OtaExtractor.redactText("[ro.serialno]: [ABC123456]\nMAC AA:BB:CC:DD:EE:FF VIN LZWADAGA1RB123456");
@@ -663,7 +712,13 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("4.0".equals(AppConfig.APP_VERSION) && "4.0".equals(AppConfig.BUNDLED_FW_VERSION), "AppConfig v4.0");
+        check("4.6".equals(AppConfig.APP_VERSION) && "4.1".equals(AppConfig.BUNDLED_FW_VERSION), "AppConfig v4.6/v4.1");
+        String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);
+        check(pingUrl.equals("https://example.com/ping?id=11111111-2222-3333-4444-555555555555&v=4.6&c=47"),
+                "UsageStats ping url: " + pingUrl);
+        check(UsageStats.buildPingUrl("", "id", "4.6", 47).isEmpty(), "empty stats url must not build");
+        check(UsageStats.buildPingUrl("https://e.com/p?a=1", "id", "4.6", 47).contains("?a=1&id=id"),
+                "existing query separator");
         System.out.println("[PASS] v3.8/v3.9/v3.10/v4.0 helpers (VehicleIdentity E260S, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26/27/28, TripHistoryStore, AssetSpec, split-map projection, AVRCP filter)");
     }
 }

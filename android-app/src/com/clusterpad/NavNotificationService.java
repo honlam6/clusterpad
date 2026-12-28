@@ -660,7 +660,10 @@ public class NavNotificationService extends NotificationListenerService {
         marqueeNextAt = now + 180; // silky-smooth horizontal scrolling
         if (!disp.equals(lastMarqueeDisp)) {
             lastMarqueeDisp = disp;
-            Protocol.fromPrefs(this).send(Protocol.setText(Protocol.ID_LYRIC2, disp));
+            java.util.List<byte[]> mf = new java.util.ArrayList<>(2);
+            mf.add(Protocol.setText(Protocol.ID_LYRIC2, disp));
+            mf.add(Protocol.setText(Protocol.ID_LYRIC2B, disp));
+            Protocol.fromPrefs(this).sendAll(mf);
         }
     }
 
@@ -696,6 +699,7 @@ public class NavNotificationService extends NotificationListenerService {
             f.addAll(UiStyle.lyricStyleFrames(this));
             f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
             f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+            f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
             f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
             f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
             f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
@@ -703,6 +707,7 @@ public class NavNotificationService extends NotificationListenerService {
         f.add(Protocol.setText(Protocol.ID_LYRIC4, prev2));
         f.add(Protocol.setText(Protocol.ID_LYRIC1, prev));
         f.add(Protocol.setText(Protocol.ID_LYRIC2, lastMarqueeDisp));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, lastMarqueeDisp));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, next));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, next2));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
@@ -731,6 +736,7 @@ public class NavNotificationService extends NotificationListenerService {
         f.addAll(UiStyle.lyricStyleFrames(ctx));
         f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
         f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
@@ -738,6 +744,7 @@ public class NavNotificationService extends NotificationListenerService {
         f.add(Protocol.setText(Protocol.ID_LYRIC4, s[0]));
         f.add(Protocol.setText(Protocol.ID_LYRIC1, s[1]));
         f.add(Protocol.setText(Protocol.ID_LYRIC2, s[2]));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, s[2]));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, s[3]));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, s[4]));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
@@ -1136,6 +1143,7 @@ public class NavNotificationService extends NotificationListenerService {
         java.util.List<byte[]> f = new java.util.ArrayList<>(8);
         f.add(Protocol.setColor(Protocol.ID_LYRIC1, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC2, p.lyricCur));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
         f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));

@@ -5,7 +5,9 @@ import android.content.Context;
 import java.util.List;
 
 /**
- * Drives the top-right glassmorphic capsule pill (custom_pill_bg + dyn_1 traffic light + dyn_2 speed limit).
+ * Drives the unified navigation card extras: speed-limit sign (custom_dyn_7 image + dyn_2 number)
+ * and traffic-light countdown line (custom_dyn_1), rendered inside the single nav card instead of
+ * separate floating capsules.
  */
 public final class DynInfo {
     private DynInfo() {}
@@ -15,6 +17,7 @@ public final class DynInfo {
 
     private static volatile long trafficAt, limitAt;
     private static volatile String trafficText = "", limitText = "";
+    private static volatile int limitKmh = 0, curSpeedKmh = -1;
 
     private static Protocol.Sender sender(Context ctx) {
         return Protocol.fromPrefs(ctx);
@@ -38,14 +41,17 @@ public final class DynInfo {
     }
 
     public static void updateSpeed(Context ctx, int limitKmh, int speedKmh) {
-        if (limitKmh <= 0 && speedKmh <= 0) return;
-        StringBuilder sb = new StringBuilder();
-        if (limitKmh > 0) sb.append("限速 ").append(limitKmh);
-        else if (speedKmh > 0) sb.append(speedKmh).append(" km/h");
-        String text = sb.toString();
-        if (text.equals(limitText)) return;
+        // Never show a standalone current-speed capsule; only show the speed-limit badge.
+        DynInfo.limitKmh = limitKmh > 0 ? limitKmh : 0;
+        DynInfo.curSpeedKmh = speedKmh;
+        String text = DynInfo.limitKmh > 0 ? ("限速 " + DynInfo.limitKmh) : "";
+        if (text.equals(limitText)) {
+            if (text.isEmpty()) return;
+            push(ctx); // color may change when speed crosses the limit
+            return;
+        }
         limitText = text;
-        limitAt = nowMs();
+        limitAt = text.isEmpty() ? 0 : nowMs();
         push(ctx);
     }
 
@@ -54,7 +60,7 @@ public final class DynInfo {
         boolean expT = trafficAt > 0 && now - trafficAt > TRAFFIC_TTL_MS && !trafficText.isEmpty();
         boolean expL = limitAt > 0 && now - limitAt > LIMIT_TTL_MS && !limitText.isEmpty();
         if (expT) { trafficText = ""; trafficAt = 0; }
-        if (expL) { limitText = ""; limitAt = 0; }
+        if (expL) { limitText = ""; limitAt = 0; limitKmh = 0; }
         if (expT || expL) {
             if (trafficText.isEmpty() && limitText.isEmpty()) hide(ctx);
             else push(ctx);
@@ -70,49 +76,62 @@ public final class DynInfo {
         Protocol.Sender s = sender(ctx);
         if (s == null) return;
         ThemeState.Profile p = profile(ctx);
+        boolean v2 = ReverseChannel.get().supportsNavCardV2();
         java.util.List<byte[]> f = new java.util.ArrayList<>();
         boolean any = !trafficText.isEmpty() || !limitText.isEmpty();
-        if (ReverseChannel.get().supportsV3()) {
-            f.add(Protocol.setImage(Protocol.ID_PILL_BG, p.pillBg));
-            f.add(Protocol.setVisible(Protocol.ID_PILL_BG, any));
-        }
+        // Old top-right capsule is retired; everything lives inside the nav card now.
+        f.add(Protocol.setVisible(Protocol.ID_PILL_BG, false));
+
         if (!trafficText.isEmpty()) {
             boolean red = trafficText.contains("红");
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "18"));
-            f.add(Protocol.setColor(Protocol.ID_DYN1, red ? "#FF6B6B" : p.trafficOk));
+            boolean green = trafficText.contains("绿");
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "17"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "text_align_h", "left"));
+            f.add(Protocol.setColor(Protocol.ID_DYN1, red ? "#FF6B6B" : (green ? p.trafficOk : p.speedAccent)));
             f.add(Protocol.setText(Protocol.ID_DYN1, trafficText));
             f.add(Protocol.setVisible(Protocol.ID_DYN1, true));
         } else {
             f.add(Protocol.setVisible(Protocol.ID_DYN1, false));
         }
+
         if (!limitText.isEmpty()) {
-            boolean over = isOverSpeed(limitText);
-            f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_size", "18"));
-            f.add(Protocol.setColor(Protocol.ID_DYN2, over ? "#FF6B6B" : p.speedAccent));
-            f.add(Protocol.setText(Protocol.ID_DYN2, limitText));
-            f.add(Protocol.setVisible(Protocol.ID_DYN2, true));
+            boolean over = limitKmh > 0 && curSpeedKmh > limitKmh + 5;
+            if (v2) {
+                f.add(Protocol.setImage(Protocol.ID_DYN7, "NavLimitSign"));
+                f.add(Protocol.setVisible(Protocol.ID_DYN7, true));
+                f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_name", "Montserrat_Semi_Bold"));
+                f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_size", "22"));
+                f.add(Protocol.setStyle(Protocol.ID_DYN2, "text_align_h", "center"));
+                f.add(Protocol.setColor(Protocol.ID_DYN2, over ? "#D62828" : "#111820"));
+                f.add(Protocol.setText(Protocol.ID_DYN2, String.valueOf(limitKmh)));
+                f.add(Protocol.setVisible(Protocol.ID_DYN2, true));
+            } else {
+                f.add(Protocol.setVisible(Protocol.ID_DYN7, false));
+                f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_size", "20"));
+                f.add(Protocol.setColor(Protocol.ID_DYN2, over ? "#FF6B6B" : p.speedAccent));
+                f.add(Protocol.setText(Protocol.ID_DYN2, limitText));
+                f.add(Protocol.setVisible(Protocol.ID_DYN2, true));
+            }
         } else {
             f.add(Protocol.setVisible(Protocol.ID_DYN2, false));
+            f.add(Protocol.setVisible(Protocol.ID_DYN7, false));
+        }
+        if (!any) {
+            f.add(Protocol.setVisible(Protocol.ID_DYN1, false));
+            f.add(Protocol.setVisible(Protocol.ID_DYN2, false));
+            f.add(Protocol.setVisible(Protocol.ID_DYN7, false));
         }
         s.sendAll(f);
-    }
-
-    private static boolean isOverSpeed(String text) {
-        try {
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("限(?:速\\s*)?(\\d+)\\s*·\\s*(\\d+)").matcher(text);
-            if (m.find()) return Integer.parseInt(m.group(2)) > Integer.parseInt(m.group(1)) + 5;
-        } catch (Exception ignored) {}
-        return false;
     }
 
     private static void hide(Context ctx) {
         Protocol.Sender s = sender(ctx);
         if (s == null) return;
-        java.util.List<byte[]> f = new java.util.ArrayList<>(3);
+        java.util.List<byte[]> f = new java.util.ArrayList<>(4);
         f.add(Protocol.setVisible(Protocol.ID_DYN1, false));
         f.add(Protocol.setVisible(Protocol.ID_DYN2, false));
-        if (ReverseChannel.get().supportsV3()) f.add(Protocol.setVisible(Protocol.ID_PILL_BG, false));
+        f.add(Protocol.setVisible(Protocol.ID_DYN7, false));
+        f.add(Protocol.setVisible(Protocol.ID_PILL_BG, false));
         s.sendAll(f);
     }
 }

@@ -1728,7 +1728,7 @@ public class MainActivity extends Activity {
         if (permBanner == null || tvPermStatus == null) return;
         String nl = PermissionAutoGrant.notificationStatusLabel(this);
         String acc = PermissionAutoGrant.accessibilityStatusLabel(this);
-        boolean ok = "已授权".equals(nl) && "已开启".equals(acc);
+        boolean ok = "已连接".equals(nl) && "已连接".equals(acc);
         if (ok) {
             permBanner.setBackground(rr(0xFF0E261E, 12, 0xFF25684C, 1));
             tvPermStatus.setText("✓ 通知与导航权限已就绪");

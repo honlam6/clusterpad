@@ -51,12 +51,14 @@ public class PsmapAidlBridge {
     private static volatile String lastError = "";
     private static volatile String lastRaw = "";
     private static volatile String lastUnknown = "";
+    private static volatile String remoteDesc = "";
     private static volatile long lastCallbackAt = 0;
 
     public static String statusLine() {
         StringBuilder sb = new StringBuilder();
         sb.append(serviceConnected ? "已连接" : "未连接");
         sb.append(callbackRegistered ? "·回调已注册" : "·回调未注册");
+        if (!remoteDesc.isEmpty()) sb.append("·desc=").append(remoteDesc);
         long t = lastCallbackAt;
         if (t > 0) sb.append("·").append((SystemClock.elapsedRealtime() - t) / 1000L).append("秒前TBT");
         if (!lastError.isEmpty()) sb.append("·").append(lastError);
@@ -139,6 +141,39 @@ public class PsmapAidlBridge {
                         NavController.clearSource(ctx, NavController.SRC_PSMAP, "onWidgetStopNavi");
                         return true;
                     }
+                    case 3: { // onWidgetUpdateLaneInfo(String) — LaneModelWrapper JSON
+                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
+                        String s = data.readString();
+                        if (reply != null) reply.writeNoException();
+                        if (s != null && !s.isEmpty()) {
+                            lastUnknown = "lane=" + (s.length() > 80 ? s.substring(0, 80) + "…" : s);
+                            AppLog.log(ctx, "PSMAP", "LaneInfo raw=" + s);
+                        }
+                        return true;
+                    }
+                    case 4: { // onWidgetHideLaneInfo()
+                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
+                    case 7: // onWidgetUpdateExitDirectionInfo(Bundle)
+                    case 8: // onWidgetIsBaojun(boolean)
+                    case 1: // onWidgetUpdateTbtNextRoadImage(boolean, Bitmap, String)
+                    case 9: { // onWidgetUpdateTbtNearRoadImage(boolean, Bitmap, String)
+                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
+                    case 10: { // onWidgetUpdateTbtNearInfo(String)
+                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
+                        String s = data.readString();
+                        if (reply != null) reply.writeNoException();
+                        if (s != null && !s.isEmpty()) {
+                            lastUnknown = "near=" + (s.length() > 80 ? s.substring(0, 80) + "…" : s);
+                            AppLog.log(ctx, "PSMAP", "TbtNearInfo raw=" + s);
+                        }
+                        return true;
+                    }
                     default: {
                         if (code >= FIRST_CALL_TRANSACTION && code <= 20) {
                             String[] strs = readRemainingStrings(data, 4);
@@ -190,8 +225,12 @@ public class PsmapAidlBridge {
             remote = service;
             serviceConnected = true;
             lastError = "";
+            try {
+                String d = service.getInterfaceDescriptor();
+                if (d != null && !d.trim().isEmpty()) remoteDesc = d.trim();
+            } catch (Throwable ignored) {}
             try { service.linkToDeath(deathRecipient, 0); } catch (Throwable ignored) {}
-            AppLog.log(ctx, "PSMAP", "NavigationAidlService 已连接");
+            AppLog.log(ctx, "PSMAP", "NavigationAidlService 已连接 desc=" + remoteDesc);
             new Thread(() -> registerCallback(service), "psmap-reg").start();
         }
 

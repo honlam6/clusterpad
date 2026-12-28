@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500400U /* 'CP' + v4.0 (native subpage ring sub 27, trip/energy telemetry sub 28, charging monitor) */
+#define CP_FW_VER           0x43500401U /* 'CP' + v4.0 (native subpage ring sub 27, trip/energy telemetry sub 28, charging monitor) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -109,6 +109,8 @@ static inline void cp_bm_unlock(void *bm) {
 static inline uint32_t cp_get_tick_ms(void) {
     return host_tick_ms();
 }
+static inline int cp_stock_fota_active(void) { return 0; }
+static inline int cp_ui_root_is_top(const void *root_win) { (void)root_win; return 1; }
 #else
 
 typedef void *(*fn_look_a_t)(void);
@@ -167,6 +169,12 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 /* Verified @ 0x2006f02c & 0x201898e0 & 0x2019ca60: 112B live MCU struct @ 0x2207df78, day/night @ +0x68 */
 #define OEM_MCU_CUR_ADDR   0x2207df78U
 #define OEM_DAY_NIGHT_ADDR 0x2207dfe0U
+
+/* Stock FOTA/upgrade state globals in OEM app .bss (verified from stock 116 handler & USB worker).
+ * While any of these is active the OEM installer owns the GUI thread / flash; our engine stays
+ * completely passive so it can never interfere with the upgrade page / burn / reboot handshake. */
+#define OEM_UPG_STATE_ADDR   0x220800f3U  /* u8: 0=idle, 1=start, 2=ok, 3=fail (set by 116 / USB upgrade) */
+#define OEM_UPG_WIN_PTR      0x2207ec5cU  /* u32: upgrade page window (non-zero while shown) */
 static inline uint32_t cp_get_tick_ms(void) {
     return OEM_TICK_GET();
 }
@@ -176,6 +184,21 @@ static inline uint32_t cp_get_tick_ms(void) {
 #define OEM_PVMALLOC    ((fn_pvmalloc_t)0x200516c0U)
 #define OEM_PVFREE      ((fn_pvfree_t)0x20051898U)
 #define OEM_MEMCPY      ((fn_memcpy_t)0x2004d0a0U)
+
+/* Non-zero while the stock firmware's FOTA installer (USB or TCP 116) is running. */
+static inline int cp_stock_fota_active(void) {
+    if (*(const volatile uint8_t *)OEM_UPG_STATE_ADDR != 0U) return 1;
+    if (*(const volatile uint32_t *)OEM_UPG_WIN_PTR != 0U) return 1;
+    return 0;
+}
+
+/* True only while our cached driving-page root window is the current top window.
+ * Prevents touching cached sp_w[] pointers when another window (e.g. upgrade page)
+ * is on top, where the AWTK window manager may have closed the driving page. */
+static inline int cp_ui_root_is_top(const void *root_win) {
+    if (!root_win) return 0;
+    return OEM_LOOK_B(OEM_LOOK_A()) == root_win;
+}
 
 #define OEM_FRT_SOCKET   ((fn_frt_socket_t)0x200b4b84U)
 #define OEM_FRT_BIND     ((fn_frt_bind_t)0x200b52a0U)
@@ -376,7 +399,7 @@ static void cp_fmt_mmss(char *dst, uint32_t sec) {
 #define SP_KIND_LYRIC       3U
 #define SP_KIND_TRIP        4U
 #define SP_PROG_MAX_W       268
-#define SP_W_COUNT          43U
+#define SP_W_COUNT          45U
 
 enum {
     SPW_OEM1 = 0, SPW_OEM2 = 1, SPW_OEM3 = 2, SPW_CHRG = 3, SPW_ICON_EV = 4,
@@ -388,7 +411,8 @@ enum {
     SPW_TR_KM_LBL = 28, SPW_TR_KM_VAL = 29, SPW_TR_TM_LBL = 30, SPW_TR_TM_VAL = 31,
     SPW_TR_NET_LBL = 32, SPW_TR_NET_VAL = 33, SPW_TR_REG_LBL = 34, SPW_TR_REG_VAL = 35,
     SPW_TR_SPD_LBL = 36, SPW_TR_SPD_VAL = 37, SPW_TR_PK_LBL = 38, SPW_TR_PK_VAL = 39,
-    SPW_CHRG_BOX = 40, SPW_CHRG_KWH = 41, SPW_CHRG_META = 42
+    SPW_CHRG_BOX = 40, SPW_CHRG_KWH = 41, SPW_CHRG_META = 42,
+    SPW_LYR_CUR_B = 43, SPW_SONG_TITLE_B = 44
 };
 
 static const char *const SP_WIDGET_NAMES[SP_W_COUNT] = {
@@ -404,7 +428,8 @@ static const char *const SP_WIDGET_NAMES[SP_W_COUNT] = {
     "sp_tr_km_lbl", "sp_tr_km_val", "sp_tr_time_lbl", "sp_tr_time_val",
     "sp_tr_net_lbl", "sp_tr_net_val", "sp_tr_reg_lbl", "sp_tr_reg_val",
     "sp_tr_spd_lbl", "sp_tr_spd_val", "sp_tr_pk_lbl", "sp_tr_pk_val",
-    "custom_sp_chrg", "sp_chrg_kwh", "sp_chrg_meta"
+    "custom_sp_chrg", "sp_chrg_kwh", "sp_chrg_meta",
+    "sp_lyric_cur_b", "sp_song_title_b"
 };
 
 /* =====================================================================
@@ -681,7 +706,9 @@ typedef struct {
     uint64_t tr_spd_ms;                /* Moving speed * ms integral for average speed */
     uint32_t tr_move_ms;               /* Time with speed > 0 */
     volatile uint32_t trip_tx_pending;
-    uint8_t  trip_tx_frame[52];
+    uint16_t tr_raw_pwr;
+    uint16_t tr_raw_curr;
+    uint8_t  trip_tx_frame[60];
 
     jdec_ctx_t jdec;
     uint8_t  ui_scratch[512];
@@ -1077,17 +1104,19 @@ static void cp_sp_set_color(cp_state_t *st, void *win, uint32_t idx, const char 
 
 static void cp_sp_apply_theme(cp_state_t *st, void *win, uint32_t theme) {
     int night = (theme == 1U);
-    const char *fg = night ? "#F2F7FF" : "#080D11";
-    const char *mut = night ? "#9AB2CE" : "#4E5D70";
-    const char *acc = night ? "#62D8FF" : "#0066CC";
-    const char *reg = night ? "#54E3A0" : "#008A52";
+    const char *fg = night ? "#FFFFFF" : "#000000";
+    const char *mut = night ? "#C8DAF0" : "#2E4058";
+    const char *acc = night ? "#7FE0FF" : "#0066CC";
+    const char *reg = night ? "#6BFFB8" : "#008A52";
 
     void *fr = cp_sp_find(st, win, SPW_ART_FRAME);
     if (fr) { ui_set_img(fr, night ? "AlbumFrame_Night" : "AlbumFrame_Day"); ui_inval(fr); }
     cp_sp_set_color(st, win, SPW_SONG_TITLE, fg);
+    cp_sp_set_color(st, win, SPW_SONG_TITLE_B, fg);
     cp_sp_set_color(st, win, SPW_SONG_ARTIST, mut);
     cp_sp_set_color(st, win, SPW_LYR_PREV, mut);
     cp_sp_set_color(st, win, SPW_LYR_CUR, fg);
+    cp_sp_set_color(st, win, SPW_LYR_CUR_B, fg);
     cp_sp_set_color(st, win, SPW_LYR_NEXT, mut);
     cp_sp_set_color(st, win, SPW_TIME_L, mut);
     cp_sp_set_color(st, win, SPW_TIME_R, mut);
@@ -1096,7 +1125,7 @@ static void cp_sp_apply_theme(cp_state_t *st, void *win, uint32_t theme) {
     void *pfg = cp_sp_find(st, win, SPW_PROG_FG);
     if (pfg) { ui_set_style(pfg, "bg_color", acc); ui_inval(pfg); }
 
-    cp_sp_set_color(st, win, SPW_TR_HDR, mut);
+    cp_sp_set_color(st, win, SPW_TR_HDR, fg);
     cp_sp_set_color(st, win, SPW_TR_AVG_LBL, mut);
     cp_sp_set_color(st, win, SPW_TR_AVG_VAL, acc);
     cp_sp_set_color(st, win, SPW_TR_AVG_UNIT, mut);
@@ -1278,7 +1307,7 @@ static void cp_trip_queue_snapshot(cp_state_t *st) {
     f[0] = 0xFF; f[1] = 0x5A; f[2] = 0xFF; f[3] = 0xA5;
     wr_le32(f + 4U, CP_FRAME_TYPE);
     wr_le32(f + 8U, 28U);
-    wr_le32(f + 12U, 32U);
+    wr_le32(f + 12U, 40U);
     uint8_t *p = f + 16U;
     uint32_t drive_sec = cp_udiv32(st->tr_drive_ms, 1000U);
     uint32_t dis_wh_x10 = cp_udiv64_32(st->tr_dis_mws, 360000U);
@@ -1302,7 +1331,10 @@ static void cp_trip_queue_snapshot(cp_state_t *st) {
     p[26] = st->tr_soc_pct; p[27] = st->tr_chrg_flag;
     p[28] = (uint8_t)(st->tr_spd_kmh & 0xFFU); p[29] = (uint8_t)(st->tr_spd_kmh >> 8);
     p[30] = (uint8_t)(st->tr_range_km & 0xFFU); p[31] = (uint8_t)(st->tr_range_km >> 8);
-    f[48] = 0xFF; f[49] = 0xA5; f[50] = 0xFF; f[51] = 0x5A;
+    wr_le32(p + 32U, st->tr_max_pwr_w);
+    p[36] = (uint8_t)(st->tr_raw_pwr & 0xFFU); p[37] = (uint8_t)(st->tr_raw_pwr >> 8);
+    p[38] = (uint8_t)(st->tr_raw_curr & 0xFFU); p[39] = (uint8_t)(st->tr_raw_curr >> 8);
+    f[56] = 0xFF; f[57] = 0xA5; f[58] = 0xFF; f[59] = 0x5A;
     cp_store_rel(&st->trip_tx_pending, 1U);
 }
 
@@ -1348,9 +1380,19 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
     st->tr_chrg_min = chrg_min;
     st->tr_soc_pct = (uint8_t)soc_pct;
     st->tr_chrg_flag = (uint8_t)chrg;
+    st->tr_raw_pwr = (uint16_t)pwr_raw;
+    st->tr_raw_curr = (uint16_t)curr_raw;
 
     int valid_vi = (volt_v >= 100U && volt_v <= 1000U);
-    int32_t p_watts = valid_vi ? ((int32_t)volt_v * curr_a) : 0;
+    /* MCU reports power magnitude in 0.1 kW (low 15 bits of +0x20); prefer it over V*I
+     * (current raw scale/sign may vary), using current sign only for discharge/regen direction. */
+    uint32_t pwr_mag_w = (pwr_raw > 0U && pwr_raw < 3000U) ? (pwr_raw * 100U) : 0U;
+    int32_t p_watts;
+    if (pwr_mag_w > 0U) {
+        p_watts = (curr_a < 0) ? -(int32_t)pwr_mag_w : (int32_t)pwr_mag_w;
+    } else {
+        p_watts = valid_vi ? ((int32_t)volt_v * curr_a) : 0;
+    }
 
     if (chrg == 3U) {
         if (!st->tr_in_chrg) {
@@ -1391,7 +1433,7 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
     if (st->tr_last_ui_tick == 0U || (now_ms - st->tr_last_ui_tick) >= 1000U) {
         st->tr_last_ui_tick = now_ms;
         uint32_t kind = cp_sp_kind_at(st->sp_flags, st->sp_virt_pos);
-        if (chrg == 3U || kind == SP_KIND_TRIP) {
+        if ((chrg == 3U || kind == SP_KIND_TRIP) && cp_ui_root_is_top(st->sp_root_win)) {
             cp_trip_refresh_ui(st, st->sp_root_win);
         }
     }
@@ -1404,6 +1446,13 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
 /* Hook #4 C handler (replaces bl 0x201907e8 at 0x2019191c) */
 int cp_subpage_hook(void *prev, const void *cur, void *win) {
     cp_state_t *st = g_cp;
+    if (cp_stock_fota_active()) {
+#ifdef HOST_TEST
+        return host_subpage_render(prev, cur, win);
+#else
+        return OEM_SUBPAGE_RENDER(prev, cur, win);
+#endif
+    }
     if (!st || !cur || !win) {
 #ifdef HOST_TEST
         return host_subpage_render(prev, cur, win);
@@ -1516,6 +1565,8 @@ static void cp_mirror_lyric_widget(cp_state_t *st, uint8_t wid, const char *txt)
     else if (wid == 31U) target = SPW_SONG_ARTIST;
     if (target != 0xFFFFFFFFU) {
         cp_sp_set_text(st, st->sp_root_win, target, txt);
+        if (target == SPW_LYR_CUR) cp_sp_set_text(st, st->sp_root_win, SPW_LYR_CUR_B, txt);
+        else if (target == SPW_SONG_TITLE) cp_sp_set_text(st, st->sp_root_win, SPW_SONG_TITLE_B, txt);
     }
 }
 
@@ -1904,6 +1955,7 @@ static void ui_process_wp_clear(cp_state_t *st) {
 void cp_ui_tick(void) {
     cp_state_t *st = g_cp;
     if (!st) return;
+    if (cp_stock_fota_active()) return; /* stay passive during OEM FOTA */
 
     uint8_t *msg_buf = st->ui_msg_buf;
     uint8_t sub = 0;
@@ -1963,7 +2015,7 @@ void cp_ui_tick(void) {
             st->last_ui_oem_theme = cur_theme;
             cp_store_rel(&st->oem_theme_val, cur_theme);
             cp_store_rel(&st->oem_theme_pending, 1U);
-            if (st->sp_root_win && st->sp_inited) {
+            if (st->sp_root_win && st->sp_inited && cp_ui_root_is_top(st->sp_root_win)) {
                 uint32_t total = cp_sp_total_pages(st->sp_flags);
                 cp_sp_apply_visibility(st, st->sp_root_win,
                                        cp_sp_kind_at(st->sp_flags, st->sp_virt_pos),
@@ -1991,6 +2043,7 @@ void cp_ui_tick(void) {
  * ===================================================================== */
 void cp_hook114_enqueue(uint32_t subtype, const uint8_t *payload, uint32_t len) {
     cp_state_t *st = g_cp;
+    if (cp_stock_fota_active()) return;
     if (!st || !payload || len == 0 || len > 1024U) return;
     if ((subtype >= 1U && subtype <= 8U) || subtype == 15U || subtype == 21U || subtype == 22U) {
         spsc_push(&st->leg_q, (uint8_t)subtype, payload, (uint16_t)len);
@@ -2402,6 +2455,19 @@ static void cp_rev_task(void *param) {
     OEM_XTASKCREATE(cp_udp_task, "CPVid", 1024U, (void *)0, 1U, (void **)0);
 
     for (;;) {
+        if (cp_stock_fota_active()) {
+            /* OEM firmware upgrade in progress: keep the reverse link alive with heartbeats only. */
+            if (st->tcp_sock) {
+                cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
+                if (OEM_FRT_SEND(st->tcp_sock, st->hb_frame, 24U, 0U) < 1) {
+                    OEM_FRT_CLOSE(st->tcp_sock);
+                    st->tcp_sock = (void *)0;
+                    st->tcp_rx_fill = 0;
+                }
+            }
+            OEM_VTASKDELAY(3000U);
+            continue;
+        }
         if (!st->rev_enabled) {
             if (st->tcp_sock) {
                 OEM_FRT_CLOSE(st->tcp_sock);
@@ -2540,10 +2606,10 @@ static void cp_rev_task(void *param) {
 
         /* Flush pending trip/energy/charging snapshot (subtype 28, 52B frame) */
         if (cp_load_acq(&st->trip_tx_pending)) {
-            uint8_t tbuf[52];
-            cp_memcpy(tbuf, st->trip_tx_frame, 52U);
+            uint8_t tbuf[60];
+            cp_memcpy(tbuf, st->trip_tx_frame, 60U);
             cp_store_rel(&st->trip_tx_pending, 0U);
-            if (OEM_FRT_SEND(st->tcp_sock, tbuf, 52U, 0U) < 1) {
+            if (OEM_FRT_SEND(st->tcp_sock, tbuf, 60U, 0U) < 1) {
                 OEM_FRT_CLOSE(st->tcp_sock);
                 st->tcp_sock = (void *)0;
                 st->tcp_rx_fill = 0;
@@ -2629,7 +2695,8 @@ static void cp_udp_task(void *param) {
                 continue;
             }
             if (n < 0) break; /* Fatal socket error -> recreate */
-            if (!cp_load_acq(&st->rev_enabled) || cp_load_acq(&st->stream_mode) == 0U) {
+            if (!cp_load_acq(&st->rev_enabled) || cp_load_acq(&st->stream_mode) == 0U
+                    || cp_stock_fota_active()) {
                 continue;
             }
             /* Defense in depth: only accept UDP video from the authorized head unit IP */

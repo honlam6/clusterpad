@@ -1,0 +1,11 @@
+name = "clusterpad-stats"
+main = "src/index.js"
+compatibility_date = "2026-12-27"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "clusterpad-stats"
+database_id = "58a4dfe8-145e-4eea-ad91-dcfe1321ce29"
+
+[vars]
+GITHUB_REPO = "honlam6/e260s-clusterpad"

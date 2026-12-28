@@ -32,11 +32,21 @@ public final class TripHistoryStore {
         public final int chrgFlag;      // 3 = charging
         public final int spdKmh;
         public final int rangeKm;
+        public final int peakPwrW;
+        public final int rawPwr;
+        public final int rawCurr;
         public final long updatedAtMs;
 
         public TripSnapshot(int tripD10, int driveSec, int disWhX10, int regWhX10, int chrgWhX10,
                             int avgKwh100X10, int voltV, int currA, int socPct, int chrgFlag,
                             int spdKmh, int rangeKm, long updatedAtMs) {
+            this(tripD10, driveSec, disWhX10, regWhX10, chrgWhX10, avgKwh100X10, voltV, currA,
+                    socPct, chrgFlag, spdKmh, rangeKm, 0, 0, 0, updatedAtMs);
+        }
+
+        public TripSnapshot(int tripD10, int driveSec, int disWhX10, int regWhX10, int chrgWhX10,
+                            int avgKwh100X10, int voltV, int currA, int socPct, int chrgFlag,
+                            int spdKmh, int rangeKm, int peakPwrW, int rawPwr, int rawCurr, long updatedAtMs) {
             this.tripD10 = tripD10;
             this.driveSec = driveSec;
             this.disWhX10 = disWhX10;
@@ -49,6 +59,9 @@ public final class TripHistoryStore {
             this.chrgFlag = chrgFlag;
             this.spdKmh = spdKmh;
             this.rangeKm = rangeKm;
+            this.peakPwrW = peakPwrW;
+            this.rawPwr = rawPwr;
+            this.rawCurr = rawCurr;
             this.updatedAtMs = updatedAtMs;
         }
 
@@ -75,8 +88,11 @@ public final class TripHistoryStore {
             int chrg = data[off + 27] & 0xFF;
             int spd = u16le(data, off + 28);
             int rng = u16le(data, off + 30);
+            int peak = len >= 40 ? u32le(data, off + 32) : 0;
+            int rawPwr = len >= 40 ? u16le(data, off + 36) : 0;
+            int rawCurr = len >= 40 ? u16le(data, off + 38) : 0;
             return new TripSnapshot(tripD10, driveSec, disWhX10, regWhX10, chrgWhX10,
-                    avgX10, volt, curr, soc, chrg, spd, rng, nowMs);
+                    avgX10, volt, curr, soc, chrg, spd, rng, peak, rawPwr, rawCurr, nowMs);
         }
 
         private static int u16le(byte[] b, int p) {

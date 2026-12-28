@@ -55,15 +55,15 @@ public class ThemeState {
 
     public static final Profile DAY = new Profile(
             "day", "Bg_2", "NavCardBg_Day", "PillBg_Day", "MapMask_Day", "AlbumFrame_Day",
-            "#F5FAFF", "#3B82F6", "#000000",
-            "#0B1522", "#1F2F45", "#4D627D", "#5E7490",
-            "#000000", "#3E526A", "#0E9F6E", "#1D68D8");
+            "#F5FAFF", "#B8C8DC", "#000000",
+            "#000000", "#0B1522", "#1F2F45", "#2E4058",
+            "#000000", "#2E4058", "#0E9F6E", "#1D68D8");
 
     public static final Profile NIGHT = new Profile(
             "night", "Bg_1", "NavCardBg_Night", "PillBg_Night", "MapMask_Night", "AlbumFrame_Night",
-            "#0D182E", "#4CA8FF", "#FFFFFF",
-            "#FFFFFF", "#DCE9F9", "#A6BDD8", "#88A4C4",
-            "#FFFFFF", "#9AB2CE", "#3CE69A", "#7CC8FF");
+            "#0D182E", "#2A3E57", "#FFFFFF",
+            "#FFFFFF", "#FFFFFF", "#E2EEFF", "#D0E0F5",
+            "#FFFFFF", "#D6E4F5", "#4CFFB0", "#8FD8FF");
 
     // Placeholder extension point: future downloadable theme packs can register extra Profile entries here.
 
@@ -161,8 +161,13 @@ public class ThemeState {
         List<byte[]> f = new ArrayList<>();
         f.add(Protocol.setImage(Protocol.ID_DRIVING_BG, p.bg));
         if (ReverseChannel.get().supportsV3()) {
-            f.add(Protocol.setImage(Protocol.ID_NAV_BG, p.navBg));
-            f.add(Protocol.setImage(Protocol.ID_PILL_BG, p.pillBg));
+            // Single clean rounded glass card drawn by the card view itself (no PNG-in-box layering).
+            f.add(Protocol.setVisible(Protocol.ID_NAV_BG, false));
+            f.add(Protocol.setBgColor(Protocol.ID_NAV_CARD, p.cardBg));
+            f.add(Protocol.setBorderColor(Protocol.ID_NAV_CARD, p.cardBorder));
+            f.add(Protocol.setStyle(Protocol.ID_NAV_CARD, "round_radius", "22"));
+            f.add(Protocol.setVisible(Protocol.ID_PILL_BG, false));
+            f.add(Protocol.setVisible(Protocol.ID_DYN7, false));
             f.add(Protocol.setImage(Protocol.ID_MAP_MASK, p.mapMask));
             f.add(Protocol.setImage(Protocol.ID_ALBUM_FRAME, p.albumFrame));
             f.add(Protocol.setColor(Protocol.ID_SONG_TITLE, p.lyricCur));
@@ -181,8 +186,8 @@ public class ThemeState {
         f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
-        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
-        f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
+        f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, true));
         sender.sendAllForce(f);
     }
 

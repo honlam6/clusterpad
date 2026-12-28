@@ -241,6 +241,14 @@ public final class ReverseChannel {
         return major > 3 || (major == 3 && minor >= 9);
     }
 
+    /** v4.1+ adds unified nav card sign asset + bolder native subpage typography. */
+    public boolean supportsNavCardV2() {
+        int v = fwVersion;
+        if (v <= 0) return false;
+        int major = (v >> 16) & 0xFFFF, minor = v & 0xFFFF;
+        return major > 4 || (major == 4 && minor >= 1);
+    }
+
     /** v4.0+ adds Hook #4 native EV subpage ring (sub 27) and trip/energy/charging telemetry (sub 28). */
     public boolean supportsNativeSubpages() {
         int v = fwVersion;

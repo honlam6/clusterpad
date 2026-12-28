@@ -381,7 +381,7 @@ public class FirmwareUpdater {
             }
             progress(90);
             log("116/1 开始安装（仪表将解压写入并重启，请耐心等待）");
-            requestInstall(900000L);
+            requestInstall(240000L);
             progress(100);
             log("仪表已返回 116 安装成功确认！");
         } finally {

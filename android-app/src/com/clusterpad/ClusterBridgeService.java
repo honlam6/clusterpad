@@ -40,6 +40,7 @@ public class ClusterBridgeService extends Service {
     private String lastDate = "";
     private long lastDateAssertAt = 0;
     private long lastNlCheckAt = 0;
+    private long lastA11yRebindAt = 0;
     private String lastAutoTheme = "";
     private boolean lastAutoLayout = false;
     private boolean listenersAttached = false;
@@ -204,6 +205,8 @@ public class ClusterBridgeService extends Service {
                 NavController.checkTimeout(ClusterBridgeService.this);
                 DynInfo.tick(ClusterBridgeService.this);
                 checkNotificationListener();
+                // Passive Amap JsonProtocol AIDL (flags=0 never launches Amap); callback push only.
+                AmapJsonAidlBridge.get().tick();
             } catch (Throwable t) {
                 AppLog.log(ClusterBridgeService.this, "BRIDGE", "watchdog 异常: " + t.getMessage());
             }
@@ -231,8 +234,11 @@ public class ClusterBridgeService extends Service {
                 AppLog.log(this, "BRIDGE", "注册导航广播失败: " + e.getMessage());
             }
         }
+        UiStyle.migrateDefaultsIfNeeded(this);
         psmapBridge = new PsmapAidlBridge(this);
         psmapBridge.start();
+        AmapJsonAidlBridge.get().start(this);
+        UsageStats.reportAsync(this);
         PermissionAutoGrant.ensure(this);
         ReverseChannel.get().ensureStarted(this);
         if (!listenersAttached) {
@@ -270,6 +276,7 @@ public class ClusterBridgeService extends Service {
             psmapBridge.stop();
             psmapBridge = null;
         }
+        AmapJsonAidlBridge.get().stop();
         if (registered) {
             try { unregisterReceiver(amapReceiver); } catch (Exception ignored) {}
             registered = false;

@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v4.0 / 内置固件 v4.0）
+# ClusterPad 交接文档（App v4.6 / 内置固件 v4.1）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,24 +6,24 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-27（对应 **v4.0** App + **v4.0** 固件）
+> 最后更新：2026-12-29（对应 **v4.6** App + **v4.1** 固件）
 
 ---
 
-## 1. 当前交付状态（v4.0 App / v4.0 固件）
+## 1. 当前交付状态（v4.6 App / v4.1 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v4.0**（`versionCode=41`，`versionName="4.0"`，4 页签主界面 + 原生功能块/行程账本/VHAL 只读探测 + 悬浮桌面框选 + `⚙ 高级` + `ℹ 免责/帮助`） |
-| 内置固件版本 | **v4.0**（`CP_FW_VER = 0x43500400U`，新增 Hook #4 原生左翼功能块轮转 `sub 27` + 纯整数实时行程/电耗/充电监控 `sub 28`，保留 `sub 26` 壁纸热推 + `640×352` 投屏 + 硬件日夜同步） |
-| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `32104 B`，`.text` `30420 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
+| App 版本 | **v4.6**（`versionCode=47`，`versionName="4.6"`，统一导航卡 + 左翼大字/粗体 + 固件 v4.1；其余导航识别/OTA/匿名统计/Worker 更新代理保持） |
+| 内置固件版本 | **v4.1**（`CP_FW_VER = 0x43500401U`，左翼原生子页大字/粗体 + 统一导航卡限速牌资源 + 峰值功率修正 + 刷写期间 FOTA 静默模式/顶窗保护，保留 Hook #4 原生子页轮转 `sub 27`、行程/电耗/充电 `sub 28`、`sub 26` 壁纸热推 + `640×352` 投屏 + 硬件日夜同步） |
+| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `31720 B`，`.text` `29996 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
 | 仓库地址与可见性 | `honlam6/e260s-clusterpad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键固件与 U 盘包 SHA-256（v4.0 基准）
+### 关键固件与 U 盘包 SHA-256（v4.1 基准）
 
-- 完整动态固件 `firmware/update_final.bin`：`2d87013c5e2e85984f7357809c45333d6c097f6c1bfb9f1796fd28436ffa02c9`（`15551744 B`，`driving_page.bin` 294 → 362 控件）
-- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`63d5073558babf090f9b75f88cf5f16e660f5c13a4bf1e7f0accf06288a5d95d`（MD5：`3AC7915E755E0FA8844ED76B493C959D`）
+- 完整动态固件 `firmware/update_final.bin`：`3bcb3c7b85c6844521e0466a344cef2db96864d218c8e5524850b2d49998ba9d`（`15554624 B`，`driving_page.bin` 294 → 364 控件）
+- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`2e7886fa40213ce78b2eba681ad8611ea85f62a40672fb53aa3eb30f0a1b96c5`（MD5：`65c1738e938db4b7012b9b96081d0288`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---
@@ -47,6 +47,61 @@
   - 新增 `VhalProbe.java`（反射只读调用 `CarPropertyManager.getPropertyList()` / `getProperty()`，绝不写入任何属性，也不假设任何第三方 App 数据可用），已接入 Tab ①「探测车况」按钮、手机控台 `vhal_probe` 与 `[CAST_PROBE]`。
   - `SafetyGuard.java` 同步扩展 `HOOK4_VA = 0x2019191CL` 及 `firmware_manifest.properties` `full_hook4` / `recovery_hook4` 校验（保持全部硬门禁不变）；`link_stub.py` 导出精确 `.text` 结束边界 `__code_end` 供 `analysis/verify_stub.py` 避免误报 `.rodata` 数据表。
 - **验证状态**：GCC ASan/UBSan + TSan **12/12 通过**（含 >1.5 kWh 64 位无截断校验）；`build_dynamic.py --mode=all` 通过；精确 `.text` 分支扫描（`30420 B`）**`suspect=0`**；`run_tests.sh` **全部通过**；`build_apk.sh` 生成 APK v3 签名包 `ClusterPad.apk`（v4.0 / code 41）。待实车刷入 v4.0 固件后重点核验 `电流极性(+放电/-回收)`、`subpageChrg` 显示间距及 `[VHAL_PROBE]` 可读属性列表。
+
+### 2.0c v4.1 导航识别修复（2026-12-28）
+- **根因（结合 `car_dump/logcat.txt` 与小菱助手 v0.85 APK/固件逆向）**：
+  1. LingOS 将 `AUTONAVI_STANDARD_BROADCAST_SEND` 设为受保护广播，`com.autonavi.amapauto`（uid=10042）发送时被 `ActivityManager` 拒绝：`Permission Denial: not allowed to send broadcast AUTONAVI_STANDARD_BROADCAST_SEND`（logcat 第 235287 行起大量出现）。v3.2 曾用 `AmapJsonAidlBridge` 直连 `JsonProtocolService` 绕过，但 **v3.7（ad09994）误删该文件**，`NavController.handleAmapJson` 变成死代码，导致高德车机版导航完全收不到。
+  2. 无障碍读屏是另一条兜底，但实车显示 `已授权·待连接`（`isAccessibilityGranted=true` 而 `isServiceConnected=false`），且旧解析器无法处理车机 App 常见的碎片节点（`100` + `米`、`988米` + `·4分钟`、`18:29` + `到`），也不过滤搜索/规划页。
+  3. 小菱助手 v0.85 的导航**不在固件里**：其 App 解析导航后经 TCP 10004 `type=0x20 subtype=2` 发给固件，固件只做 AWTK 控件渲染（`NavPage`/102 个箭头/车道/限速牌等）。其 AIDL 接口为 `com.desaysv.navigation.NavigationAidlService`（星光车型），与 E260S 的 `com.sgmw.navigation.NavigationAidlService` 不同，不可直接照搬其固件/接口。
+- **修复**：
+  - 恢复并改进 `AmapJsonAidlBridge.java`：`bindService(..., 0)`（**不 BIND_AUTO_CREATE，绝不自动拉起高德**，仅在用户打开高德导航时自动连上）；支持 tx 2/3 注册回调（带/不带 author）、tx 1 每 5s 拉取 30402/30400/80001 快照、回调支持 strictModePolicy 前缀与多字符串 JSON 提取；`ClusterBridgeService` onCreate/onDestroy/watchdog 接入，`NavController.diagnostics` 显示状态。
+  - `NavController.handleAccessibility` 重构为纯 Java 可测的 `parseAccessibilityTexts` + `mergeAccessibilityFragments`：碎片合并、按距离就近判定转向图标（`200米右转` / `右转 200米`）、过滤搜索/规划页（开始导航/路线规划/附近/搜索结果/加油站/停车场等）、道路词扩展（道路/立交/高架/匝道/国道/省道/快速路）、ETA 支持 `18:29`+`到` 拆分节点。
+  - `NavController.handleAmapJson`：支持 `data` 为 JSON 字符串、允许 `protocolId=80001`。
+  - `PermissionAutoGrant.tryRebindAccessibility`：已授权但未连接时由 watchdog 每 60s 通过 Secure 设置重绑一次；修复 `MainActivity.refreshPermBanner` 把状态误判为永远未就绪（原比较 `"已授权"/"已开启"`，实际标签为 `"已连接"`）。
+  - `PsmapAidlBridge` 记录 binder `interfaceDescriptor` 到诊断行，便于实车确认 `com.sgmw.navigation.NavigationService` 是否匹配。
+- **验证状态**：`bash android-app/tests/run_tests.sh` 全部通过（新增 `NavController a11y fragment merge, planning-page filter & distance-adjacent icon` 用例）；`cd android-app && bash build_apk.sh` 构建通过（v4.1 / code 42）。**待实车验证**：在「⚙ 高级 → 导航诊断」查看 `高德 AIDL` / `psmap AIDL` / `无障碍` 三行状态；若用内置 psmap 导航仍不通，需从车机拉取完整 `SGMWPersonalizedMap.apk`（含全部 classesN.dex，当前 `apks/psmap/classes.dex` 缺少 `com.sgmw.navigation.*`）核对 AIDL 事务码。
+- **匿名使用统计（v4.2/v4.3，内置默认开启，App 设置不显示）**：`UsageStats.java` 首次运行生成随机安装 UUID（不关联设备标识），每个自然日最多上报一次，仅发送 `id`（随机 UUID）+ `v`（版本名）+ `c`（versionCode）；不含 VIN/序列号/MAC/车型/位置/账号/日志。已内置指向 `https://clusterpad-stats.honlam627.workers.dev/ping`，`ClusterBridgeService.onCreate` 自动调用。
+- **Cloudflare Worker + D1（2026-12-28 已部署）**：源码在 `worker/`（`wrangler.toml` + `src/index.js` + `schema.sql`）。Worker：`clusterpad-stats.honlam627.workers.dev`；D1：`clusterpad-stats`（id `58a4dfe8-145e-4eea-ad91-dcfe1321ce29`，表 `installs(id, version, version_code, first_seen, last_seen, pings)`）；Secret `GITHUB_TOKEN` 已配置（仓库当前为 Private，供更新代理读取 Release）。接口：`/ping`、`/stats`（JSON 或浏览器 HTML：累计/24h 活跃/7天/30天/新增 + 版本分布）、`/update/latest`（返回改写为 Worker 代理地址的 GitHub Release JSON）、`/update/download/<asset>`（流式代理 Release 资产）。App 端 `AppConfig.UPDATE_WORKER_URL` 指向该 Worker，`UpdateChecker.checkLatest` 优先请求 Worker `/update/latest`，失败回退 GitHub API + 镜像；非 GitHub URL 不再套镜像前缀。
+- **本车原厂 OTA 位置（2026-12-28 实测）**：车机 `/otadata/49def1b56610b7224544cd183f6e46d5`（无扩展名，文件名即自身 MD5，10,831,720 B）缓存着完整仪表升级包：`mcuapp.bin` 191,664 B（MD5 `071a30d8fc227cf2ddf1c68b51b0eb32`）+ `update.bin` 20,551,616 B（MD5 `19c006c994e4b175503405a39af3a814`，SHA-256 `deb38ec87fe1a9e0a3be4ba0e217529600eb8fb47369d1b612254e065c02f9ca`），**与内置 `android-app/assets/base_stock_update.bin` / `mcuapp.bin` 逐字节一致**，确认内置原厂镜像就是本车 OTA 原包。`OtaExtractor` 已新增 `/otadata`、`/data/otadata` 扫描与无扩展名 32 位 MD5 文件名识别（并对 MD5 命名文件做 zip 内容校验），其它 SGMW 车型预计同样适用。
+
+### 2.0d v4.4 实车联调导航修复（2026-12-28）
+- **实车只读拉取并反编译车机地图 APK**：
+  - `com.autonavi.amapauto`（高德车机版，117MB）：`JsonProtocolService` 的 `IJsonProtocolInterface` 实际为 tx1 `request(author,json)`、tx2 `registerReceive(author,cb)`、tx3 `unregisterCallback(author,cb)`；回调 `IJsonProtocolReceiveInterface` 为 tx1 `g(String)` 异步推送 / tx2 `i(String)` 同步返回。**导航主协议为 `protocolId=30407`（GuideInfoModel）**，data 字段含 `segRemainDis/routeRemainDis/routeRemainTime/nextRoadName/curRoadName/icon/newIcon/limitedSpeed/curSpeed/etaText` 等（与 `NavController.handleAmapJson` 字段名一致），外层 `data` key 为 `"data"`。
+  - **实车发现：向 `JsonProtocolService` 主动发 tx1 请求会导致高德原生引擎调用 `JNIContext.x()/y()` 以 `androidauto://launch_do_nothing?sourceApplication=AutoStandradProtocal` 自动拉起 `MainMapActivity`**（logcat 实测每 10s 一次）。v4.4 已彻底删除自动 tx1 快照请求，只做 tx2 回调注册 + 被动等待推送，`tick()` 仅重试 flags=0 被动绑定。
+  - `com.sgmw.psmap`（SGMWPersonalizedMap，192MB，全 7 个 dex）：`NavigationService` 事务码确认 `registerNaviWidgetCallback=28 / unregister=29 / retryRequestNaviWidgetData=30`（与 `PsmapAidlBridge` 一致）；`NaviWidgetInfoCallback` 码：1 下一路图片、2 `onWidgetUpdateTbtInfo(String)`、3 `onWidgetUpdateLaneInfo(String)`、4 隐藏车道、5 开始导航、6 结束导航、7 出口方向 Bundle、8 isBaojun、9 近路图片、10 `onWidgetUpdateTbtNearInfo(String)`。TBT JSON 为 `{"distanceNextRoad":int,"nextRouteName":"...","remainDist":int,"remainTime":int}`（`BaseCommonUtils.updateNaviWidgetNaviInfo`），车道 JSON 为 `LaneModelWrapper`（`amapFrontLane/amapBackLane/frontLaneType/backLaneType/trafficLaneSize` 等）。v4.4 在 `PsmapAidlBridge` 中显式忽略图片/Bundle 回调，新增车道/近路字符串日志。
+  - 高德车机版广播 `AUTONAVI_STANDARD_BROADCAST_SEND` 被 ROM 拦截（`Permission Denial uid=10042`）；小菱助手在其星光车型用的是 `com.desaysv.navigation.NavigationAidlService`（不同供应商接口），E260S 对应的是 `com.sgmw.navigation.NavigationAidlService`，已确认两者 AIDL 回调注册成功。
+- **修复**：`NavController.handleAmapJson` 允许协议号扩展为 `30400..30440`（含 30407）；`PsmapAidlBridge` 回调码分流；`ClusterBridgeService` 移除无障碍自动重绑（避免反复写 Secure 设置）；版本升至 **v4.4 / versionCode 45**。
+
+### 2.0e v4.5 导航/歌词排版与可读性优化（2026-12-28 实车联调）
+- **导航识别实车验证成功**：高德车机版 AIDL 推送 30407 已解析并显示导航卡（`高德AIDL icon=NavTurn_Right turn=25米 road=里大线 remain=剩947米·4分`，随后 98米/41米/0米 连续更新）；内置 psmap AIDL 回调注册成功；`TripHistoryStore` 收到 sub 28 遥测（实车状态：`0.0km · 净0.20kWh · 回收0.00 · 0.0/百km · 417V 1A · SOC 46%`）；`subpagePos=4/5 (行程/实时电耗)`、`nativeSubpages=true`；歌词子页/浮层歌词可用（当前歌 `爱慢慢慢慢来 lines=35`）。
+- **去掉右上角“时速”胶囊**：`DynInfo.updateSpeed` 不再在无限速时显示 `xx km/h`，仅显示 `限速 N`；超速时变红（仍保留红绿灯读秒显示）。
+- **导航卡改为单层圆角玻璃卡**：隐藏旧 `custom_nav_bg` PNG 图层（原 PNG 叠在方框里造成“方框套胶囊”且与背景割裂），改由 `custom_nav_card` view 自身绘制 `bg_color + border_color + round_radius=22`（夜 `#0D182E/#2A3E57`，昼 `#F5FAFF/#B8C8DC`）；`ThemeState.apply` 与 `NavController.pushNavCard` 同步发送。
+- **字体放大与配色提亮**：夜景导航/歌词颜色提亮（road `#FFFFFF`、remain `#E2EEFF`、eta `#D0E0F5`、lyricOth `#D6E4F5`），日景加深（lyricOth `#2E4058` 等）；`rawNavFont` 默认 30、`rawLyricFont` 默认 36；`navRoadFont` 系数 0.80、`navSmallFont` 0.66、`lyricSideFont` 0.68、`lyricFarFont` 0.52；`歌词剧场` 预设导航卡几何扩为 `380,84,500×64`（`turn 68,4,120×40` / `road 194,4,290×40` / `remain 68,40,250×22` / `eta 322,40,172×22`，恢复显示 ETA），歌词盒下移到 y=150 避免重叠；`applyLayoutPreset` 预设字号同步提高。
+- **一次性迁移** `UiStyle.migrateDefaultsIfNeeded`：旧 `nav_font_size<30` 升 30、`lyric_font_size<36` 升 36；旧 `geo_9`（416×48 导航卡）保留 x/y 扩为 500×64。
+- **高德数据增强**：`nextRoadName` 为“无名道路/无名路”时回退 `curRoadName`/`exitNameInfo`；新增协议 `80189`（红绿灯倒计时 `dir/trafficLightStatus/redLightCountDownSeconds/greenLightLastSecond`）解析并显示到 `DynInfo`。
+- **验证**：`run_tests.sh` 全部通过；APK v4.5 / code 46 构建并安装实车联调。
+
+### 2.0f v4.6 / 固件 v4.1 统一导航卡 + 左翼大字粗体 + 峰值功率修正（2026-12-28）
+- **统一导航卡（告别多胶囊）**：`custom_nav_card` 扩大为 `620×108`（现代极简/歌词剧场）或 `520×104`（全能融合），单层圆角玻璃（view 自身 bg+border+round_radius=22，隐藏旧 `custom_nav_bg` PNG 与右上 `custom_pill_bg`）；卡片内部三行：
+  - 行 1：转向图标 64×64 + 转向距离（30~36px）+ 路名（24~25px）+ **限速牌**（`custom_dyn_7` 新资源 `NavLimitSign.png` 56×56 + `custom_dyn_2` 居中数字 `Montserrat_Semi_Bold` 22px；超速数字变红）；
+  - 行 2：剩余里程/时长 + ETA；
+  - 行 3：红绿灯倒计时（`custom_dyn_1`，支持高德协议 `80189` 解析 `dir/trafficLightStatus/redLightCountDownSeconds/greenLightLastSecond`，红灯红/绿灯绿/其他蓝）。
+- **左翼原生子页重排（固件 v4.1，CP_FW_VER `0x43500401`）**：`sp_lyric` 封面 72×72、歌名 24px、当前歌词 29px、上下句 19px、进度条 6px、时间 15px；新增 `sp_lyric_cur_b` / `sp_song_title_b` 偏移 +1,+1 伪粗体层（`cp_mirror_lyric_widget` 同步镜像）；`sp_trip` 标题 20px、平均电耗 40px、各数值 20~21px 且改用 `Montserrat_Semi_Bold`；`sp_chrg` 20/19px；夜景 `fg=#FFFFFF/mut=#C8DAF0/acc=#7FE0FF/reg=#6BFFB8`，日景 `#000000/#2E4058/#0066CC/#008A52`。ROMA 新增 `NavLimitSign.png`；`driving_page.bin` 294→364 控件（+70）。
+- **主歌词伪粗体（App 侧）**：启用固件已有 `custom_lyric_2b`（ID 23）作为 `custom_lyric_2` 的 +1,+1 副本，`NavNotificationService` 同步发送文本/颜色（`showLyrics/runMarquee/sendTestLyric/onThemeChanged`），`UiStyle.lyricStyleFrames` 发送其几何/字号/颜色。
+- **峰值功率修正**：实车 MCU `+0x20` 低 15 位 `pwr_raw`（0.1 kW）直接作为功率幅值，电流仅用于判定放电/回收方向（`pwr_raw*100 W`；`pwr_raw=0` 时回退 `V*I`），避免电流量纲/偏移导致峰值功率异常；sub 28 帧扩展为 40B payload（追加 `peak_pwr_w`、`raw_pwr`、`raw_curr`），App `TripSnapshot`/`/api/state` 增加 `tripPeakKw/tripRawPwr/tripRawCurr` 便于实车核对。C 主机测试模拟值同步改为 `pwr_raw=175/105`，12/12 通过。
+- **构建/验证**：`build_dynamic.py --mode=all` 通过（`update_final.bin` 15,554,624 B，`update_recovery.bin` 15,554,624 B，`update_assets.bin` 15,386,304 B）；`verify_stub.py` full suspect=0 / recovery 通过；`run_tests.sh` 全通过；APK v4.6/code 47 构建并安装，待用户在 App「③ 刷写仪表」刷入固件 v4.1。
+
+### 2.0g 固件 v4.1 刷写失败排查与 FOTA 静默模式（2026-12-29）
+- **现象**：在运行 v4.0 固件的仪表上通过 App「③ 刷写仪表」刷入 v4.1 时，`116/1` 发出约 28s 后仪表断链重启并回到 v4.0，仪表未出现升级界面，App 侧也收不到 116 成功/失败回执（等待至超时）。此前从 v3.9 刷入 v4.0 成功（70s 后返回 116 成功帧）。
+- **排查结论**：
+  - 升级包本身合法：UPDF 三重 CRC（hdr/roma/bani）、头魔数 `HV10260P`、APP/BANI/ROMA 段表与 ROMA 256 表（566 项）均与基准格式一致，113/4 整包 MD5 校验通过，115/1 安装条件检查通过；排除包内容被拒。
+  - OEM 116 流程为：解压 `/sd/update.bin` 与 `/sd/mcuapp.bin` → 向 AWTK 主循环投递事件打开 `upgrade_page` 窗口 → 二次解压并烧录 eMMC 备用槽 → 回读校验 → MCU 升级 → 重启。实测断链时间点与“GUI 事件未被处理 / 升级窗口未打开 / 访问失效窗口控件”高度吻合，问题集中在**运行中固件的 GUI 线程与 OEM 升级流程的相互干扰**（v4.0 相比 v3.9 新增了 Hook #4 原生子页渲染与 `cp_ui_tick` 1Hz 行程 UI 刷新/遥测采样）。
+- **修复（固件 v4.1）**：
+  1. 新增 `cp_stock_fota_active()`：读取 OEM 升级状态全局（`0x220800f3` 升级状态、`0x2207ec5c` 升级页窗口指针）。任一非 0 时（USB 或 TCP 116 升级进行中）固件完全静默：`cp_ui_tick` 直接返回、`cp_subpage_hook` 原样透传 `OEM_SUBPAGE_RENDER(prev, cur, win)`、`cp_hook114_enqueue` 丢弃、UDP 视频任务丢包、反向通道仅每 3s 发心跳不处理控制帧，确保 OEM 升级页/烧录/重启握手独享 GUI 线程与资源。
+  2. 新增 `cp_ui_root_is_top()`：`cp_ui_tick` 的 1Hz 行程 UI 刷新与日夜主题刷新仅在缓存的 `driving_page` 根窗口仍是 AWTK 当前顶层窗口时才执行，杜绝升级页/其他窗口置顶后访问已失效的缓存控件指针（`st->sp_w[]`）。
+  3. Android 侧 `FirmwareUpdater.requestInstall` 116 等待超时由 900s 改为 240s（失败后及时释放独占锁）。
+- **验证**：`test_firmware_host.c` ASan/UBSan + TSan **12/12 通过**；`build_dynamic.py --mode=all` 通过（`update_final.bin` 15,554,624 B，stub 31,720 B，`.text` 29,996 B）；`verify_stub.py` full `suspect=0` / recovery 通过；`run_tests.sh` 全部通过；`build_apk.sh` 重建 APK（v4.6 / code 47）。
+- **待实车验证**：安装新 APK 后在「③ 刷写仪表」重试刷入 v4.1，观察应出现升级界面并在重启后返回 `116 安装成功确认`、反向通道版本变为 v4.1。若 116 仍失败，可先用 FAT32 U 盘刷入 `udisk_rollback_V1.13.zip` 官方原厂回滚包（回到原厂固件后再用 App 刷 v4.1），并反馈完整日志。
 
 ### 2.0a v3.10 核心升级（基于 v3.9 实车日志 `clusterpad_diag_20261227_234550.txt`）
 - **实车投屏根因结论**：
@@ -138,7 +193,7 @@
 - **更新**：`UpdateChecker.java`、`ApkFileProvider.java`。
 - **控台与UI**：`MainActivity.java`（4 页签总控）、`LanLogServer.java`（HTTP 18080 手机控台）、`ClusterPreviewView.java`（可拖拽/缩放画中画预览）、`RegionOverlayService.java`（v3.10 悬浮桌面透明框选器）、`WallpaperCropDialog.java`、`QrCode.java`。
 - **投屏与实时壁纸**：`StreamingController.java`、`AmapMapSurfaceClient.java`、`VirtualDisplayCast.java`、`LiveWallpaperPusher.java`、`VideoEncoderV3.java`、`UdpVideoSender.java`、`ScreenFrameConverter.java`、`ScreencapRaw.java`、`LocalAdb.java`。
-- **联动与素材**：`ClusterBridgeService.java`、`Protocol.java`、`ReverseChannel.java`、`PsmapAidlBridge.java`、`NavController.java`、`NavAccessibilityService.java`、`NavNotificationService.java`、`LyricProviders.java`、`LrcCache.java`、`ImagePipeline.java`、`CarModelImporter.java`、`PngCodec.java`、`PixelOps.java`、`AssetSpec.java`。
+- **联动与素材**：`ClusterBridgeService.java`、`Protocol.java`、`ReverseChannel.java`、`PsmapAidlBridge.java`、`AmapJsonAidlBridge.java`、`NavController.java`、`NavAccessibilityService.java`、`NavNotificationService.java`、`LyricProviders.java`、`LrcCache.java`、`ImagePipeline.java`、`CarModelImporter.java`、`PngCodec.java`、`PixelOps.java`、`AssetSpec.java`。
 
 ### 固件与工具
 - `firmware/cp_firmware.c`、`cp_trampoline.s`、`tjpgd_mini.h`、`link_stub.py`、`build_dynamic.py`、`repack.py`、`test_firmware_host.c`。
@@ -161,8 +216,8 @@
 3. **高德离屏 & `psmap` 服务探测**：在先手动打开高德地图（使 `isMapRunning=1`）后再测 `高德离屏(后台)`；同时点一次 **「🧪 探测投屏」** 查看新增的 `com.sgmw.psmap` 服务列表，确认内置导航是否暴露离屏 Surface。
 4. **虚拟副屏结论**：已实测 `spm8666p2_64_mce` Android 9 上 `amDisplay=NO_DISPLAY_FLAG`（不支持 `am start --display` 投放第三方 Activity）。
 5. **仓库可见性**：`honlam6/e260s-clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
-6. **`cmd 112` 已确认**：实车返回 `p 26131554 8450555 E260SP600HA0140007`（已接入 `VehicleIdentity` 精确匹配）；`NavAccessibilityService` 实车显示 `已授权·待连接`（`psmap` AIDL 与高德广播正常工作，无障碍服务后续可按需排查重绑）。
-7. **外部参考 `xiaoling-assistant`（Gitee）**：本环境无法访问 Gitee 仓库，如需逐行对比其免刷机推壁纸方案（如是否写 Flash/LittleFS 分区），请上传其压缩包或贴出关键代码。
+6. **`cmd 112` 已确认**：实车返回 `p 26131554 8450555 E260SP600HA0140007`（已接入 `VehicleIdentity` 精确匹配）；`NavAccessibilityService` 曾显示 `已授权·待连接`（v4.1 已加入 watchdog 自动重绑 + 权限横幅修正）；`com.autonavi.amapauto` 广播被 ROM 拦截（Permission Denial uid=10042），v4.1 已恢复被动 `AmapJsonAidlBridge` 直连 `JsonProtocolService`；`com.sgmw.psmap` 的 `com.sgmw.navigation.NavigationAidlService` 存在且被 SystemUI/Launcher/Weather 绑定，但当前 `apks/psmap/classes.dex` 不含 `com.sgmw.navigation.*`，需完整 APK 核对接口。
+7. **外部参考 `xiaoling-assistant`（Gitee）**：已获取并分析 v0.85 APK 及 2023 星光（F510C ic_V2.77）/ 2024 星光 S（F510S V1.34）固件：其固件仅追加 2 个 Hook + 约 60–105KB 代码（Hook1 初始化创建 `qitune` 任务、Hook2 驾驶页控件更新），新增 160 个控件（5 行歌词×3 层阴影、大导航面板、102 个转向箭头、车道/限速牌/区间测速/三方向红绿灯/警示条、JPEG 卡片）与 102 张 NavArrow 等资源；**导航识别完全在 App 侧**（多源：AIDL/广播/无障碍/通知/QiNav），经 TCP 10004 `type=0x20 subtype=2` 下发解析结果，固件只渲染。不同车型（HWID/接口不同）不可直接移植其二进制，但可借鉴其解析与控件设计。
 8. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。
 
 ---

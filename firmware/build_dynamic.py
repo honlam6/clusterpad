@@ -63,6 +63,7 @@ V3_EXTRA_ASSETS = [
     "PillBg_Night.png",    "PillBg_Day.png",    "PillBg_Purple.png",
     "MapMask_Night.png",   "MapMask_Day.png",
     "AlbumFrame_Night.png","AlbumFrame_Day.png","AlbumDefault.png",
+    "NavLimitSign.png",
 ]
 
 
@@ -348,65 +349,67 @@ def build_ui(fw):
         }) for i in range(5)
     ])
 
-    #    b) Native 4th subpage: Lyrics + Album cover + Progress bar + timers
+    #    b) Native 4th subpage: Lyrics + Album cover + Progress bar + timers (v4.1 bigger/brighter/bold)
     sp_lyric = mk("view", 44, 114, 304, 286, {
         "name": "custom_sp_lyric",
         "visible": "false",
     }, [
-        mk("image", 14, 16, 68, 68, {
+        mk("image", 14, 10, 72, 72, {
             "name": "sp_album_art",
             "visible": "true",
             "draw_type": "scale",
             "image": "AlbumDefault",
         }),
-        mk("image", 14, 16, 68, 68, {
+        mk("image", 14, 10, 72, 72, {
             "name": "sp_album_frame",
             "visible": "true",
             "draw_type": "scale",
             "image": "AlbumFrame_Night",
         }),
-        label("sp_song_title", 94, 20, 200, 30, "", 22, "#F2F7FF", "left"),
-        label("sp_song_artist", 94, 52, 200, 24, "", 16, "#9AB2CE", "left"),
-        label("sp_lyric_prev", 8, 102, 288, 28, "", 17, "#9AB2CE", "center"),
-        label("sp_lyric_cur", 6, 136, 292, 66, "等待歌词同步", 25, "#F2F7FF", "center"),
-        label("sp_lyric_next", 8, 208, 288, 28, "", 17, "#9AB2CE", "center"),
-        mk("view", 18, 250, 268, 5, {
+        label("sp_song_title_b", 97, 13, 196, 32, "", 24, "#FFFFFF", "left"),
+        label("sp_song_title", 96, 12, 196, 32, "", 24, "#FFFFFF", "left"),
+        label("sp_song_artist", 96, 46, 196, 24, "", 17, "#C8DAF0", "left"),
+        label("sp_lyric_prev", 8, 98, 288, 30, "", 19, "#C8DAF0", "center"),
+        label("sp_lyric_cur_b", 7, 133, 292, 72, "", 29, "#FFFFFF", "center"),
+        label("sp_lyric_cur", 6, 132, 292, 72, "等待歌词同步", 29, "#FFFFFF", "center"),
+        label("sp_lyric_next", 8, 214, 288, 30, "", 19, "#C8DAF0", "center"),
+        mk("view", 18, 254, 268, 6, {
             "name": "sp_lyric_prog_bg",
             "visible": "true",
             "style:normal:bg_color": "#2A3E57",
             "style:normal:round_radius": "3",
         }),
-        mk("view", 18, 250, 0, 5, {
+        mk("view", 18, 254, 0, 6, {
             "name": "sp_lyric_prog_fg",
             "visible": "false",
-            "style:normal:bg_color": "#62D8FF",
+            "style:normal:bg_color": "#7FE0FF",
             "style:normal:round_radius": "3",
         }),
-        label("sp_lyric_time_l", 18, 259, 80, 20, "00:00", 14, "#9AB2CE", "left"),
-        label("sp_lyric_time_r", 206, 259, 80, 20, "--:--", 14, "#9AB2CE", "right"),
+        label("sp_lyric_time_l", 18, 264, 90, 20, "00:00", 15, "#C8DAF0", "left", font="Montserrat_Semi_Bold"),
+        label("sp_lyric_time_r", 196, 264, 90, 20, "--:--", 15, "#C8DAF0", "right", font="Montserrat_Semi_Bold"),
     ])
 
-    #    c) Native 5th subpage: Real-time Trip & Energy consumption card (100% MCU struct derived)
+    #    c) Native 5th subpage: Real-time Trip & Energy consumption card (bigger/bold numeric values)
     sp_trip = mk("view", 44, 114, 304, 286, {
         "name": "custom_sp_trip",
         "visible": "false",
     }, [
-        label("sp_trip_hdr", 16, 12, 272, 24, "本次行程", 17, "#9AB2CE", "left"),
-        label("sp_trip_avg_lbl", 16, 42, 96, 20, "平均电耗", 15, "#9AB2CE", "left"),
-        label("sp_trip_avg_val", 16, 62, 130, 40, "--.-", 34, "#62D8FF", "left"),
-        label("sp_trip_avg_unit", 148, 76, 130, 22, "kWh/100km", 15, "#9AB2CE", "left"),
-        label("sp_tr_km_lbl", 16, 114, 108, 24, "本次里程", 17, "#9AB2CE", "left"),
-        label("sp_tr_km_val", 130, 114, 158, 24, "0.0 km", 19, "#F2F7FF", "right"),
-        label("sp_tr_time_lbl", 16, 144, 108, 24, "行车时长", 17, "#9AB2CE", "left"),
-        label("sp_tr_time_val", 130, 144, 158, 24, "00:00", 19, "#F2F7FF", "right"),
-        label("sp_tr_net_lbl", 16, 174, 108, 24, "净耗电量", 17, "#9AB2CE", "left"),
-        label("sp_tr_net_val", 130, 174, 158, 24, "0.00 kWh", 19, "#F2F7FF", "right"),
-        label("sp_tr_reg_lbl", 16, 204, 108, 24, "动能回收", 17, "#9AB2CE", "left"),
-        label("sp_tr_reg_val", 130, 204, 158, 24, "0.00 kWh", 19, "#54E3A0", "right"),
-        label("sp_tr_spd_lbl", 16, 234, 108, 24, "均速/极速", 17, "#9AB2CE", "left"),
-        label("sp_tr_spd_val", 130, 234, 158, 24, "0 / 0 km/h", 18, "#F2F7FF", "right"),
-        label("sp_tr_pk_lbl", 16, 260, 108, 24, "峰值功率", 17, "#9AB2CE", "left"),
-        label("sp_tr_pk_val", 130, 260, 158, 24, "0.0 kW", 18, "#F2F7FF", "right"),
+        label("sp_trip_hdr", 16, 8, 272, 26, "本次行程", 20, "#FFFFFF", "left"),
+        label("sp_trip_avg_lbl", 16, 38, 110, 20, "平均电耗", 17, "#C8DAF0", "left"),
+        label("sp_trip_avg_val", 16, 58, 130, 44, "--.-", 40, "#7FE0FF", "left", font="Montserrat_Semi_Bold"),
+        label("sp_trip_avg_unit", 148, 72, 140, 24, "kWh/100km", 16, "#C8DAF0", "left"),
+        label("sp_tr_km_lbl", 16, 112, 110, 24, "本次里程", 17, "#C8DAF0", "left"),
+        label("sp_tr_km_val", 120, 112, 168, 24, "0.0 km", 21, "#FFFFFF", "right", font="Montserrat_Semi_Bold"),
+        label("sp_tr_time_lbl", 16, 139, 110, 24, "行车时长", 17, "#C8DAF0", "left"),
+        label("sp_tr_time_val", 120, 139, 168, 24, "00:00", 21, "#FFFFFF", "right", font="Montserrat_Semi_Bold"),
+        label("sp_tr_net_lbl", 16, 166, 110, 24, "净耗电量", 17, "#C8DAF0", "left"),
+        label("sp_tr_net_val", 120, 166, 168, 24, "0.00 kWh", 21, "#FFFFFF", "right", font="Montserrat_Semi_Bold"),
+        label("sp_tr_reg_lbl", 16, 193, 110, 24, "动能回收", 17, "#C8DAF0", "left"),
+        label("sp_tr_reg_val", 120, 193, 168, 24, "0.00 kWh", 21, "#6BFFB8", "right", font="Montserrat_Semi_Bold"),
+        label("sp_tr_spd_lbl", 16, 220, 110, 24, "均速/极速", 17, "#C8DAF0", "left"),
+        label("sp_tr_spd_val", 120, 220, 168, 24, "0 / 0 km/h", 20, "#FFFFFF", "right", font="Montserrat_Semi_Bold"),
+        label("sp_tr_pk_lbl", 16, 247, 110, 24, "峰值功率", 17, "#C8DAF0", "left"),
+        label("sp_tr_pk_val", 120, 247, 168, 24, "0.0 kW", 20, "#FFFFFF", "right", font="Montserrat_Semi_Bold"),
     ])
 
     #    d) Charging extra monitor row (sits cleanly beneath OEM subpageChrg @ y=372..404)
@@ -414,8 +417,8 @@ def build_ui(fw):
         "name": "custom_sp_chrg",
         "visible": "false",
     }, [
-        label("sp_chrg_kwh", 0, 2, 152, 26, "已充 0.00 kWh", 18, "#54E3A0", "left"),
-        label("sp_chrg_meta", 152, 2, 108, 26, "SOC --%", 17, "#9AB2CE", "right"),
+        label("sp_chrg_kwh", 0, 2, 156, 28, "已充 0.00 kWh", 20, "#6BFFB8", "left"),
+        label("sp_chrg_meta", 156, 2, 104, 28, "SOC --%", 19, "#C8DAF0", "right", font="Montserrat_Semi_Bold"),
     ])
 
     # Insert before OEM fault popups so safety alerts ALWAYS stay on top!
@@ -430,7 +433,7 @@ def build_ui(fw):
     rp = repack.parse_ui(new_page)
     assert repack.serialize_ui(rp) == new_page, "UI roundtrip mismatch"
     added_count = len(list(repack.walk(rp))) - before
-    assert added_count == 68, f"expected 68 added widgets, got {added_count}"
+    assert added_count == 70, f"expected 70 added widgets, got {added_count}"
     print("driving_page.bin: %d -> %d widgets (+%d), %d bytes" % (before, before + added_count, added_count, len(new_page)))
     fw.set_asset(page_name, new_page)
 
@@ -621,7 +624,7 @@ def sync_android_assets(stock_bytes, full_bytes, recovery_bytes, assets_bytes):
 
     manifest = "\n".join([
         "# Auto-generated by firmware/build_dynamic.py — DO NOT EDIT BY HAND",
-        "version=4.0",
+        "version=4.1",
         f"stock_code_sha256={code_region_sha256(stock_bytes)}",
         f"full_code_sha256={code_region_sha256(full_bytes)}",
         f"recovery_code_sha256={code_region_sha256(recovery_bytes)}",

@@ -572,29 +572,180 @@ public class NavController {
     }
 
     // ------------------------------------------------------------ tier 4: accessibility
-    /** Parse navigation text nodes read from an accessibility service. */
-    public static boolean handleAccessibility(Context ctx, String pkg, List<String> texts) {
-        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
-        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return false;
-        if (texts == null || texts.isEmpty()) return false;
-        long now = SystemClock.elapsedRealtime();
-        StringBuilder joined = new StringBuilder();
-        for (String t : texts) {
-            if (t == null) continue;
-            String v = t.replace('\n', ' ').trim();
-            if (v.isEmpty()) continue;
-            if (joined.length() > 0) joined.append(" | ");
-            joined.append(v);
+    /** Result of parsing accessibility window text into cluster nav-card fields. */
+    public static final class A11yParse {
+        public String icon = "NavTurn_Straight";
+        public int segDis = -1;
+        public int routeDis = -1;
+        public int routeTime = -1;
+        public String road = "";
+        public String eta = "";
+    }
+
+    private static final Pattern A11Y_DIST_FULL = Pattern.compile("\\d+(?:\\.\\d+)?\\s*(?:公里|千米|米|km|m)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern A11Y_TIME_FULL = Pattern.compile("[0-9]+\\s*(?:分钟|小时.*)");
+    private static final Pattern A11Y_CLOCK_FULL = Pattern.compile("[0-9]{1,2}:[0-9]{2}");
+
+    private static final String[] A11Y_UNITS = {"米后", "公里", "千米", "分钟", "小时", "米", "km", "m", "分"};
+    private static final String[] A11Y_PREFIXES = {"预计", "剩余", "还剩", "还需", "进入", "驶入", "转入", "前方", "距离", "距目的地", "距终点"};
+    private static final String[] A11Y_ROAD_WORDS = {"道路", "大道", "快速路", "公路", "高速", "国道", "省道", "路", "街", "桥", "隧道", "立交", "高架", "匝道"};
+    private static final String[] A11Y_TURN_STARTS = {"进入", "驶入", "转入", "后", "左转", "右转", "掉头", "调头", "直行", "靠左", "靠右", "环岛"};
+    private static final String[] A11Y_PLAN_WORDS = {"开始导航", "路线规划", "选择路线", "开始行程", "附近", "评分", "搜索结果", "加油站", "停车场", "回家", "去公司", "搜索"};
+    private static final String[][] TURN_WORD_ICONS = {
+            {"掉头", "NavTurn_Uturn"}, {"调头", "NavTurn_Uturn"},
+            {"到达目的地", "NavTurn_Arrive"}, {"已到达", "NavTurn_Arrive"}, {"目的地在", "NavTurn_Arrive"}, {"终点", "NavTurn_Arrive"},
+            {"左前方", "NavTurn_SlightLeft"}, {"左前", "NavTurn_SlightLeft"}, {"keep left", "NavTurn_SlightLeft"}, {"slight left", "NavTurn_SlightLeft"},
+            {"右前方", "NavTurn_SlightRight"}, {"右前", "NavTurn_SlightRight"}, {"keep right", "NavTurn_SlightRight"}, {"slight right", "NavTurn_SlightRight"},
+            {"左后方", "NavTurn_Uturn"}, {"左后", "NavTurn_Uturn"}, {"右后方", "NavTurn_Uturn"}, {"右后", "NavTurn_Uturn"},
+            {"靠左", "NavTurn_SlightLeft"}, {"左侧行驶", "NavTurn_SlightLeft"},
+            {"靠右", "NavTurn_SlightRight"}, {"右侧行驶", "NavTurn_SlightRight"},
+            {"左转", "NavTurn_Left"}, {"向左", "NavTurn_Left"},
+            {"右转", "NavTurn_Right"}, {"向右", "NavTurn_Right"},
+            {"环岛", "NavTurn_Straight"},
+            {"直行", "NavTurn_Straight"}, {"继续前行", "NavTurn_Straight"}, {"继续行驶", "NavTurn_Straight"},
+            {"进入", "NavTurn_Straight"}, {"驶入", "NavTurn_Straight"}, {"转入", "NavTurn_Straight"}
+    };
+
+    private static boolean containsAny(String s, String[] words) {
+        if (s == null) return false;
+        for (String w : words) if (s.contains(w)) return true;
+        return false;
+    }
+
+    private static boolean isA11yUnit(String s) {
+        for (String u : A11Y_UNITS) if (u.equals(s)) return true;
+        return false;
+    }
+
+    private static boolean isA11yRoadWord(String s) {
+        for (String w : A11Y_ROAD_WORDS) if (w.equals(s)) return true;
+        return false;
+    }
+
+    /**
+     * Merge fragmented accessibility nodes the way map apps actually split them
+     * (e.g. "100" + "米", "988米" + "·4分钟", "18:29" + "到", "进入" + "无名道路").
+     */
+    public static List<String> mergeAccessibilityFragments(List<String> raw) {
+        ArrayList<String> out = new ArrayList<>();
+        if (raw == null) return out;
+        for (String r : raw) {
+            if (r == null) continue;
+            String s = r.replace('\n', ' ').trim();
+            if (s.isEmpty() || s.length() > 120) continue;
+            if (!out.isEmpty() && shouldMergeA11y(out.get(out.size() - 1), s)) {
+                String prev = out.get(out.size() - 1);
+                String sep = (A11Y_DIST_FULL.matcher(prev).matches() && A11Y_TIME_FULL.matcher(s).matches()) ? "·" : "";
+                out.set(out.size() - 1, prev + sep + s);
+            } else {
+                out.add(s);
+            }
         }
-        String all = joined.toString();
-        if (all.length() < 3) return false;
+        ArrayList<String> uniq = new ArrayList<>();
+        for (String s : out) if (!uniq.contains(s)) uniq.add(s);
+        return uniq;
+    }
 
-        String iconRes = inferIconFromText(all);
-        boolean hasDir = !"NavTurn_Straight".equals(iconRes) || all.contains("直行") || all.contains("继续");
+    private static boolean shouldMergeA11y(String prev, String next) {
+        if (prev.isEmpty() || next.isEmpty()) return false;
+        if (next.equals("·") || next.equals("•") || next.equals("|") || next.equals("／") || next.equals("/")
+                || next.startsWith("·") || next.startsWith("•") || next.startsWith("|")
+                || prev.endsWith("·") || prev.endsWith("•") || prev.endsWith("|")) return true;
+        char last = prev.charAt(prev.length() - 1);
+        if (isA11yUnit(next) && Character.isDigit(last)) return true;
+        if (prev.matches("[0-9]+") && next.equals(".")) return true;
+        if (prev.endsWith(".") && prev.length() >= 2 && Character.isDigit(prev.charAt(prev.length() - 2))
+                && (Character.isDigit(next.charAt(0)) || isA11yUnit(next))) return true;
+        for (String p : A11Y_PREFIXES) if (prev.equals(p)) return true;
+        for (String p : new String[]{"进入", "驶入", "转入", "预计", "剩余", "还剩"}) if (prev.endsWith(p)) return true;
+        if (A11Y_CLOCK_FULL.matcher(prev).matches() && (next.equals("到") || next.equals("到达"))) return true;
+        boolean prevDist = A11Y_DIST_FULL.matcher(prev).matches();
+        if (prevDist) {
+            if (next.equals("米后")) return true;
+            for (String st : A11Y_TURN_STARTS) if (next.startsWith(st)) return true;
+            if (A11Y_TIME_FULL.matcher(next).matches()) return true;
+        }
+        if (prev.endsWith("小时") && Pattern.compile("[0-9]+\\s*分.*").matcher(next).matches()) return true;
+        if (isA11yRoadWord(next) && prev.length() >= 1 && prev.length() < 21 && !prev.matches(".*\\d.*")) {
+            if (!containsAny(prev, new String[]{"进入", "驶入", "转入"}) || !containsAny(prev, new String[]{"左转","右转","掉头","调头","直行","靠左","靠右","环岛","进入","驶入","转入"})) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-        // Distances and duration
+    private static String iconWordAtStart(String text) {
+        if (text == null) return null;
+        String low = text.toLowerCase(Locale.ROOT);
+        String best = null; int bestLen = -1;
+        for (String[] pair : TURN_WORD_ICONS) {
+            if (low.startsWith(pair[0]) && pair[0].length() > bestLen) { best = pair[1]; bestLen = pair[0].length(); }
+        }
+        return best;
+    }
+
+    private static String iconWordAtEnd(String text) {
+        if (text == null) return null;
+        String low = text.toLowerCase(Locale.ROOT);
+        String best = null; int bestLen = -1;
+        for (String[] pair : TURN_WORD_ICONS) {
+            if (low.endsWith(pair[0]) && pair[0].length() > bestLen) { best = pair[1]; bestLen = pair[0].length(); }
+        }
+        return best;
+    }
+
+    /** Prefer the turn word adjacent to a distance ("200米右转" / "右转 200米") over an unrelated earlier word. */
+    private static String iconNearDistance(String joined, String fallback) {
+        if (joined == null) return fallback;
+        Matcher dm = NUM_DIST.matcher(joined);
+        while (dm.find()) {
+            int end = dm.end();
+            String after = joined.substring(end, Math.min(joined.length(), end + 12)).replaceFirst("^[\\s,，、后]+", "");
+            String icon = iconWordAtStart(after);
+            if (icon != null) return icon;
+            int start = dm.start();
+            String before = joined.substring(Math.max(0, start - 8), start).replaceAll("[\\s,，、]+$", "");
+            icon = iconWordAtEnd(before);
+            if (icon != null) return icon;
+        }
+        return fallback;
+    }
+
+    private static boolean looksLikePlanningPage(String all, String iconRes, int segDis, boolean hasTurn) {
+        if (!containsAny(all, A11Y_PLAN_WORDS)) return false;
+        // Strong guidance cues mean it's the real navigation HUD, not a search/plan page.
+        if (segDis > 0 && hasTurn) return false;
+        if (containsAny(all, new String[]{"剩余", "还剩", "共", "全程"}) && A11Y_DIST_FULL.matcher(all).find()) return false;
+        if (containsAny(all, new String[]{"进入", "驶入", "转入"}) && containsAny(all, A11Y_ROAD_WORDS)) return false;
+        if (containsAny(all, new String[]{"到达目的地", "已到达", "沿", "前方"})) return false;
+        return true;
+    }
+
+    /**
+     * Pure-Java parser for accessibility window texts (host-testable). Returns null when
+     * the texts do not look like a live navigation HUD.
+     */
+    public static A11yParse parseAccessibilityTexts(List<String> texts) {
+        if (texts == null || texts.isEmpty()) return null;
+        List<String> merged = mergeAccessibilityFragments(texts);
+        if (merged.isEmpty()) return null;
+        StringBuilder jb = new StringBuilder();
+        for (String s : merged) {
+            if (jb.length() > 0) jb.append(" | ");
+            jb.append(s);
+        }
+        String all = jb.toString();
+        if (all.length() < 3) return null;
+
+        String fallbackIcon = inferIconFromText(all);
+        boolean hasDirWord = !"NavTurn_Straight".equals(fallbackIcon)
+                || all.contains("直行") || all.contains("继续") || all.contains("进入") || all.contains("驶入") || all.contains("转入");
+        String iconRes = iconNearDistance(all, fallbackIcon);
+        boolean hasTurn = !"NavTurn_Straight".equals(iconRes) || hasDirWord;
+
+        // Distances
         int segDis = -1, routeDis = -1, routeTime = -1;
-        List<int[]> dists = new ArrayList<>(); // [meters, start, end]
+        List<int[]> dists = new ArrayList<>();
         Matcher dm = NUM_DIST.matcher(all);
         while (dm.find()) {
             String num = dm.group(1), unit = dm.group(2);
@@ -618,19 +769,25 @@ public class NavController {
             } catch (Exception ignored) {}
         }
         if (totalSec > 0) routeTime = totalSec;
+
         if (!dists.isEmpty()) {
-            int[] mainDist = null;
-            for (int[] d : dists) {
+            int mainIdx = 0;
+            for (int i = 0; i < dists.size(); i++) {
+                int[] d = dists.get(i);
                 String pre = all.substring(Math.max(0, d[1] - 4), d[1]);
                 if (pre.contains("随后")) continue;
-                mainDist = d;
-                break;
+                String around = all.substring(Math.max(0, d[1] - 6), Math.min(all.length(), d[2] + 14));
+                if (iconNearDistance(all.substring(d[1], Math.min(all.length(), d[2] + 12)), null) != null
+                        || around.contains("后") || around.contains("转") || around.contains("进入")) {
+                    mainIdx = i;
+                    break;
+                }
             }
-            if (mainDist == null) mainDist = dists.get(0);
-            // route distance: prefer a distance that is followed by duration/剩余
+            int[] mainDist = dists.get(mainIdx);
             int[] rdist = null;
-            for (int[] d : dists) {
-                if (d == mainDist) continue;
+            for (int i = 0; i < dists.size(); i++) {
+                if (i == mainIdx) continue;
+                int[] d = dists.get(i);
                 String around = all.substring(Math.max(0, d[1] - 6), Math.min(all.length(), d[2] + 14));
                 if (around.contains("剩余") || around.contains("·") || around.contains("共") || around.contains("全程")
                         || (bestTimeStart >= 0 && Math.abs(bestTimeStart - d[2]) <= 16)) {
@@ -639,27 +796,27 @@ public class NavController {
                 }
             }
             if (rdist == null && dists.size() >= 2) {
-                for (int i = dists.size() - 1; i >= 0; i--) if (dists.get(i) != mainDist) { rdist = dists.get(i); break; }
+                for (int i = dists.size() - 1; i >= 0; i--) if (i != mainIdx) { rdist = dists.get(i); break; }
             }
             segDis = mainDist[0];
             if (rdist != null) routeDis = rdist[0];
         }
-        if (routeDis < 0 && routeTime < 0 && !hasDir && segDis < 0) return false;
+
+        if (looksLikePlanningPage(all, iconRes, segDis, hasTurn)) return null;
+        if (routeDis < 0 && routeTime < 0 && !hasTurn && segDis < 0) return null;
 
         String road = "";
         Matcher rm = ROAD_PATTERN.matcher(all);
         if (rm.find()) road = rm.group(1).trim();
         if (road.isEmpty()) {
-            for (String t : texts) {
+            for (String t : merged) {
                 if (t == null) continue;
                 String v = t.trim();
-                if (v.length() < 2 || v.length() > 22) continue;
+                if (v.length() < 2 || v.length() > 24) continue;
+                if (containsAny(v, A11Y_PLAN_WORDS)) continue;
+                if (v.matches(".*\\d.*")) continue;
                 if (DIST_PATTERN.matcher(v).find() || ETA_PATTERN.matcher(v).find()) continue;
-                if (v.contains("路") || v.contains("大道") || v.contains("街") || v.contains("巷")
-                        || v.contains("桥") || v.contains("隧道") || v.contains("高速")) {
-                    road = v;
-                    break;
-                }
+                if (containsAny(v, A11Y_ROAD_WORDS)) { road = v; break; }
             }
         }
         // ETA from screen clock text if present
@@ -675,17 +832,34 @@ public class NavController {
         }
         if (eta.isEmpty() && routeTime > 0) eta = formatEta("", routeTime);
 
+        A11yParse p = new A11yParse();
+        p.icon = iconRes;
+        p.segDis = segDis;
+        p.routeDis = routeDis;
+        p.routeTime = routeTime;
+        p.road = road;
+        p.eta = eta;
+        return p;
+    }
+
+    /** Parse navigation text nodes read from an accessibility service. */
+    public static boolean handleAccessibility(Context ctx, String pkg, List<String> texts) {
+        SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return false;
+        A11yParse p = parseAccessibilityTexts(texts);
+        if (p == null) return false;
+        long now = SystemClock.elapsedRealtime();
         boolean show = acceptSource(SRC_A11Y, now);
         lastStructuredNavAt = now;
         if (!show) return true;
-        pushNavCard(ctx, iconRes, segDis >= 0 ? fmtDist(segDis) : "",
-                road, routeDis > 0 ? "剩" + compactDist(routeDis) : "", eta);
+        pushNavCard(ctx, p.icon, p.segDis >= 0 ? fmtDist(p.segDis) : "",
+                p.road, p.routeDis > 0 ? "剩" + compactDist(p.routeDis) : "", p.eta);
         cardVisible = true;
-        String logKey = "A11Y|" + pkg + "|" + iconRes + "|" + segDis + "|" + road + "|" + routeDis + "|" + routeTime;
+        String logKey = "A11Y|" + pkg + "|" + p.icon + "|" + p.segDis + "|" + p.road + "|" + p.routeDis + "|" + p.routeTime;
         if (!logKey.equals(lastLogKey)) {
             lastLogKey = logKey;
-            AppLog.log(ctx, "NAV", "无障碍导航(" + pkg + ") icon=" + iconRes
-                    + " seg=" + segDis + " road=" + road + " route=" + routeDis + " time=" + routeTime);
+            AppLog.log(ctx, "NAV", "无障碍导航(" + pkg + ") icon=" + p.icon
+                    + " seg=" + p.segDis + " road=" + p.road + " route=" + p.routeDis + " time=" + p.routeTime);
         }
         return true;
     }
@@ -771,8 +945,11 @@ public class NavController {
         List<byte[]> f = new ArrayList<>();
         f.addAll(UiStyle.navStyleFrames(ctx));
         if (ReverseChannel.get().supportsV3()) {
-            // v3.x uses translucent atmospheric glass PNG (custom_nav_bg) — NEVER paint opaque box/border!
-            f.add(Protocol.setImage(Protocol.ID_NAV_BG, p.navBg));
+            // v3.2+ uses a single clean rounded glass card (view bg + round_radius), hiding the old PNG layer.
+            f.add(Protocol.setVisible(Protocol.ID_NAV_BG, false));
+            f.add(Protocol.setBgColor(Protocol.ID_NAV_CARD, p.cardBg));
+            f.add(Protocol.setBorderColor(Protocol.ID_NAV_CARD, p.cardBorder));
+            f.add(Protocol.setStyle(Protocol.ID_NAV_CARD, "round_radius", "22"));
         } else {
             f.add(Protocol.setBgColor(Protocol.ID_NAV_CARD, p.cardBg));
             f.add(Protocol.setBorderColor(Protocol.ID_NAV_CARD, p.cardBorder));
@@ -807,7 +984,13 @@ public class NavController {
         try {
             JSONObject root = new JSONObject(rawJson);
             int pid = root.optInt("protocolId", root.optInt("KEY_TYPE", -1));
-            JSONObject data = root.optJSONObject("data");
+            JSONObject data = null;
+            Object dataObj = root.opt("data");
+            if (dataObj instanceof JSONObject) {
+                data = (JSONObject) dataObj;
+            } else if (dataObj instanceof String && ((String) dataObj).trim().startsWith("{")) {
+                try { data = new JSONObject(((String) dataObj).trim()); } catch (Throwable ignored) {}
+            }
             if (data == null) data = root;
 
             if (pid == 30400 || pid == 10019) {
@@ -817,9 +1000,23 @@ public class NavController {
                 }
                 return;
             }
+            if (pid == 80189) {
+                // RspTrafficLightsCountdownInfoModel: per-direction red/green countdown
+                int dir = data.optInt("dir", 1);
+                int state = data.optInt("trafficLightStatus", 0);
+                int red = data.optInt("redLightCountDownSeconds", 0);
+                int green = data.optInt("greenLightLastSecond", 0);
+                int sec = red > 0 ? red : green;
+                if (state >= 1 && state <= 3 && sec >= 0) {
+                    List<TrafficLights.DirLight> lights = new ArrayList<>();
+                    lights.add(new TrafficLights.DirLight(dir, state, sec));
+                    DynInfo.updateTraffic(ctx, lights);
+                }
+                return;
+            }
             // Only accept known guide/TBT/traffic protocolIds (or legacy payloads without protocolId)
             boolean allowedPid = (pid == -1 || pid == 10001 || pid == 10029 || pid == 10054
-                    || pid == 30401 || pid == 30402 || pid == 30403 || pid == 30404 || pid == 30405);
+                    || pid == 80001 || pid == 80189 || (pid >= 30400 && pid <= 30440));
             if (!allowedPid) return;
             String lightsRaw = data.optString("lightsData", data.optString("trafficLightInfos", ""));
             if (!lightsRaw.isEmpty()) {
@@ -830,7 +1027,15 @@ public class NavController {
             int curSpd = data.optInt("curSpeed", data.optInt("CUR_SPEED", -1));
             if (limit > 0 || curSpd > 0) DynInfo.updateSpeed(ctx, limit, curSpd);
 
-            String nextRoad = firstNonEmpty(data, "nextRoadName", "NEXT_ROAD_NAME", "nextRouteName", "curRoadName", "CUR_ROAD_NAME");
+            String nextRoad = firstNonEmpty(data, "nextRoadName", "NEXT_ROAD_NAME", "nextRouteName");
+            String curRoad = firstNonEmpty(data, "curRoadName", "CUR_ROAD_NAME");
+            if (nextRoad.isEmpty() || nextRoad.contains("无名道路") || nextRoad.contains("无名路")) {
+                if (!curRoad.isEmpty() && !curRoad.contains("无名道路") && !curRoad.contains("无名路")) {
+                    nextRoad = curRoad;
+                } else if (nextRoad.isEmpty()) {
+                    nextRoad = firstNonEmpty(data, "exitNameInfo", "nextNextRoadName");
+                }
+            }
             int icon = firstInt(data, -1, "icon", "ICON", "maneuverIcon", "newIcon", "NEW_ICON");
             int segDis = firstInt(data, -1, "segRemainDis", "SEG_REMAIN_DIS", "distanceNextRoad", "nextDis");
             int routeDis = firstInt(data, -1, "routeRemainDis", "ROUTE_REMAIN_DIS", "remainDist");
@@ -851,10 +1056,11 @@ public class NavController {
             String eta = formatEta(etaText, routeTime);
             pushNavCard(ctx, iconRes, turn, nextRoad, remain, eta);
             cardVisible = true;
-            String logKey = "AMAP_AIDL|" + icon + "|" + segDis + "|" + nextRoad + "|" + remain;
+            String logKey = "AMAP_AIDL|" + icon + "|" + segDis + "|" + nextRoad + "|" + remain + "|" + eta;
             if (!logKey.equals(lastLogKey)) {
                 lastLogKey = logKey;
-                AppLog.log(ctx, "NAV", "高德AIDL icon=" + iconRes + " turn=" + turn + " road=" + nextRoad + " remain=" + remain);
+                AppLog.log(ctx, "NAV", "高德AIDL icon=" + iconRes + " turn=" + turn + " road=" + nextRoad
+                        + " remain=" + remain + " eta=" + eta);
             }
         } catch (Throwable ignored) {}
     }
@@ -948,7 +1154,8 @@ public class NavController {
         sb.append("最近通知: ").append(lastNotification.isEmpty() ? "(无)" : lastNotification).append('\n');
         sb.append("最近解析: ").append(lastLogKey.isEmpty() ? "(无)" : lastLogKey).append('\n');
         sb.append("psmap AIDL: ").append(PsmapAidlBridge.statusLine()).append('\n');
-        sb.append("高德 AIDL: 已停用（仅被动监听，不自动拉起高德）\n");
+        sb.append("高德 AIDL: ").append(AmapJsonAidlBridge.get().statusLine()).append('\n');
+        sb.append("提示: 内置地图→psmap AIDL；高德车机版→JsonProtocol AIDL（ROM 拦截其广播，仅被动绑定不拉起高德）\n");
         sb.append("无障碍: ").append(NavAccessibilityService.statusLine()).append('\n');
         sb.append("通知监听: ").append(NavNotificationService.isListenerConnected() ? "已连接" : "未连接").append('\n');
         ReverseChannel rev = ReverseChannel.get();

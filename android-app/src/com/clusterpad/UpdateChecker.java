@@ -129,10 +129,15 @@ public final class UpdateChecker {
         return "";
     }
 
-    /** Build ordered download candidate URLs: domestic mirrors first, direct GitHub fallback last. */
+    /** Build ordered download candidate URLs: domestic mirrors first, direct GitHub fallback last.
+     *  Non-GitHub URLs (e.g. our Cloudflare Worker proxy) are used as-is without mirror prefixing. */
     public static List<String> buildCandidateUrls(String githubUrl, List<String> mirrors) {
         List<String> out = new ArrayList<>();
         if (githubUrl == null || githubUrl.isEmpty()) return out;
+        if (!githubUrl.startsWith("https://github.com/") && !githubUrl.startsWith("https://api.github.com/")) {
+            out.add(githubUrl);
+            return out;
+        }
         if (mirrors != null) {
             for (String m : mirrors) {
                 if (m == null || m.isEmpty()) continue;
@@ -144,12 +149,18 @@ public final class UpdateChecker {
         return out;
     }
 
-    /** Check GitHub latest release via mirror-wrapped API URLs, falling back to api.github.com directly. */
+    /** Check latest release via Cloudflare Worker first (works for private repo / bypasses GitHub block),
+     *  then fall back to mirror-wrapped GitHub API URLs and direct api.github.com. */
     public static CheckResult checkLatest(Context ctx) {
         String repo = AppConfig.githubRepo(ctx);
         List<String> mirrors = AppConfig.mirrorList(ctx);
         String apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
-        List<String> candidates = buildCandidateUrls(apiUrl, mirrors);
+        List<String> candidates = new ArrayList<>();
+        String worker = AppConfig.updateWorkerUrl(ctx);
+        if (worker != null && !worker.isEmpty()) {
+            candidates.add(worker + "/update/latest");
+        }
+        candidates.addAll(buildCandidateUrls(apiUrl, mirrors));
 
         String lastErr = "";
         boolean saw404Or401 = false;

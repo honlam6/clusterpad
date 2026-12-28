@@ -437,8 +437,12 @@ public final class LanLogServer {
             TripHistoryStore.TripSnapshot ts = TripHistoryStore.getLatest();
             if (ts != null) {
                 j.put("tripSummary", String.format(Locale.US,
-                        "%.1fkm · 净%.2fkWh · 回收%.2f · %.1f/百km · %dV %dA · SOC %d%%",
-                        ts.tripKm(), ts.netKwh(), ts.regenKwh(), ts.avgKwhPer100Km(), ts.voltV, ts.currA, ts.socPct));
+                        "%.1fkm · 净%.2fkWh · 回收%.2f · %.1f/百km · 峰%.1fkW · %dV %dA · SOC %d%%",
+                        ts.tripKm(), ts.netKwh(), ts.regenKwh(), ts.avgKwhPer100Km(),
+                        ts.peakPwrW / 1000.0, ts.voltV, ts.currA, ts.socPct));
+                j.put("tripPeakKw", ts.peakPwrW / 1000.0);
+                j.put("tripRawPwr", ts.rawPwr);
+                j.put("tripRawCurr", ts.rawCurr);
             } else {
                 j.put("tripSummary", "等待 v4.0+ 仪表遥测…");
             }

@@ -11,13 +11,18 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "4.0";
-    public static final int APP_VERSION_CODE = 41;
-    public static final String BUNDLED_FW_VERSION = "4.0";
+    public static final String APP_VERSION = "4.6";
+    public static final int APP_VERSION_CODE = 47;
+    public static final String BUNDLED_FW_VERSION = "4.1";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
     public static final String DEFAULT_GITHUB_REPO = "honlam6/e260s-clusterpad";
     public static final String DEFAULT_MIRRORS = "https://ghfast.top/,https://gh-proxy.com/";
+    // Optional anonymous usage counter endpoint (GET ?id=<random uuid>&v=<ver>&c=<code>).
+    // Empty = disabled (nothing is sent).
+    public static final String USAGE_STATS_URL = "https://clusterpad-stats.honlam627.workers.dev/ping";
+    // Cloudflare Worker update proxy (GET <base>/update/latest, assets via <base>/update/download/<name>).
+    public static final String UPDATE_WORKER_URL = "https://clusterpad-stats.honlam627.workers.dev";
 
     public static final String KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v1";
     public static final String KEY_UPDATE_REPO = "update_github_repo";
@@ -85,6 +90,15 @@ public final class AppConfig {
     public static String mirrorsRaw(Context ctx) {
         return ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
                 .getString(KEY_UPDATE_MIRRORS, DEFAULT_MIRRORS);
+    }
+
+    public static String updateWorkerUrl(Context ctx) {
+        String raw = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .getString("update_worker_url", UPDATE_WORKER_URL);
+        if (raw == null) return UPDATE_WORKER_URL;
+        raw = raw.trim();
+        while (raw.endsWith("/")) raw = raw.substring(0, raw.length() - 1);
+        return raw;
     }
 
     public static List<String> mirrorList(Context ctx) {
