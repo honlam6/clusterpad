@@ -50,6 +50,8 @@ public class SafetyGuard {
         public final long mcuappSize;
         public final int fullHook1, fullHook2, fullHook3, fullHook4;
         public final int recoveryHook1, recoveryHook2, recoveryHook3, recoveryHook4;
+        public final String v5CodeSha256;
+        public final int v5Hook1, v5Hook2;
         public final String version;
 
         public Manifest(String stockCodeSha256, String fullCodeSha256, String recoveryCodeSha256,
@@ -59,13 +61,24 @@ public class SafetyGuard {
                         String version) {
             this(stockCodeSha256, fullCodeSha256, recoveryCodeSha256, mcuappSha256, mcuappSize,
                     fullHook1, fullHook2, fullHook3, 0,
-                    recoveryHook1, recoveryHook2, recoveryHook3, 0, version);
+                    recoveryHook1, recoveryHook2, recoveryHook3, 0, "", 0, 0, version);
         }
 
         public Manifest(String stockCodeSha256, String fullCodeSha256, String recoveryCodeSha256,
                         String mcuappSha256, long mcuappSize,
                         int fullHook1, int fullHook2, int fullHook3, int fullHook4,
                         int recoveryHook1, int recoveryHook2, int recoveryHook3, int recoveryHook4,
+                        String version) {
+            this(stockCodeSha256, fullCodeSha256, recoveryCodeSha256, mcuappSha256, mcuappSize,
+                    fullHook1, fullHook2, fullHook3, fullHook4,
+                    recoveryHook1, recoveryHook2, recoveryHook3, recoveryHook4, "", 0, 0, version);
+        }
+
+        public Manifest(String stockCodeSha256, String fullCodeSha256, String recoveryCodeSha256,
+                        String mcuappSha256, long mcuappSize,
+                        int fullHook1, int fullHook2, int fullHook3, int fullHook4,
+                        int recoveryHook1, int recoveryHook2, int recoveryHook3, int recoveryHook4,
+                        String v5CodeSha256, int v5Hook1, int v5Hook2,
                         String version) {
             this.stockCodeSha256 = norm(stockCodeSha256);
             this.fullCodeSha256 = norm(fullCodeSha256);
@@ -80,7 +93,10 @@ public class SafetyGuard {
             this.recoveryHook2 = recoveryHook2;
             this.recoveryHook3 = recoveryHook3;
             this.recoveryHook4 = recoveryHook4;
-            this.version = version == null ? "4.0" : version;
+            this.v5CodeSha256 = norm(v5CodeSha256);
+            this.v5Hook1 = v5Hook1;
+            this.v5Hook2 = v5Hook2;
+            this.version = version == null ? "5.0" : version;
         }
 
         private static String norm(String s) {
@@ -104,7 +120,10 @@ public class SafetyGuard {
                     parseHex32(p.getProperty("recovery_hook2", "0")),
                     parseHex32(p.getProperty("recovery_hook3", "0")),
                     parseHex32(p.getProperty("recovery_hook4", "0")),
-                    p.getProperty("version", "4.0")
+                    p.getProperty("v5_code_sha256", ""),
+                    parseHex32(p.getProperty("v5_hook1", "0")),
+                    parseHex32(p.getProperty("v5_hook2", "0")),
+                    p.getProperty("v5_version", p.getProperty("version", "5.0"))
             );
         }
 
@@ -334,6 +353,14 @@ public class SafetyGuard {
                 r.detectedMode = "full";
                 r.boundaryOk = true;
                 r.lines.add("3. 代码哈希: OK (v" + manifest.version + " C引擎完整包逐字节匹配, appEnd=0x"
+                        + Long.toHexString(appEnd) + ", sha256=" + codeSha.substring(0, 12) + "…)");
+            } else if (!manifest.v5CodeSha256.isEmpty()
+                    && codeSha.equals(manifest.v5CodeSha256)
+                    && hook2 == manifest.v5Hook1
+                    && hook4 == manifest.v5Hook2) {
+                r.detectedMode = "v5";
+                r.boundaryOk = true;
+                r.lines.add("3. 代码哈希: OK (v" + manifest.version + " 硬解显示引擎逐字节匹配, appEnd=0x"
                         + Long.toHexString(appEnd) + ", sha256=" + codeSha.substring(0, 12) + "…)");
             } else if (codeSha.equals(manifest.recoveryCodeSha256)
                     && hook1 == manifest.recoveryHook1

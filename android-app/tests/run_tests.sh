@@ -18,6 +18,12 @@ javac -d "$OUT" \
   "$ROOT/src/com/clusterpad/ScreencapRaw.java" \
   "$ROOT/src/com/clusterpad/VideoEncoderV3.java" \
   "$ROOT/src/com/clusterpad/QrCode.java" \
+  "$ROOT/src/com/clusterpad/Cpv5Protocol.java" \
+  "$ROOT/src/com/clusterpad/VehicleSignals.java" \
+  "$ROOT/src/com/clusterpad/TripComputer.java" \
+  "$ROOT/src/com/clusterpad/ClusterWidgetId.java" \
+  "$ROOT/src/com/clusterpad/WidgetRect.java" \
+  "$ROOT/src/com/clusterpad/ClusterLayoutConfig.java" \
   "$HERE/com/clusterpad/TestPureModules.java"
 java -cp "$OUT" com.clusterpad.TestPureModules
 

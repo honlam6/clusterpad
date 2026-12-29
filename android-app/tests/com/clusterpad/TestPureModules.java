@@ -24,6 +24,10 @@ public class TestPureModules {
         testScreencapParser();
         testScreenConverter();
         testVideoEncoderV3();
+        testCpv5Protocol();
+        testVehicleSignalsDecodeAll();
+        testTripComputerPowerOffsetAndPeakGuard();
+        testClusterLayoutConfig();
         System.out.println("ALL PURE MODULE TESTS OK");
     }
 
@@ -170,4 +174,159 @@ public class TestPureModules {
         check(reasm == wrapped.length, "UDP reassembled size mismatch");
         System.out.println("VideoEncoderV3 OK (key=" + key.length + "B, 1-tile-delta=" + delta.length + "B, udpChunks=" + pkts.size() + ")");
     }
+
+    private static void putLe32(byte[] b, int off, int v) {
+        b[off]     = (byte) (v & 0xFF);
+        b[off + 1] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 2] = (byte) ((v >>> 16) & 0xFF);
+        b[off + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static void testCpv5Protocol() {
+        byte[] pl = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        byte[] frame = Cpv5Protocol.encodeFrame(Cpv5Protocol.MSG_DISP_CTRL, 0, 42, pl, pl.length);
+        check(frame.length == Cpv5Protocol.HDR_BYTES + pl.length, "cpv5 frame len");
+        Cpv5Protocol.Header h = Cpv5Protocol.decodeHeader(frame);
+        check(h != null && h.type == Cpv5Protocol.MSG_DISP_CTRL && h.seq == 42 && h.payloadLen == pl.length, "cpv5 hdr");
+        check(Cpv5Protocol.verifyCrc32(frame, Cpv5Protocol.HDR_BYTES, h.payloadLen, h.crc32), "cpv5 crc ok");
+        frame[Cpv5Protocol.HDR_BYTES] ^= 0x55;
+        check(!Cpv5Protocol.verifyCrc32(frame, Cpv5Protocol.HDR_BYTES, h.payloadLen, h.crc32), "cpv5 crc bad");
+        // Oversize (> 256 KB) rejected
+        byte[] badHdr = new byte[20];
+        putLe32(badHdr, 0, Cpv5Protocol.MAGIC);
+        badHdr[4] = 1; badHdr[5] = Cpv5Protocol.MSG_FRAME_JPEG;
+        putLe32(badHdr, 12, Cpv5Protocol.MAX_PAYLOAD + 1);
+        check(Cpv5Protocol.decodeHeader(badHdr) == null, "cpv5 oversize reject");
+        // Legacy v4 header detection (frame type 0x72 at offset 4 or 0)
+        byte[] v4Hdr = new byte[20];
+        putLe32(v4Hdr, 0, 0x00000072);
+        check(Cpv5Protocol.isLegacyV4Header(v4Hdr), "legacy v4 detect");
+        check(!Cpv5Protocol.isLegacyV4Header(frame), "cpv5 not legacy");
+        System.out.println("Cpv5Protocol OK");
+    }
+
+    private static void testVehicleSignalsDecodeAll() {
+        byte[] p10 = new byte[112];
+        byte[] p11 = new byte[56];
+        // Lamps: READY(bit0), LowBeam(bit2), TurnLeft(bit6), DoorOpen(bit8), EPBWork(bit20), TirePressure(bit28), ABS(bit29)
+        int w08 = (1 << 0) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 20) | (1 << 28) | (1 << 29);
+        int w0c = (1 << 4) | (1 << 11); // SeatBelt(bit4), HV(bit11)
+        putLe32(p10, 0x08, w08);
+        putLe32(p10, 0x0C, w0c);
+        // Doors & lights: FL door(0) + Tailgate(5) + LowBeam(6) + TurnLeft(8) + Brake(13)
+        putLe32(p10, 0x10, (1 << 0) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 13));
+        putLe32(p10, 0x14, 12345); // ODO km
+        putLe32(p10, 0x18, 256);   // Trip 25.6 km
+        putLe32(p10, 0x1C, 68 | ((32768 + 3200) << 16)); // 68 km/h, 3200 rpm
+        putLe32(p10, 0x20, 1195 | (412 << 16)); // (1195-1020)*0.1 = +17.5 kW, 412 V
+        putLe32(p10, 0x24, 1042 | (312 << 16)); // +42 A, 312 km range
+        putLe32(p10, 0x28, 35 | (78 << 16));    // 35 min, 78% SOC
+        putLe32(p10, 0x38, 3 << 24);            // Sport mode
+        p10[0x3C] = 'D';                        // Gear D
+        putLe32(p10, 0x48, (1 << 0) | (170 << 16) | (175 << 24)); // LF low alarm, LF=170*1.38=234kPa, RF=241kPa
+        putLe32(p10, 0x4C, 172 | (174 << 8) | (0 << 16) | (100 << 24)); // LR=237kPa, RR=240kPa, LF temp=(100*65/100)-40=25C
+        p10[0x68] = 1; // Night
+        p11[0x04] = 1; p11[0x08] = 14; p11[0x09] = 28; // 14:28
+
+        VehicleSignals s = VehicleSignals.parse(p10, p11, 1, 5);
+        check(s.speedKmh == 68 && s.gear == 'D' && s.ready, "speed/gear/ready");
+        check(s.driveMode == 3 && s.isNight, "mode/night");
+        check(Math.abs(s.powerKw - 17.5f) < 0.01f && s.powerValid, "power +17.5kW");
+        check(s.voltageV == 412 && s.currentA == 42 && s.socPct == 78 && s.rangeKm == 312, "batt/range");
+        check(s.odoKm == 12345 && Math.abs(s.tripKm - 25.6f) < 0.01f, "odo/trip");
+        check(s.clockValid && s.clockHour == 14 && s.clockMin == 28, "clock");
+        check((s.doorMask & VehicleSignals.DOOR_FL) != 0 && (s.doorMask & VehicleSignals.DOOR_TAIL) != 0, "doors");
+        check((s.lightMask & VehicleSignals.LIGHT_LOW_BEAM) != 0 && (s.lightMask & VehicleSignals.LIGHT_BRAKE) != 0, "lights");
+        check(s.hasLamp(VehicleSignals.LAMP_TURN_LEFT) && s.hasLamp(VehicleSignals.LAMP_ABS) && s.hasLamp(VehicleSignals.LAMP_SEATBELT_DRV), "lamps");
+        check(s.tpms[0].pressureKpa == 234 && s.tpms[0].alarm && s.tpms[1].pressureKpa == 241, "tpms");
+        check(s.activeAlerts().size() >= 2, "safety alerts populated");
+
+        // Regen power (-8.2 kW => pwr_raw = 1020 - 82 = 938) & bit15 invalid
+        putLe32(p10, 0x20, 938 | (412 << 16));
+        VehicleSignals s2 = VehicleSignals.parse(p10, p11, 2, 5);
+        check(Math.abs(s2.powerKw - (-8.2f)) < 0.01f && !s2.isNight, "regen -8.2kW & day");
+        putLe32(p10, 0x20, (1 << 15) | 938 | (412 << 16));
+        VehicleSignals s3 = VehicleSignals.parse(p10, p11, 1, 5);
+        check(!s3.powerValid, "bit15 power invalid");
+        System.out.println("VehicleSignals OK (" + s.activeAlerts().size() + " alerts)");
+    }
+
+    private static void testTripComputerPowerOffsetAndPeakGuard() {
+        TripComputer tc = new TripComputer();
+        byte[] p10 = new byte[112];
+        byte[] p11 = new byte[56];
+        putLe32(p10, 0x18, 100); // 10.0 km base
+        putLe32(p10, 0x1C, 60);
+        putLe32(p10, 0x20, 1195 | (400 << 16)); // +17.5 kW
+        tc.update(VehicleSignals.parse(p10, p11, 1, 0), 1000L);
+
+        putLe32(p10, 0x18, 110); // +1.0 km
+        putLe32(p10, 0x20, 1195 | (400 << 16)); // +17.5 kW for 60s (1Hz ticks)
+        VehicleSignals sDrive = VehicleSignals.parse(p10, p11, 1, 0);
+        for (int i = 1; i <= 60; i++) {
+            tc.update(sDrive, 1000L + i * 1000L);
+        }
+
+        // Sudden regen -10.0 kW (920) must NOT underflow peak power!
+        putLe32(p10, 0x20, 920 | (400 << 16));
+        VehicleSignals sRegen = VehicleSignals.parse(p10, p11, 1, 0);
+        for (int i = 1; i <= 10; i++) {
+            tc.update(sRegen, 61000L + i * 1000L);
+        }
+
+        TripComputer.Snapshot sn = tc.snapshot();
+        check(Math.abs(sn.peakPowerKw - 17.5f) < 0.05f, "peakPowerKw=" + sn.peakPowerKw);
+        check(sn.tripKm >= 0.99f && sn.netKwh > 0.25f && sn.regenKwh > 0.02f, "trip integration");
+        System.out.println("TripComputer OK (peak=" + sn.peakPowerKw + "kW, net=" + sn.netKwh + "kWh, regen=" + sn.regenKwh + "kWh)");
+    }
+
+    private static void testClusterLayoutConfig() {
+        String[] presets = {
+                ClusterLayoutConfig.PRESET_HORIZON_PRO,
+                ClusterLayoutConfig.PRESET_TAYCAN_CHRONO,
+                ClusterLayoutConfig.PRESET_AURORA_WING,
+                ClusterLayoutConfig.PRESET_VINYL_STAGE
+        };
+        for (String p : presets) {
+            ClusterLayoutConfig cfg = ClusterLayoutConfig.forPreset(p);
+            check(cfg.getPresetId().equals(p), "preset id " + p);
+            ClusterWidgetId[] ids = ClusterWidgetId.values();
+            check(ids.length == 12, "12 widgets");
+            for (ClusterWidgetId id : ids) {
+                WidgetRect r = cfg.get(id);
+                check(r != null, "missing rect " + id);
+                check(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1280 && r.y + r.h <= 480,
+                        p + " out of bounds: " + id + " " + r.x + "," + r.y + "," + r.w + "," + r.h);
+            }
+            // Verify zero overlap between foreground widgets
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == ClusterWidgetId.BG_PIP_LAYER) continue;
+                WidgetRect a = cfg.get(ids[i]);
+                for (int j = i + 1; j < ids.length; j++) {
+                    if (ids[j] == ClusterWidgetId.BG_PIP_LAYER) continue;
+                    WidgetRect b = cfg.get(ids[j]);
+                    boolean ov = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+                    check(!ov, p + " overlap between " + ids[i] + " and " + ids[j]);
+                }
+            }
+            // JSON round-trip
+            String json = cfg.toJson();
+            ClusterLayoutConfig rt = ClusterLayoutConfig.fromJson(json);
+            check(rt.getPresetId().equals(p), "rt preset");
+            for (ClusterWidgetId id : ids) {
+                WidgetRect a = cfg.get(id);
+                WidgetRect b = rt.get(id);
+                check(a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.visible == b.visible, "rt rect " + id);
+            }
+        }
+        // Corrupted JSON & out-of-bounds clamping
+        ClusterLayoutConfig bad = ClusterLayoutConfig.fromJson("{not valid json!!");
+        check(bad.get(ClusterWidgetId.SPEED_CLUSTER) != null, "corrupt json fallback");
+        WidgetRect clamped = new WidgetRect(-200, -50, 5000, 900, 9.9f, -1f, true).clamped(ClusterWidgetId.SPEED_CLUSTER);
+        check(clamped.x >= 0 && clamped.y >= 0 && clamped.x + clamped.w <= 1280 && clamped.y + clamped.h <= 480, "clamped bounds");
+        check(clamped.scale >= 0.6f && clamped.scale <= 1.6f && clamped.alpha >= 0.15f && clamped.alpha <= 1.0f, "clamped scale/alpha");
+        System.out.println("ClusterLayoutConfig OK (2 presets, 12 widgets, 0 overlaps)");
+    }
 }
+
+

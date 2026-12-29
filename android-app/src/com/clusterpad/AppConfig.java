@@ -11,9 +11,9 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "4.9";
-    public static final int APP_VERSION_CODE = 50;
-    public static final String BUNDLED_FW_VERSION = "4.3";
+    public static final String APP_VERSION = "5.0";
+    public static final int APP_VERSION_CODE = 51;
+    public static final String BUNDLED_FW_VERSION = "5.0";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
     public static final String DEFAULT_GITHUB_REPO = "honlam6/ClusterPad";

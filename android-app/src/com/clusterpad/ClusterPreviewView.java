@@ -306,6 +306,35 @@ public class ClusterPreviewView extends View {
         return bgGradNight;
     }
 
+    public interface V5EditListener {
+        void onV5WidgetSelected(ClusterWidgetId id);
+        void onV5LayoutChanged(ClusterLayoutConfig cfg);
+    }
+
+    private boolean v5LiveMode = true;
+    private boolean v5EditMode = false;
+    private ClusterWidgetId v5Selected = null;
+    private int v5DragMode = 0; // 0=none, 1=move, 2=resize
+    private WidgetRect v5OrigRect = null;
+    private V5EditListener v5EditListener;
+
+    public void setV5LiveMode(boolean on) { v5LiveMode = on; invalidate(); }
+    public boolean isV5LiveMode() { return v5LiveMode; }
+    public void setV5EditMode(boolean on) {
+        v5EditMode = on;
+        if (!on) v5Selected = null;
+        Cpv5Transport.get().setEditMode(on, v5Selected);
+        invalidate();
+    }
+    public boolean isV5EditMode() { return v5EditMode; }
+    public ClusterWidgetId getV5Selected() { return v5Selected; }
+    public void setV5Selected(ClusterWidgetId id) {
+        v5Selected = id;
+        Cpv5Transport.get().setEditMode(v5EditMode, id);
+        invalidate();
+    }
+    public void setV5EditListener(V5EditListener l) { v5EditListener = l; }
+
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         canvas.drawColor(0xFF05080F);
@@ -318,6 +347,17 @@ public class ClusterPreviewView extends View {
         canvas.translate(offX, offY);
         canvas.scale(s, s);
         canvas.clipRect(0, 0, W, H);
+
+        if (v5LiveMode) {
+            Bitmap v5Bm = Cpv5Transport.get().getFrameBitmap();
+            if (v5Bm != null && !v5Bm.isRecycled()) {
+                p.setFilterBitmap(true);
+                p.setAntiAlias(true);
+                canvas.drawBitmap(v5Bm, 0f, 0f, p);
+                canvas.restore();
+                return;
+            }
+        }
 
         ThemeState.Profile prof = ThemeState.forName(theme);
 
@@ -611,6 +651,57 @@ public class ClusterPreviewView extends View {
     @Override public boolean onTouchEvent(MotionEvent ev) {
         float cx = toClusterX(ev.getX());
         float cy = toClusterY(ev.getY());
+        if (v5LiveMode) {
+            if (!v5EditMode) return false;
+            ClusterLayoutConfig cfg = Cpv5Transport.get().getLayout();
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN: {
+                    int ix = Math.round(cx), iy = Math.round(cy);
+                    if (v5Selected != null) {
+                        WidgetRect sr = cfg.get(v5Selected);
+                        if (sr != null && sr.inResizeHandle(ix, iy, 36)) {
+                            v5DragMode = 2;
+                            v5OrigRect = sr;
+                            dragStartCx = cx; dragStartCy = cy;
+                            getParent().requestDisallowInterceptTouchEvent(true);
+                            return true;
+                        }
+                    }
+                    ClusterWidgetId hit = cfg.hitTest(ix, iy);
+                    v5Selected = hit;
+                    Cpv5Transport.get().setEditMode(true, hit);
+                    if (v5EditListener != null) v5EditListener.onV5WidgetSelected(hit);
+                    if (hit != null) {
+                        v5DragMode = 1;
+                        v5OrigRect = cfg.get(hit);
+                        dragStartCx = cx; dragStartCy = cy;
+                        getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    invalidate();
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE: {
+                    if (v5DragMode != 0 && v5Selected != null && v5OrigRect != null) {
+                        int dx = Math.round(cx - dragStartCx);
+                        int dy = Math.round(cy - dragStartCy);
+                        ClusterLayoutConfig next = cfg.copy();
+                        next.set(v5Selected, v5DragMode == 2
+                                ? v5OrigRect.resized(dx, dy, v5Selected)
+                                : v5OrigRect.moved(dx, dy, v5Selected));
+                        Cpv5Transport.get().setLayout(next);
+                        if (v5EditListener != null) v5EditListener.onV5LayoutChanged(next);
+                        invalidate();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v5DragMode = 0;
+                    v5OrigRect = null;
+                    return true;
+            }
+            return true;
+        }
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
                 if (isPipBoxActive()) {
