@@ -52,19 +52,19 @@ public final class ClusterPalette {
     public static final ClusterPalette NIGHT = new ClusterPalette(
             true,
             0xFF050A14, 0xFF0B162A, 0xFF060D1A,
-            0xCC0E1A30, 0x447DD3FC, 0x26FFFFFF,
-            0xFFF8FAFC, 0xFFCBD5E1, 0xFF64748B,
+            0xCC0E1A30, 0x4C7DD3FC, 0x2EFFFFFF,
+            0xFFFFFFFF, 0xFFE2EEFC, 0xFFA8C0DC,
             0xFF38BDF8, 0x3338BDF8, 0xFF34D399, 0xFFF59E0B, 0xFFF43F5E,
-            0x33FFFFFF, 0x2838BDF8, 0xFF152542
+            0x3DFFFFFF, 0x3338BDF8, 0xFF152542
     );
 
     public static final ClusterPalette DAY = new ClusterPalette(
             false,
             0xFFE9F0F8, 0xFFDCE6F2, 0xFFECF2F9,
-            0xE6FFFFFF, 0xFFD0DCEB, 0xFFFFFFFF,
-            0xFF0F172A, 0xFF334155, 0xFF64748B,
-            0xFF0284C7, 0x220284C7, 0xFF059669, 0xFFD97706, 0xFFE11D48,
-            0x220F172A, 0x330284C7, 0xFFE2EBF5
+            0xF0FFFFFF, 0xFFC2D2E4, 0xFFFFFFFF,
+            0xFF060D1A, 0xFF1A2940, 0xFF374C69,
+            0xFF0284C7, 0x260284C7, 0xFF047857, 0xFFB45309, 0xFFBE123C,
+            0x2E0F172A, 0x380284C7, 0xFFDCE6F2
     );
 
     public static ClusterPalette of(boolean isNight) {

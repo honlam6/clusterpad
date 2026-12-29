@@ -1301,27 +1301,27 @@ public class NavNotificationService extends NotificationListenerService {
                 int sw = src.getWidth(), sh = src.getHeight();
                 int side = Math.min(sw, sh);
                 int sx = (sw - side) / 2, sy = (sh - side) / 2;
+                android.graphics.Rect cropSrc = new android.graphics.Rect(sx, sy, sx + side, sy + side);
+                android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG | android.graphics.Paint.ANTI_ALIAS_FLAG);
+                android.graphics.Bitmap hdArt = android.graphics.Bitmap.createBitmap(256, 256, android.graphics.Bitmap.Config.ARGB_8888);
+                new android.graphics.Canvas(hdArt).drawBitmap(src, cropSrc, new android.graphics.Rect(0, 0, 256, 256), pt);
                 android.graphics.Bitmap sq = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.RGB_565);
-                android.graphics.Canvas c = new android.graphics.Canvas(sq);
-                android.graphics.Paint pt = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
-                c.drawBitmap(src, new android.graphics.Rect(sx, sy, sx + side, sy + side),
-                        new android.graphics.Rect(0, 0, 96, 96), pt);
+                new android.graphics.Canvas(sq).drawBitmap(src, cropSrc, new android.graphics.Rect(0, 0, 96, 96), pt);
                 if (ownSrc) src.recycle();
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
                 sq.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos);
+                sq.recycle();
                 byte[] jb = bos.toByteArray();
                 byte[] wrapped = VideoEncoderV3.wrapJpegFrame(96, 96, jb);
-                if (wrapped != null && wrapped.length <= 16384) {
-                    memArtCache.put(fKey, wrapped);
-                    if (myGen == artGen.get() && fKey.equals(curKey)) {
-                        lastAlbumThumb = sq;
-                        Cpv5Transport.get().markDirty();
+                if (myGen == artGen.get() && fKey.equals(curKey)) {
+                    lastAlbumThumb = hdArt;
+                    Cpv5Transport.get().markDirty();
+                    if (wrapped != null && wrapped.length <= 16384) {
+                        memArtCache.put(fKey, wrapped);
                         deliverAlbumJpeg(wrapped, fSong);
-                    } else {
-                        sq.recycle();
                     }
                 } else {
-                    sq.recycle();
+                    hdArt.recycle();
                 }
             } catch (Throwable t) {
                 slog("专辑封面处理失败: " + t.getMessage());

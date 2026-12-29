@@ -208,7 +208,7 @@ public final class ClusterRenderEngine {
             rf.set(bgR.x, bgR.y, bgR.x + bgR.w, bgR.y + bgR.h);
             c.drawBitmap(wp, srcR, rf, pFill);
             pFill.setAlpha(255);
-            pFill.setColor(pal.isNight ? 0x6603060D : 0x55FFFFFF);
+            pFill.setColor(pal.isNight ? 0xAA040812 : 0xB8EEF3FA);
             c.drawRect(0, 0, W, H, pFill);
         }
 
@@ -243,19 +243,44 @@ public final class ClusterRenderEngine {
     }
 
     private void drawAeroWingBars(Canvas c, boolean left, float frac, int colActive, boolean night) {
-        int segs = 18;
-        int litCount = Math.round(segs * frac);
+        // Smooth swept cockpit aurora wing (22 non-overlapping perpendicular bars along a curved spine)
+        int segs = 22;
+        int litCount = Math.round(segs * Math.max(0f, Math.min(1f, frac)));
+        float x0 = left ? 44f : (W - 44f);
+        float x1 = left ? 336f : (W - 336f);
+        float y0 = 178f;
+        float y1 = 76f;
+        float dir = left ? 1f : -1f;
+
+        // Soft glowing spine track
+        pStroke.setShader(null);
+        pStroke.setStrokeWidth(2.5f);
+        pStroke.setColor(night ? 0x22FFFFFF : 0x1E0F172A);
+        c.drawLine(x0, y0, x1, y1, pStroke);
+
+        if (litCount > 0) {
+            float tf = Math.min(1f, litCount / (float) segs);
+            float lx = x0 + (x1 - x0) * tf;
+            float ly = y0 + (y1 - y0) * tf;
+            pStroke.setStrokeWidth(12f);
+            pStroke.setColor(ClusterPalette.withAlpha(colActive, night ? 0.22f : 0.14f));
+            c.drawLine(x0, y0, lx, ly, pStroke);
+            pStroke.setStrokeWidth(4.5f);
+            pStroke.setColor(colActive);
+            c.drawLine(x0, y0, lx, ly, pStroke);
+        }
+
+        // Crisp non-overlapping angled chevron ticks rising cleanly above the spine
         for (int i = 0; i < segs; i++) {
             float t = i / (float) (segs - 1);
-            float y = 188f - t * 116f;
-            float len = 18f + t * 52f;
-            float xStart = left ? (46f + t * 220f) : (W - 46f - t * 220f);
-            float xEnd = left ? (xStart + len) : (xStart - len);
+            float bx = x0 + (x1 - x0) * t;
+            float by = y0 + (y1 - y0) * t;
+            float h = 8f + t * 14f;
             boolean lit = i < litCount;
-            pStroke.setStrokeWidth(lit ? 5.5f : 3.5f);
-            pStroke.setColor(lit ? ClusterPalette.withAlpha(colActive, 0.55f + 0.45f * t)
-                    : (night ? 0x18FFFFFF : 0x160F172A));
-            c.drawLine(xStart, y, xEnd, y - 6f, pStroke);
+            pStroke.setStrokeWidth(lit ? 4.2f : 2.6f);
+            pStroke.setColor(lit ? ClusterPalette.withAlpha(colActive, 0.65f + 0.35f * t)
+                    : (night ? 0x26FFFFFF : 0x220F172A));
+            c.drawLine(bx, by - 4f, bx - dir * 5f, by - 4f - h, pStroke);
         }
     }
 
@@ -470,18 +495,19 @@ public final class ClusterRenderEngine {
         pStroke.setColor(pal.isNight ? 0x20FFFFFF : 0x180F172A);
         c.drawCircle(cx, cy, R - 44f, pStroke);
 
-        // Center readout
+        // Center readout (clean vertical hierarchy with generous breathing room)
         pText.setTypeface(tfBold);
-        pText.setTextSize(62f * scale);
+        float bigSp = (bigText != null && bigText.length() >= 4) ? 50f : 60f;
+        pText.setTextSize(bigSp * scale);
         pText.setColor(pal.textPrimary);
-        c.drawText(bigText, cx, cy + 20f, pText);
+        c.drawText(bigText, cx, cy + 8f, pText);
         pText.setTypeface(tfNormal);
-        pText.setTextSize(15f * scale);
+        pText.setTextSize(14f * scale);
         pText.setColor(pal.textSecondary);
-        c.drawText(unit, cx, cy + 44f, pText);
+        c.drawText(unit, cx, cy + 32f, pText);
         pText.setTextSize(12f * scale);
         pText.setColor(pal.textMuted);
-        c.drawText(subLabel, cx, cy + R * 0.72f, pText);
+        c.drawText(subLabel, cx, cy + Math.max(58f, R * 0.64f), pText);
     }
 
     /** Borderless luminous power ribbon. */
@@ -652,7 +678,7 @@ public final class ClusterRenderEngine {
         float dw = pText.measureText(st.navTurnDist) + 10f;
         pText.setTextSize(18f * r.scale);
         pText.setColor(pal.textSecondary);
-        float maxRoadW = Math.max(60f, (r.x + r.w - 16f) - (tx + dw));
+        float maxRoadW = Math.max(60f, (r.x + r.w - 26f) - (tx + dw));
         c.drawText(ellipsize(st.navNextRoad, maxRoadW), tx + dw, r.y + r.h * 0.42f, pText);
 
         pText.setTypeface(tfNormal);
@@ -709,42 +735,77 @@ public final class ClusterRenderEngine {
         c.drawLine(cx + r.w * 0.16f, topY, cx + r.w * 0.48f, botY, pStroke);
 
         // Realistic ground shadow under car
-        float carH = (botY - topY) * 0.74f;
-        float carY = botY - carH - 10f;
+        float carH = (botY - topY) * 0.66f;
+        float carY = botY - carH - 12f;
         pFill.setShader(new RadialGradient(cx, carY + carH * 0.84f, carH * 0.68f,
                 pal.isNight ? 0xB8000000 : 0x50000000, 0x00000000, Shader.TileMode.CLAMP));
         rf.set(cx - carH * 0.66f, carY + carH * 0.66f, cx + carH * 0.66f, carY + carH * 1.02f);
         c.drawOval(rf, pFill);
         pFill.setShader(null);
 
-        // Headlight beams in night
-        if (pal.isNight && (sig.hasLamp(VehicleSignals.LAMP_LOW_BEAM) || sig.hasLamp(VehicleSignals.LAMP_HIGH_BEAM))) {
-            path.reset();
-            path.moveTo(cx - carH * 0.28f, carY + carH * 0.10f);
-            path.lineTo(cx + carH * 0.28f, carY + carH * 0.10f);
-            path.lineTo(cx + carH * 0.60f, topY);
-            path.lineTo(cx - carH * 0.60f, topY);
-            path.close();
-            pFill.setShader(new LinearGradient(cx, carY + carH * 0.10f, cx, topY,
-                    0x36BAE6FD, 0x00BAE6FD, Shader.TileMode.CLAMP));
-            c.drawPath(path, pFill);
-            pFill.setShader(null);
-        }
-
         if (st.carBaseBitmap != null && !st.carBaseBitmap.isRecycled()) {
-            float carW = carH * ((float) st.carBaseBitmap.getWidth() / Math.max(1, st.carBaseBitmap.getHeight()));
-            rf.set(cx - carW * 0.5f, carY, cx + carW * 0.5f, carY + carH);
-            drawBitmapFit(c, st.carBaseBitmap, rf);
-            if ((sig.doorMask & VehicleSignals.DOOR_FL) != 0) drawBitmapFit(c, st.carDoorFlBitmap, rf);
-            if ((sig.doorMask & VehicleSignals.DOOR_FR) != 0) drawBitmapFit(c, st.carDoorFrBitmap, rf);
-            if ((sig.doorMask & VehicleSignals.DOOR_RL) != 0) drawBitmapFit(c, st.carDoorRlBitmap, rf);
-            if ((sig.doorMask & VehicleSignals.DOOR_RR) != 0) drawBitmapFit(c, st.carDoorRrBitmap, rf);
-            if ((sig.doorMask & VehicleSignals.DOOR_TAIL) != 0) drawBitmapFit(c, st.carDoorTailBitmap, rf);
-            if ((sig.lightMask & VehicleSignals.LIGHT_LOW_BEAM) != 0) drawBitmapFit(c, st.carLowBeamBitmap, rf);
-            if ((sig.lightMask & VehicleSignals.LIGHT_HIGH_BEAM) != 0) drawBitmapFit(c, st.carHighBeamBitmap, rf);
-            if ((sig.lightMask & VehicleSignals.LIGHT_BRAKE) != 0) drawBitmapFit(c, st.carBrakeBitmap, rf);
-            if ((sig.lightMask & VehicleSignals.LIGHT_TURN_L) != 0) drawBitmapFit(c, st.carTurnLeftBitmap, rf);
-            if ((sig.lightMask & VehicleSignals.LIGHT_TURN_R) != 0) drawBitmapFit(c, st.carTurnRightBitmap, rf);
+            // Exact E260S AssetSpec.java coordinate space: NomCar.png is 109x108 @ (150, 216).
+            float s = carH / 108f;
+            float baseW = 109f * s;
+            float baseX = cx - baseW * 0.5f;
+            float baseY = carY;
+
+            // 1. Front headlights (ABOVE car front, dy = -61 / -67 in 109x108 space!)
+            boolean lowOn = (sig.lightMask & VehicleSignals.LIGHT_LOW_BEAM) != 0 || sig.hasLamp(VehicleSignals.LAMP_LOW_BEAM);
+            boolean highOn = (sig.lightMask & VehicleSignals.LIGHT_HIGH_BEAM) != 0 || sig.hasLamp(VehicleSignals.LAMP_HIGH_BEAM);
+            if (highOn && st.carHighBeamBitmap != null && !st.carHighBeamBitmap.isRecycled()) {
+                drawCarLayer(c, st.carHighBeamBitmap, baseX, baseY, s, 1f, -67f, 110f, 67f);
+            } else if (lowOn && st.carLowBeamBitmap != null && !st.carLowBeamBitmap.isRecycled()) {
+                drawCarLayer(c, st.carLowBeamBitmap, baseX, baseY, s, 1f, -61f, 106f, 75f);
+            } else if (pal.isNight && (lowOn || highOn)) {
+                // Soft fallback forward cone strictly in front of front bumper
+                path.reset();
+                path.moveTo(baseX + 20f * s, baseY + 6f * s);
+                path.lineTo(baseX + 89f * s, baseY + 6f * s);
+                path.lineTo(baseX + 125f * s, Math.max(topY, baseY - 62f * s));
+                path.lineTo(baseX - 16f * s, Math.max(topY, baseY - 62f * s));
+                path.close();
+                pFill.setShader(new LinearGradient(cx, baseY + 6f * s, cx, Math.max(topY, baseY - 62f * s),
+                        0x38BAE6FD, 0x00BAE6FD, Shader.TileMode.CLAMP));
+                c.drawPath(path, pFill);
+                pFill.setShader(null);
+            }
+
+            // 2. Car base body (109x108 @ 0,0) + closed/open tailgate (+26,+28 59x77)
+            drawCarLayer(c, st.carBaseBitmap, baseX, baseY, s, 0f, 0f, 109f, 108f);
+            if ((sig.doorMask & VehicleSignals.DOOR_TAIL) != 0) {
+                drawCarLayer(c, st.carDoorTailBitmap, baseX, baseY, s, 26f, 28f, 59f, 77f);
+            } else if (st.carDoorTailClosedBitmap != null && !st.carDoorTailClosedBitmap.isRecycled()) {
+                drawCarLayer(c, st.carDoorTailClosedBitmap, baseX, baseY, s, 26f, 28f, 59f, 77f);
+            }
+
+            // 3. Side doors (exact AssetSpec offsets relative to (150,216))
+            if ((sig.doorMask & VehicleSignals.DOOR_FL) != 0) drawCarLayer(c, st.carDoorFlBitmap, baseX, baseY, s, -4f, 2f, 33f, 37f);
+            if ((sig.doorMask & VehicleSignals.DOOR_FR) != 0) drawCarLayer(c, st.carDoorFrBitmap, baseX, baseY, s, 81f, 2f, 33f, 37f);
+            if ((sig.doorMask & VehicleSignals.DOOR_RL) != 0) drawCarLayer(c, st.carDoorRlBitmap, baseX, baseY, s, -10f, 11f, 37f, 43f);
+            if ((sig.doorMask & VehicleSignals.DOOR_RR) != 0) drawCarLayer(c, st.carDoorRrBitmap, baseX, baseY, s, 83f, 11f, 37f, 43f);
+
+            // 4. Rear position, brake, reverse, rear-fog & turn signals (exact AssetSpec custom offsets)
+            if ((sig.lightMask & VehicleSignals.LIGHT_POSITION) != 0 || lowOn) {
+                drawCarLayer(c, st.carPosLightBitmap, baseX, baseY, s, 21f, 68f, 68f, 16f);
+            }
+            if ((sig.lightMask & VehicleSignals.LIGHT_BRAKE) != 0) {
+                drawCarLayer(c, st.carBrakeBitmap, baseX, baseY, s, 40f, 36f, 29f, 9f);
+                drawCarLayer(c, st.carBrakeLeftBitmap, baseX, baseY, s, 16f, 62f, 18f, 20f);
+                drawCarLayer(c, st.carBrakeRightBitmap, baseX, baseY, s, 77f, 62f, 16f, 20f);
+            }
+            if ((sig.lightMask & VehicleSignals.LIGHT_REVERSE) != 0 || sig.gear == 'R') {
+                drawCarLayer(c, st.carReverseBitmap, baseX, baseY, s, 41f, 78f, 26f, 12f);
+            }
+            if ((sig.lightMask & VehicleSignals.LIGHT_REAR_FOG) != 0) {
+                drawCarLayer(c, st.carRearFogBitmap, baseX, baseY, s, 41f, 74f, 26f, 20f);
+            }
+            if ((sig.lightMask & VehicleSignals.LIGHT_TURN_L) != 0 || sig.hasLamp(VehicleSignals.LAMP_TURN_LEFT)) {
+                drawCarLayer(c, st.carTurnLeftBitmap, baseX, baseY, s, 12f, 17f, 19f, 67f);
+            }
+            if ((sig.lightMask & VehicleSignals.LIGHT_TURN_R) != 0 || sig.hasLamp(VehicleSignals.LAMP_TURN_RIGHT)) {
+                drawCarLayer(c, st.carTurnRightBitmap, baseX, baseY, s, 78f, 17f, 20f, 67f);
+            }
         } else {
             // Sleek minimal SUV silhouette fallback
             float cw = Math.min(r.w * 0.28f, 110f), ch = Math.min(carH, 136f);
@@ -757,8 +818,20 @@ public final class ClusterRenderEngine {
         }
     }
 
+    private void drawCarLayer(Canvas c, Bitmap bm, float baseX, float baseY, float s,
+                              float dx, float dy, float w, float h) {
+        if (bm == null || bm.isRecycled()) return;
+        pFill.setShader(null);
+        pFill.setAlpha(255);
+        srcR.set(0, 0, bm.getWidth(), bm.getHeight());
+        rf.set(baseX + dx * s, baseY + dy * s, baseX + (dx + w) * s, baseY + (dy + h) * s);
+        c.drawBitmap(bm, srcR, rf, pFill);
+    }
+
     private void drawBitmapFit(Canvas c, Bitmap bm, RectF dst) {
         if (bm == null || bm.isRecycled()) return;
+        pFill.setShader(null);
+        pFill.setAlpha(255);
         srcR.set(0, 0, bm.getWidth(), bm.getHeight());
         c.drawBitmap(bm, srcR, dst, pFill);
     }

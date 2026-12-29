@@ -55,9 +55,15 @@ public final class ClusterSceneState {
     public Bitmap carDoorRlBitmap = null;
     public Bitmap carDoorRrBitmap = null;
     public Bitmap carDoorTailBitmap = null;
+    public Bitmap carDoorTailClosedBitmap = null;
     public Bitmap carLowBeamBitmap = null;
     public Bitmap carHighBeamBitmap = null;
     public Bitmap carBrakeBitmap = null;
+    public Bitmap carBrakeLeftBitmap = null;
+    public Bitmap carBrakeRightBitmap = null;
+    public Bitmap carReverseBitmap = null;
+    public Bitmap carRearFogBitmap = null;
+    public Bitmap carPosLightBitmap = null;
     public Bitmap carTurnLeftBitmap = null;
     public Bitmap carTurnRightBitmap = null;
 

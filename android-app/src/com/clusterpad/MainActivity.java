@@ -642,7 +642,7 @@ public class MainActivity extends Activity {
         left.setOrientation(LinearLayout.VERTICAL);
         left.setBackground(rr(0xFF0B1420, 16, 0xFF1C2B40, 1));
         left.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, -1, 0.55f);
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, -1, 0.60f);
         leftLp.setMargins(0, 0, dp(6), 0);
         root.addView(left, leftLp);
 
@@ -680,8 +680,11 @@ public class MainActivity extends Activity {
             themeChips[i] = chipBtn(tnames[i], () -> {
                 if (ThemeState.THEME_MODE_AUTO.equals(v)) {
                     sp.edit().putString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO).apply();
+                    Cpv5Transport.get().setThemeMode(ThemeState.THEME_MODE_AUTO);
                     refreshDayNightPicker();
                     applyDayNightMode();
+                    updateLeftChips();
+                    if (preview != null) preview.invalidate();
                 } else {
                     selectTheme(v, true);
                 }
@@ -741,8 +744,8 @@ public class MainActivity extends Activity {
         pvLp.setMargins(0, 0, 0, dp(6));
         left.addView(preview, pvLp);
 
-        // v5.0 Quick Style & WYSIWYG Edit Strip (4 flagship styles + edit + OEM toggle)
-        LinearLayout v5Bar = row();
+        // v5.0 Quick Style & Control Strips (2 spacious, easy-to-tap rows for car touchscreens)
+        LinearLayout v5Styles = row();
         String[][] v5Presets = {
                 {"星际视界", ClusterLayoutConfig.PRESET_HORIZON_PRO},
                 {"泰坎双环", ClusterLayoutConfig.PRESET_TAYCAN_CHRONO},
@@ -750,39 +753,55 @@ public class MainActivity extends Activity {
                 {"黑胶剧场", ClusterLayoutConfig.PRESET_VINYL_STAGE}
         };
         for (final String[] pr : v5Presets) {
-            addRow(v5Bar, chipBtn(pr[0], () -> {
+            Button b = chipBtn(pr[0], () -> {
                 Cpv5Transport.get().setPreset(pr[1]);
                 preview.invalidate();
                 setStatus("已切换 v5 风格：" + pr[0]);
-            }), 1f);
+            });
+            b.setTextSize(14);
+            b.setMinHeight(dp(42));
+            addRow(v5Styles, b, 1f);
         }
-        addRow(v5Bar, chipBtn("昼/夜", () -> {
-            ClusterSceneState sc = Cpv5Transport.get().getScene();
-            boolean nextNight = !sc.effectiveNight();
-            sc.forceTheme = true;
-            sc.forcedNight = nextNight;
-            Cpv5Transport.get().markDirty();
-            preview.invalidate();
-            setStatus(nextNight ? "已切换 v5 夜景配色" : "已切换 v5 昼景配色");
-        }), 0.8f);
-        addRow(v5Bar, chipBtn("✏ 调布局", () -> {
+        addGap(left, v5Styles, 6);
+
+        LinearLayout v5Actions = row();
+        Button bDn = chipBtn("☀/☾ 昼夜", () -> {
+            boolean nextNight = !Cpv5Transport.get().getScene().effectiveNight();
+            String nextMode = nextNight ? ThemeState.THEME_MODE_NIGHT : ThemeState.THEME_MODE_DAY;
+            selectTheme(nextMode, true);
+            setStatus(nextNight ? "已切换 v5 夜景配色（点顶部「跟随」可恢复自动）" : "已切换 v5 昼景配色（点顶部「跟随」可恢复自动）");
+        });
+        bDn.setTextSize(13); bDn.setMinHeight(dp(40));
+        Button bEdit = chipBtn("✏ 调布局", () -> {
             boolean next = !preview.isV5EditMode();
             preview.setV5EditMode(next);
-            setStatus(next ? "已进入 v5 拖拽编辑模式：点选控件拖动位置，拖橙点缩放" : "已退出编辑模式并保存布局");
-        }), 1f);
-        addRow(v5Bar, chipBtn("原厂/v5", () -> {
+            setStatus(next ? "编辑模式：点选任意控件拖动位置，拖橙点缩放" : "已保存布局并退出编辑模式");
+        });
+        bEdit.setTextSize(13); bEdit.setMinHeight(dp(40));
+        Button bSub = chipBtn("⇄ 切副卡", () -> {
+            Cpv5Transport.get().cycleInfoCardPage();
+            preview.invalidate();
+            setStatus("已切换右侧信息副卡（行程 / 胎压 / 三电）");
+        });
+        bSub.setTextSize(13); bSub.setMinHeight(dp(40));
+        Button bOem = chipBtn("原厂 / v5", () -> {
             boolean next = !Cpv5Transport.get().isDisplayEnabled();
             Cpv5Transport.get().setDisplayEnabled(next);
             updateConnPill();
-            setStatus(next ? "已开启 v5.0 硬件解码仪表显示" : "已一键切回原厂仪表显示");
-        }), 0.95f);
-        addGap(left, v5Bar, 4);
+            setStatus(next ? "已开启 v5.0 硬解仪表显示" : "已一键切回原厂仪表显示");
+        });
+        bOem.setTextSize(13); bOem.setMinHeight(dp(40));
+        addRow(v5Actions, bDn, 1f);
+        addRow(v5Actions, bEdit, 1f);
+        addRow(v5Actions, bSub, 1f);
+        addRow(v5Actions, bOem, 1f);
+        addGap(left, v5Actions, 6);
 
-        left.addView(hint("v5.0 全渲染硬解引擎：4 套旗舰风格一键切换；点「✏ 调布局」自由拖放 12 个控件；换壁纸/车模秒生效无需重刷；断链 3 秒或方向盘连按 3 次自动秒回原厂。"));
+        left.addView(hint("快速上手：① 去「刷写」刷入一次 v5.0 硬解引擎 → ② 仪表重启后保持本 App 运行自动接管 → ③ 风格/壁纸/车模/布局随时秒切换，无需再重刷。"));
 
-        tvStatusBar = tv("就绪 · CPV5 实时渲染引擎已在后台运行", 12, 0xFF93AAC7, false);
+        tvStatusBar = tv("就绪 · ClusterPad v5.0 渲染引擎运行中", 13, 0xFFB8D4F4, false);
         tvStatusBar.setSingleLine(true);
-        tvStatusBar.setPadding(dp(8), dp(5), dp(8), dp(5));
+        tvStatusBar.setPadding(dp(10), dp(6), dp(10), dp(6));
         tvStatusBar.setBackground(rr(0xFF080F1B, 8, 0xFF17263A, 1));
         LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-1, -2);
         sbLp.setMargins(0, dp(6), 0, 0);
@@ -793,7 +812,7 @@ public class MainActivity extends Activity {
         right.setOrientation(LinearLayout.VERTICAL);
         right.setBackground(rr(0xFF0A1220, 18, 0xFF1C2E47, 1));
         right.setPadding(dp(12), dp(12), dp(12), dp(12));
-        root.addView(right, new LinearLayout.LayoutParams(0, -1, 0.45f));
+        root.addView(right, new LinearLayout.LayoutParams(0, -1, 0.40f));
 
         LinearLayout tabBar = row();
         tabBar.setBackground(rr(0xFF070D18, 13, 0xFF1A2B43, 1));
@@ -1269,10 +1288,10 @@ public class MainActivity extends Activity {
         visualDirtyBanner.setVisibility(View.GONE);
         addGap(l, visualDirtyBanner, 8);
 
-        // 1. Wallpapers
-        LinearLayout cWp = card("仪表壁纸（自动裁剪 1280×480 · 刷写后生效）");
+        // 1. Wallpapers (v5.0 instant live effect!)
+        LinearLayout cWp = card("仪表壁纸（1280×480 · v5.0 实时秒生效，无需重刷）");
         LinearLayout rDay = row();
-        tvDayName = tv("白天：内置城堡", 13, 0xFFDCE9F8, false);
+        tvDayName = tv("白天：内置极简", 13, 0xFFDCE9F8, false);
         addRow(rDay, tvDayName, 0.46f);
         addRow(rDay, chipBtn("选图", () -> pickImage(REQ_DAY)), 0.27f);
         btnRecropDay = chipBtn("重裁", () -> recropWallpaper("day"));
@@ -1280,7 +1299,7 @@ public class MainActivity extends Activity {
         addGap(cWp, rDay, 4);
 
         LinearLayout rNight = row();
-        tvNightName = tv("夜间：内置星空", 13, 0xFFDCE9F8, false);
+        tvNightName = tv("夜间：内置极简", 13, 0xFFDCE9F8, false);
         addRow(rNight, tvNightName, 0.46f);
         addRow(rNight, chipBtn("选图", () -> pickImage(REQ_NIGHT)), 0.27f);
         btnRecropNight = chipBtn("重裁", () -> recropWallpaper("night"));
@@ -1304,7 +1323,7 @@ public class MainActivity extends Activity {
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
             @Override public void onStopTrackingTouch(SeekBar seekBar) {
                 sp.edit().putInt("night_dim", nightDim).apply();
-                invalidateBuiltPackage();
+                Cpv5Transport.get().invalidateAssets();
             }
         });
         addRow(rDim, sbDim, 0.57f);
@@ -1313,72 +1332,44 @@ public class MainActivity extends Activity {
 
         LinearLayout rWpAct = row();
         addRow(rWpAct, makeBtn("单图生成日/夜", false, false, () -> pickImage(REQ_SINGLE)), 0.52f);
-        addRow(rWpAct, makeBtn("恢复内置壁纸", false, false, this::resetWallpapers), 0.48f);
+        addRow(rWpAct, makeBtn("恢复默认无壁纸", false, false, () -> {
+            resetWallpapers();
+            Cpv5Transport.get().invalidateAssets();
+        }), 0.48f);
         cWp.addView(rWpAct);
         addGap(l, cWp, 8);
 
-        // 2. Drive Mode Icons (with reset buttons)
-        LinearLayout cIcon = card("驾驶模式图标（256×256 · 刷写后生效）");
-        addGap(cIcon, hint("可选替换经济 / 标准 / 运动图标；想保留原厂图标请到「③ 刷写」选择「原厂」。"), 6);
-        LinearLayout rIc = row();
-        tvIconEco = tv("内置", 11, 0xFF8CA4C2, false);
-        tvIconStd = tv("内置", 11, 0xFF8CA4C2, false);
-        tvIconSpt = tv("内置", 11, 0xFF8CA4C2, false);
-        addRow(rIc, makeIconColumn("经济图标", tvIconEco, REQ_ICON_ECO, "eco"), 1f);
-        addRow(rIc, makeIconColumn("标准图标", tvIconStd, REQ_ICON_STD, "std"), 1f);
-        addRow(rIc, makeIconColumn("运动图标", tvIconSpt, REQ_ICON_SPT, "spt"), 1f);
-        cIcon.addView(rIc);
-        addGap(l, cIcon, 8);
-
-        // 3. 30-piece Car Model
-        LinearLayout cCar = card("30 层车模（转向灯已精准对齐）");
-        tvCarStatus = tv("车模：已内置精准对齐版 30 图层", 13, 0xFFB8CCE4, false);
+        // 2. 30-piece Car Model (v5.0 pixel-exact AssetSpec alignment, instant live effect)
+        LinearLayout cCar = card("30 层车模（v5.0 像素级对齐车门/大灯/刹车/转向 · 秒生效）");
+        tvCarStatus = tv("车模：已启用精准对齐 30 图层", 13, 0xFFB8CCE4, false);
         addGap(cCar, tvCarStatus, 6);
         LinearLayout rCar = row();
         addRow(rCar, chipBtn("选文件夹", this::pickNomCarFolder), 0.34f);
         addRow(rCar, chipBtn("选 ZIP", this::pickNomCarZip), 0.33f);
-        addRow(rCar, chipBtn("内置示例", this::loadBuiltinNomCar), 0.33f);
+        addRow(rCar, chipBtn("内置示例", () -> {
+            loadBuiltinNomCar();
+            Cpv5Transport.get().invalidateAssets();
+        }), 0.33f);
         cCar.addView(rCar);
         addGap(l, cCar, 8);
 
-        // 4. Live Uploaded Wallpaper Hot-Push (firmware v3.9+ sub 26, RAM preview; flash to make permanent!)
-        LinearLayout cLiveWp = card("⚡ 实时热推上传壁纸（免重刷预览 · 固件 v3.9+）");
-        tvLiveWpStatus = hint(LiveWallpaperPusher.statusSummary());
-        addGap(cLiveWp, tvLiveWpStatus, 4);
-        LinearLayout rLive = row();
-        addRow(rLive, makeBtn("立即热推当前壁纸", true, false, () -> {
-            LiveWallpaperPusher.pushCurrentThemeAsync(this, true);
-            ui.postDelayed(() -> {
-                if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
-            }, 350);
-            toast("已触发壁纸热推（仅内存生效，建议最终刷写固定）");
-        }), 0.58f);
-        addRow(rLive, makeBtn("恢复刷写底图", false, false, () -> {
-            int th = ThemeState.isNight(this) ? 1 : 2;
-            LiveWallpaperPusher.clearAsync(this, th);
-            ui.postDelayed(() -> {
-                if (tvLiveWpStatus != null) tvLiveWpStatus.setText(LiveWallpaperPusher.statusSummary());
-            }, 350);
-        }), 0.42f);
-        addGap(cLiveWp, rLive, 4);
-        cLiveWp.addView(hint("注：上传壁纸会自动热推到仪表 RAM（1280×480，堆不足自动降级 640×240）；断电重启需等待车机重连补推，建议满意后去「③ 刷写」固定。"));
-        addGap(l, cLiveWp, 8);
+        // 3. v5.0 Layout Reset Card
+        LinearLayout cLayout = card("v5.0 控件布局管理");
+        addGap(cLayout, hint("点左侧预览下方「✏ 调布局」可直接拖拽 12 个控件位置与大小；也可一键恢复当前风格默认排布。"), 6);
+        cLayout.addView(makeBtn("重置当前风格默认布局", false, false, () -> {
+            String curPreset = Cpv5Transport.get().getLayout().getPresetId();
+            Cpv5Transport.get().setPreset(curPreset);
+            preview.invalidate();
+            toast("已恢复当前风格默认布局");
+        }));
+        addGap(l, cLayout, 8);
 
-        // 5. Complete Asset & Car-Light Coordinate Spec Sheet
-        LinearLayout cSpec = card("📐 素材尺寸与 30 层车模灯位坐标参考");
-        cSpec.addView(hint("壁纸 1280×480 | 图标收 256×256（打包为 158×39 / 67×25） | 车模需 30/30 PNG 尺寸严格一致。"));
-        cSpec.addView(chipBtn("查看完整尺寸与 30 层车灯坐标偏移表", () ->
-                showTextScrollDialog("素材尺寸与 30 层车模灯位参考（E260S）", AssetSpec.readableReport())));
-        addGap(l, cSpec, 8);
-
-        // 6. Future Online Theme Library Placeholder
-        LinearLayout cLib = card("在线主题套装库（敬请期待）");
-        cLib.addView(hint("后续将提供多套精选壁纸 / 图标 / 30 层车模一键下载切换。当前可去「④ 手机控台」上传裁剪或导入套装。"));
-        addGap(l, cLib, 8);
-
-        addGap(l, makeBtn("前往「③ 刷写」生成并刷入仪表 →", true, false, () -> switchTab(2)), 6);
+        // Keep legacy icon labels non-null for existing refresh helpers without cluttering v5 UI
+        tvIconEco = tv("", 11, 0xFF8CA4C2, false);
+        tvIconStd = tv("", 11, 0xFF8CA4C2, false);
+        tvIconSpt = tv("", 11, 0xFF8CA4C2, false);
+        tvLiveWpStatus = tv("", 11, 0xFF8CA4C2, false);
         refreshWallpaperLabels();
-        refreshDirtyBanners();
         return l;
     }
 
@@ -1453,12 +1444,11 @@ public class MainActivity extends Activity {
         heroTop.addView(pillStable);
         addGap(hero, heroTop, 6);
 
-        tvBaseMode = tv("当前底包：v" + AppConfig.BUNDLED_FW_VERSION + " 硬解显示引擎（3.7KB 极简双钩 · 30fps 1280×480 硬件 JPEG + 全量警示灯透传）",
+        tvBaseMode = tv("当前底包：v" + AppConfig.BUNDLED_FW_VERSION + " 硬解显示引擎（3.7KB 极简双钩 · 默认直进 v5 界面 · 断链 3 秒自动回原厂）",
                 12, 0xFFBFD7F5, false);
         addGap(hero, tvBaseMode, 6);
-        hero.addView(tv("① 一键打包体检 v5.0  →  ② 挂 P 档拉手刹确认  →  ③ 一键刷写并自动监控（壁纸/车模今后秒生效无需重刷）",
+        hero.addView(tv("① 一键打包体检 v5.0  →  ② 挂 P 档拉手刹确认  →  ③ 点击刷写（壁纸/车模/风格今后实时生效，无需再重刷）",
                 11, 0xFF8CB0DA, false));
-        addGap(hero, makeBtn("🚀 打包并体检 v5.0 硬解引擎固件", true, false, this::packV5AndVerify), 0);
         addGap(l, hero, 8);
 
         // 2. Live 5-Step Progress Stepper + Progress Readout Card
@@ -1492,7 +1482,7 @@ public class MainActivity extends Activity {
         pbLp.setMargins(0, 0, 0, dp(6));
         cProg.addView(pbUpgrade, pbLp);
 
-        tvProgress = tv("等待打包，请先点击下方「① 生成升级包并体检」", 12, 0xFFC8DCF4, false);
+        tvProgress = tv("等待打包，请点击下方「① 打包并体检 v5.0 硬解引擎固件」", 12, 0xFFC8DCF4, false);
         cProg.addView(tvProgress);
 
         tvFlashMeta = tv("", 11, 0xFF7E98B8, false);
@@ -1501,18 +1491,10 @@ public class MainActivity extends Activity {
         cProg.addView(tvFlashMeta);
         addGap(l, cProg, 8);
 
-        // 3. Asset Strategy Card
-        LinearLayout cSrc = card("素材策略（可选保留原厂，仅更新功能）");
-        addGap(cSrc, makeAssetSrcRow("壁纸", srcWpBtns, s -> { AssetOptions.setWpSource(this, s); onAssetSourceChanged(); }), 5);
-        addGap(cSrc, makeAssetSrcRow("图标", srcIconBtns, s -> { AssetOptions.setIconSource(this, s); onAssetSourceChanged(); }), 5);
-        cSrc.addView(makeAssetSrcRow("车模", srcCarBtns, s -> { AssetOptions.setCarSource(this, s); onAssetSourceChanged(); }));
-        refreshAssetSourceChips();
-        addGap(l, cSrc, 8);
-
-        // 4. Primary Action & Safety Gate Card
+        // 3. Primary Action & Safety Gate Card (Single clean v5.0 pack + verify + flash flow)
         LinearLayout cAct = card("安全体检与刷写执行");
-        btnBuild = makeBtn("① 生成升级包并体检", true, false, this::buildCustomPackage);
-        btnBuild.setMinHeight(dp(44));
+        btnBuild = makeBtn("① 打包并体检 v5.0 硬解引擎固件", true, false, this::packV5AndVerify);
+        btnBuild.setMinHeight(dp(46));
         addGap(cAct, btnBuild, 8);
 
         gateContainer = new LinearLayout(this);
@@ -2092,14 +2074,18 @@ public class MainActivity extends Activity {
     private void selectTheme(String theme, boolean applyToCluster) {
         previewTheme = theme;
         if (preview != null) preview.setTheme(theme);
-        if (applyToCluster && sender != null) {
+        if (applyToCluster) {
             sp.edit().putString(ThemeState.KEY_THEME_MODE, theme).apply();
+            Cpv5Transport.get().setThemeMode(theme);
             refreshDayNightPicker();
-            ThemeState.apply(sender, theme);
-            if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
+            if (sender != null) {
+                ThemeState.apply(sender, theme);
+                if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
+            }
             NavNotificationService.onThemeChanged(this);
         }
         updateLeftChips();
+        if (preview != null) preview.invalidate();
     }
 
     private void refreshDayNightPicker() {

@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v5.0 / 硬解显示引擎固件 v5.0，分支 `feat/host-rendered-cluster`）
+# ClusterPad 交接文档（App v5.0 / 硬解显示引擎固件 v5.0，已合入 `main`）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,7 +6,7 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-29（对应 **`feat/host-rendered-cluster` 分支 v5.0 App + v5.0 硬解显示引擎固件**；`main` 分支保留 v4.9 App + v4.3 AWTK 固件不变）
+> 最后更新：2026-12-29（**v5.0 宿主端全帧渲染 + 硬件 JPEG 解码架构已实车验证并合入 `main`**）
 
 ---
 
@@ -14,32 +14,31 @@
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | `feat/host-rendered-cluster`：**v5.0**（`versionCode=51`，`versionName="5.0"`，内置 `BUNDLED_FW_VERSION="5.0"`；`main` 仍为 v4.9 / v4.3） |
-| 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD 视频层**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
-| 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`，`.text` 仅 `3724 B`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址（`analysis/verify_e260s_v5_symbols.py`）；`mfc_jpegdec` (`0x200C627C`) + `ark_lcd_*` (`0x200633BC..0x20063A20`) + `vbuf` (`0x200716CC..0x2007180C`)；3 秒看门狗自动还原原厂、方向盘连按三下切原厂、FOTA 升级时自动停播退回原厂 |
-| 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `176 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 自适应最高 30 fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
-| 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 昼/夜双配色 + **12 个独立可调控件**（车机触控拖拽/缩放 + 手机网页控台 `/api/v5/*`）+ **车模/壁纸免重刷实时热换**（`CarModelAssetLoader` + `invalidateAssets()`） |
-| 保留能力 | 完整保留 `main` 全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |
+| 分支与版本 | `main`（由 PR #1 `feat/host-rendered-cluster` 合并）：**v5.0**（`versionCode=51`，`versionName="5.0"`，内置 `BUNDLED_FW_VERSION="5.0"`） |
+| 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
+| 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`，`.text` 仅 `3772 B`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，3 秒看门狗自动还原原厂、方向盘连按三下切原厂、FOTA 升级时自动停播退回原厂 |
+| 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `176 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
+| 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 高对比度车载 LCD 昼/夜双配色 + **12 个独立可调控件** + **30 层车模按 `AssetSpec` 像素级对齐** + 256×256 高清专辑封面 + 车模/壁纸免重刷实时热换 |
+| 保留能力 | 完整保留全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/进度条/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键构建产物 SHA-256（v5.0 分支基准）
+### 关键构建产物 SHA-256（v5.0 `main` 基准）
 
-- v5.0 硬解引擎固件 `firmware/update_v5.bin`（及 `android-app/assets/base_v5_update.bin`）：`5633b7b6080de931b55591ffb43cb227fec3a83fd569714dfd03118e0fa0836a`（`20551616 B`，代码段 `fw[0x40:roma_off]` SHA-256 = `61ee4a2ef67d2739d37e256af59d2fc0a1bdc1e09ae64dc1f4156e5098cc9034`，`.text` `3756 B`，`suspect branches: 0`）
-- v5.0 刷机包 `firmware/cluster_ICsystem_v5.zip`：`da5ad017e22322ee76b7c9b0889d56dbded2bab9f5f2793707ae9e073ae0a232`（`11 MB`）
-- 签名安装包 `releases/ClusterPad_v5.0_b51_stable.apk`（v5.0 / code 51，APK v3 签名）：`eaedbab80b12cf5fc891a9e9699b277682a7d98379130a8b47db746afc1c7608`（`39 MB`）
+- v5.0 硬解引擎固件 `firmware/update_v5.bin`（及 `android-app/assets/base_v5_update.bin`）：`9430d2e458e1d2f942392698cd63b90883d9a1d53d40bbbb016df7198f54d8b3`（`20551616 B`，代码段 `fw[0x40:roma_off]` SHA-256 = `1b767f72531b734cccb13cece44cad84b6083086f240b90226675a83006821f4`，`.text` `3772 B`，`suspect branches: 0`）
+- v5.0 刷机包 `firmware/cluster_ICsystem_v5.zip`：`0a6673d56aad732312d69d6d486250f4c518588cf5743d072b8222bb4bf1630a`（`11 MB`）
+- 签名安装包 `releases/ClusterPad_v5.0_release.apk`（v5.0 / code 51，APK v3 签名）：`650340aa58b318b7d0b9d55c396b569902e22ca603090d0f70c7010fd559c510`（`39 MB`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
-- （`main` 历史基准 v4.3 固件 `firmware/update_final.bin`：`841fde6a68b40b6f22451ba63d3b3cbc415558577c9758fb694149fa468029d3`）
 
 ---
 
 ## 2. 版本重点改动与根因记录
 
-### 2.0g v5.0 宿主端全帧渲染 + 硬件 JPEG 解码架构（2026-12-29，`feat/host-rendered-cluster`）
-- **实车联调根因修复与深度性能/视觉升级**：
-  1. **原厂与 v5 每 1.1 秒来回闪烁根因（实车日志确认）**：FreeRTOS-Plus-TCP `FreeRTOS_recv` 在 `SO_RCVTIMEO` 正常读超时时返回 `0`（而非 `-11 EAGAIN`），旧版 `if (r <= 0) break;` 导致 TCP `10006` 收到一帧 200ms 后误判断连切回原厂、800ms 后重连再亮 v5（TCP `10004` 同样每 50ms 断开重连）。已改为 `if (r == 0 || r == CP5_FRT_EAGAIN) continue; if (r < 0) break;`，仅真正断连或 3 秒看门狗超时才还原原厂。
-  2. **`mfc_jpegdec` 40B 结构体偏移错位**：经 `analysis/app.asm` `0x20090714..0x20090810` 逐指令核验，E260S `mfc_jpegdec` 将 `width`/`height` 写入 `+0x20`/`+0x22`（`+0x18..+0x1F` 为 `reserved[2]`）。
-  3. **LCD Layer 1（原厂界面）盖在 Layer 0（视频层）之上**：显示视频时 `ark_lcd_osd_enable(0,1)` + `ark_lcd_osd_enable(1,0)` + 双层 `sync`，还原原厂时先开 Layer 1 再关 Layer 0；移除会被原厂清零的 `REG_ANIM_DONE` 错误门禁。
-  4. **零拷贝推流 + 背景层位图缓存 + 实时媒体全量同步**：`ClusterRenderEngine` 缓存 `1280×480` 静态背景层；`Cpv5Transport` 预分配 `Canvas`/遥测数组并采用 `DirectBaos` + `Cpv5Protocol.encodeHeaderInto` 零拷贝直写 TCP `10006`（未推流时 0 JPEG CPU 消耗）；`NavNotificationService` 实时歌名/歌手/专辑封面/播放进度全面接入 v5.0。
+### 2.0g v5.0 宿主端全帧渲染 + 硬件 JPEG 解码架构（2026-12-29，实车验证通过并合入 `main`）
+- **实车联调根因修复与全面精修**：
+  1. **原厂与 v5 每 1.1 秒来回闪烁根因**：FreeRTOS-Plus-TCP `FreeRTOS_recv` 正常超时返回 `0`（非 `-11`），已改为 `if (r == 0 || r == CP5_FRT_EAGAIN) continue; if (r < 0) break;`，并默认 `display_allowed=1` 首帧直进 v5。
+  2. **`mfc_jpegdec` 40B 结构体偏移 & LCD Layer 1 开关**：经 `analysis/app.asm` 核验修正 `width@+0x20, height@+0x22`；显示视频时关闭原厂 Layer 1 并同步双层，还原原厂先开 Layer 1 再关 Layer 0；移除会被原厂清零的 `REG_ANIM_DONE` 门禁。
+  3. **30 层车模车门/大灯/刹车/倒车/转向灯像素级对齐**：`ClusterRenderEngine.drawCarStage` 严格按 `AssetSpec.java` 相对 `(150, 216)` 109×108 坐标空间贴合全部车门与车灯（近/远光在 `dy=-61/-67` 车头正前方，不再误拉伸到车尾）。
+  4. **车载 LCD 可读性与视觉全面精修**：拉高昼/夜双配色文字对比度；修复 `pFill` 半透明残留导致的封面蒙雾并将专辑封面升为 `256×256 ARGB_8888`；自定义壁纸自适应高对比度遮罩（夜 `0xAA040812` / 昼 `0xB8EEF3FA`）；打通顶部「跟随/白天/夜间」与 `Cpv5Transport` 持久化；修复 `Taycan Chrono` 电机转速间距；重绘 `Aurora Wing` 非重叠斜翼光柱；`MainActivity` 预览区扩至 60/40、双排大按钮、精简 Tab ②/③ 去除旧版 v4.x 冗余项。
 - **立项背景**：v4.x 依赖盲猜 AWTK 控件像素坐标、受限于 ROMA 静态资源且无法离线 1:1 视觉验收。v5.0 改为 **Android 宿主端 `Canvas` 全帧渲染 `1280×480` + 仪表端仅做 AMT630HV100 硬件 MFC JPEG 解码与 176B 车况透传**，所有视觉与逻辑集中在 App 端，换主题/换车模/换壁纸/调布局均毫秒级实时生效，无需再重刷仪表固件。
 - **E260S (`HV10260P`) 硬件符号核验（`analysis/verify_e260s_v5_symbols.py` + `firmware/e260s_v5_syms.h`）**：
   - 全部 35 个函数、2 个 Hook、9 个全局地址均直接对照 `analysis/app.asm` / `analysis/app_cluster.bin` 核验（0 缺失、0 歧义）。

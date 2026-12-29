@@ -599,6 +599,7 @@ static void cp5_vid_task(void *param) {
 }
 
 void cp5_init_tasks(void) {
+    g_cp5.display_allowed = 1U; /* Default straight to v5 cluster as soon as host streams */
     ((fn_xtask_create_t)FN_XTASK_CREATE)(cp5_ctrl_task, "cp5_ctrl", 1024U, (void *)0, 2U, (void **)0);
     ((fn_xtask_create_t)FN_XTASK_CREATE)(cp5_vid_task,  "cp5_vid",  1024U, (void *)0, 3U, (void **)0);
 }

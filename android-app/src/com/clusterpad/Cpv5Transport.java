@@ -118,6 +118,7 @@ public final class Cpv5Transport {
             String saved = sp.getString(KEY_V5_LAYOUT_JSON, "");
             if (!saved.isEmpty()) layout = ClusterLayoutConfig.fromJson(saved);
             displayEnabled = sp.getBoolean(KEY_V5_DISPLAY_ON, true);
+            applyThemeModeLocked(sp.getString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO));
         }
         if (!running.compareAndSet(false, true)) return;
         if (frameBitmap == null || frameBitmap.isRecycled()) {
@@ -148,6 +149,26 @@ public final class Cpv5Transport {
     }
 
     public void markDirty() { dirty = true; }
+
+    public void setThemeMode(String mode) {
+        synchronized (scene) {
+            applyThemeModeLocked(mode);
+        }
+        assetLoader.invalidate();
+        dirty = true;
+    }
+
+    private void applyThemeModeLocked(String mode) {
+        if (ThemeState.THEME_MODE_DAY.equals(mode)) {
+            scene.forceTheme = true;
+            scene.forcedNight = false;
+        } else if (ThemeState.THEME_MODE_NIGHT.equals(mode)) {
+            scene.forceTheme = true;
+            scene.forcedNight = true;
+        } else {
+            scene.forceTheme = false; // Follow car E260S day/night register 0x2207DFE0
+        }
+    }
 
     public void invalidateAssets() {
         assetLoader.invalidate();
