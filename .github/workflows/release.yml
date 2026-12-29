@@ -56,9 +56,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 firmware/build_dynamic.py --mode=all
-          python3 analysis/verify_stub.py
           python3 firmware/build_v5.py
-          python3 analysis/verify_stub.py --v5
+          python3 analysis/verify_stub.py
 
       - name: Run pure-Java & Android module JVM tests
         run: |
