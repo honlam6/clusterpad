@@ -37,23 +37,26 @@
 #define CP5_TRIPLE_WIN_MS   2000U
 #define CP5_MFC_FMT_JPEG    110
 #define CP5_LCD_VIDEO_LAYER 0U
+#define CP5_LCD_OEM_LAYER   1U
 #define CP5_LCD_FMT_YUV420  0U
 #define CP5_LCD_YUV420_NV12 1U
 #define CP5_FRT_EAGAIN      (-11)
 
+/* Verified against E260S app.asm 0x20090714..0x20090810 (exact 40-byte struct):
+ * +0x00 mfc_handle, +0x04 jpg_addr, +0x08 jpg_size,
+ * +0x0C y_addr, +0x10 uv_addr, +0x14 v_addr,
+ * +0x18..+0x1F reserved[2], +0x20 width, +0x22 height, +0x24 out_fmt */
 typedef struct {
-    void     *mfc_handle; /* +0x00 */
-    uint32_t  jpg_addr;   /* +0x04 */
-    uint32_t  jpg_size;   /* +0x08 */
-    uint32_t  y_addr;     /* +0x0C */
-    uint32_t  uv_addr;    /* +0x10 */
-    uint32_t  v_addr;     /* +0x14 */
-    uint32_t  reserved;   /* +0x18 */
-    uint16_t  width;      /* +0x1C */
-    uint16_t  height;     /* +0x1E */
-    uint16_t  coded_w;    /* +0x20 */
-    uint16_t  coded_h;    /* +0x22 */
-    uint32_t  out_fmt;    /* +0x24 */
+    void     *mfc_handle;  /* +0x00 */
+    uint32_t  jpg_addr;    /* +0x04 */
+    uint32_t  jpg_size;    /* +0x08 */
+    uint32_t  y_addr;      /* +0x0C */
+    uint32_t  uv_addr;     /* +0x10 */
+    uint32_t  v_addr;      /* +0x14 */
+    uint32_t  reserved[2]; /* +0x18..+0x1F */
+    uint16_t  width;       /* +0x20 */
+    uint16_t  height;      /* +0x22 */
+    uint32_t  out_fmt;     /* +0x24 */
 } cp5_mfc_jpeg_hdr_t;
 
 #ifdef HOST_TEST
@@ -259,6 +262,9 @@ int cp5_is_user_oem_override(void) {
 
 static void cp5_restore_oem_layer(void) {
     if (g_cp5.video_active) {
+        /* Re-enable OEM AWTK Layer 1 first to avoid any black frame, then disable Layer 0 */
+        HW_LCD_ENABLE(CP5_LCD_OEM_LAYER, 1U);
+        HW_LCD_SYNC(CP5_LCD_OEM_LAYER);
         HW_LCD_ENABLE(CP5_LCD_VIDEO_LAYER, 0U);
         HW_LCD_SYNC(CP5_LCD_VIDEO_LAYER);
         g_cp5.video_active = 0U;
@@ -357,7 +363,7 @@ int cp5_handle_ctrl_frame(uint8_t msg_type, const uint8_t *payload, uint32_t len
 int cp5_handle_video_frame(const uint8_t *jpg, uint32_t len) {
     if (!jpg || len < 4U || len > CP5_MAX_PAYLOAD) { g_cp5.err_frames++; return -1; }
     if (jpg[0] != 0xFFU || jpg[1] != 0xD8U) { g_cp5.err_frames++; return -2; }
-    if (!g_cp5.display_allowed || g_cp5.user_oem_override || !HW_ANIM_DONE() || HW_UPG_STATE() != 0U) {
+    if (!g_cp5.display_allowed || g_cp5.user_oem_override || HW_UPG_STATE() != 0U) {
         cp5_restore_oem_layer();
         return -3;
     }
@@ -387,15 +393,19 @@ int cp5_handle_video_frame(const uint8_t *jpg, uint32_t len) {
         return -7;
     }
 
+    /* Exact E260S LCD presentation sequence (app.asm 0x200907a0..0x2009082c):
+     * Enable Layer 0 (YUV420 NV12 video) and disable Layer 1 (opaque OEM AWTK OSD). */
     HW_LCD_SIZE(CP5_LCD_VIDEO_LAYER, hdr.width, hdr.height);
     HW_LCD_POS(CP5_LCD_VIDEO_LAYER, 0, 0);
     HW_LCD_FMT(CP5_LCD_VIDEO_LAYER, CP5_LCD_FMT_YUV420);
     HW_LCD_YUV420(CP5_LCD_VIDEO_LAYER, CP5_LCD_YUV420_NV12);
+    HW_LCD_ENABLE(CP5_LCD_VIDEO_LAYER, 1U);
+    HW_LCD_ENABLE(CP5_LCD_OEM_LAYER, 0U);
     HW_LCD_YADDR(CP5_LCD_VIDEO_LAYER, hdr.y_addr);
     HW_LCD_UADDR(CP5_LCD_VIDEO_LAYER, hdr.uv_addr);
     HW_LCD_VADDR(CP5_LCD_VIDEO_LAYER, hdr.v_addr);
-    HW_LCD_ENABLE(CP5_LCD_VIDEO_LAYER, 1U);
     HW_LCD_SYNC(CP5_LCD_VIDEO_LAYER);
+    HW_LCD_SYNC(CP5_LCD_OEM_LAYER);
     HW_LCD_VSYNC();
 
     HW_VBUF_SET_DISP(out_addr);
@@ -408,7 +418,7 @@ int cp5_handle_video_frame(const uint8_t *jpg, uint32_t len) {
 
 void cp5_watchdog_tick(void) {
     if (!g_cp5.video_active) return;
-    if (HW_UPG_STATE() != 0U || !HW_ANIM_DONE() || g_cp5.user_oem_override || !g_cp5.display_allowed) {
+    if (HW_UPG_STATE() != 0U || g_cp5.user_oem_override || !g_cp5.display_allowed) {
         cp5_restore_oem_layer();
         return;
     }

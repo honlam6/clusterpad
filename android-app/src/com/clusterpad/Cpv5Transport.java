@@ -48,6 +48,9 @@ public final class Cpv5Transport {
     private volatile boolean vidConnected = false;
     private volatile boolean legacyV4Detected = false;
     private volatile int fwVersion = 0;
+    private volatile int clusterDecodedFrames = 0;
+    private volatile int clusterErrFrames = 0;
+    private volatile boolean clusterVideoActive = false;
     private volatile int lastSubpageSeq = -1;
     private volatile boolean dirty = true;
 
@@ -69,10 +72,44 @@ public final class Cpv5Transport {
     public boolean isLegacyV4Detected() { return legacyV4Detected; }
     public boolean isDisplayEnabled() { return displayEnabled; }
     public int getFwVersion() { return fwVersion; }
+    public int getClusterDecodedFrames() { return clusterDecodedFrames; }
+    public int getClusterErrFrames() { return clusterErrFrames; }
+    public boolean isClusterVideoActive() { return clusterVideoActive; }
     public ClusterLayoutConfig getLayout() { return layout; }
     public ClusterSceneState getScene() { return scene; }
-    public byte[] getLastJpeg() { return lastJpeg; }
+
+    public byte[] getLastJpeg() {
+        byte[] cur = lastJpeg;
+        if (cur != null && cur.length > 0 && vidConnected) return cur;
+        Bitmap bm = frameBitmap;
+        if (bm != null && !bm.isRecycled()) {
+            try {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
+                bm.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                byte[] jpg = baos.toByteArray();
+                lastJpeg = jpg;
+                return jpg;
+            } catch (Throwable ignored) {}
+        }
+        return cur != null ? cur : new byte[0];
+    }
+
     public Bitmap getFrameBitmap() { return frameBitmap; }
+
+    public String statusSummary() {
+        if (legacyV4Detected) return "检测到旧版 v4.x 固件 · 请在「刷写仪表」刷入 v5.0";
+        if (ctrlConnected && vidConnected) {
+            if (!displayEnabled) return "v5.0 已连接 · 当前显示原厂界面（点击可切回）";
+            String base = clusterVideoActive
+                    ? ("v5.0 仪表已接管 · " + scene.liveFps + "fps · 已解码 " + clusterDecodedFrames + " 帧")
+                    : ("v5.0 已连双通道 · 正在推送首帧 (" + clusterDecodedFrames + ")");
+            if (clusterErrFrames > 0) base += " · 异常 " + clusterErrFrames;
+            return base;
+        }
+        if (ctrlConnected) return "v5.0 控制通道已连(10004) · 等待画面通道(10006)…";
+        if (vidConnected) return "v5.0 画面通道已连(10006) · 等待遥测通道(10004)…";
+        return "v5.0 等待仪表连入 (刷完重启后保持本 App 运行)";
+    }
 
     public synchronized void start(Context ctx) {
         if (ctx != null) appCtx = ctx.getApplicationContext();
@@ -229,6 +266,9 @@ public final class Cpv5Transport {
 
     private void onTelemetry(byte[] pl) {
         fwVersion = Cpv5Protocol.rdLe32(pl, 0);
+        clusterDecodedFrames = Cpv5Protocol.rdLe32(pl, 16);
+        clusterErrFrames = Cpv5Protocol.rdLe32(pl, 20);
+        clusterVideoActive = (pl[24] & 0xFF) != 0;
         int subSeq = Cpv5Protocol.rdLe32(pl, 28);
         int dayNight = pl[32] & 0xFF;
         byte[] p10 = new byte[112];
@@ -324,20 +364,28 @@ public final class Cpv5Transport {
     }
 
     private void renderLoop() {
+        try { Thread.currentThread().setPriority(Thread.MIN_PRIORITY + 1); } catch (Throwable ignored) {}
         ByteArrayOutputStream baos = new ByteArrayOutputStream(96 * 1024);
-        long lastSendMs = 0L;
+        long lastRenderMs = 0L;
+        long lastUiNotifyMs = 0L;
         long fpsWindowStart = System.currentTimeMillis();
         int fpsCount = 0;
 
         while (running.get()) {
             try {
                 long now = System.currentTimeMillis();
-                boolean needRender = dirty || (now - lastSendMs) >= 1000L;
+                OutputStream vos = vidOut;
+                boolean streaming = (vos != null && displayEnabled);
+                long minInterval = streaming ? 55L : 120L;   // ~18fps when streaming, <=8fps when editing offline
+                long idleRefresh = streaming ? 800L : 2000L; // keepalive/clock refresh
+                long elapsed = now - lastRenderMs;
+                boolean needRender = (dirty && elapsed >= minInterval) || elapsed >= idleRefresh;
                 if (!needRender) {
-                    Thread.sleep(16);
+                    Thread.sleep(streaming ? 16 : 40);
                     continue;
                 }
                 dirty = false;
+                lastRenderMs = now;
                 syncAppSourcesIntoScene();
 
                 Bitmap bm = backBitmap;
@@ -349,37 +397,37 @@ public final class Cpv5Transport {
                 synchronized (scene) {
                     engine.render(canvas, scene, layout);
                 }
-                // Publish completed frame to UI thread atomically, keeping previous front buffer as next back buffer
+                // Publish completed frame to UI thread atomically
                 Bitmap prevFront = frameBitmap;
                 frameBitmap = bm;
                 backBitmap = prevFront;
 
-                FrameListener fl = listener;
-                if (fl != null) fl.onFrameRendered();
-
-                // Encode Baseline JPEG (adaptive quality keeping <= 120 KB)
-                int q = 82;
-                baos.reset();
-                bm.compress(Bitmap.CompressFormat.JPEG, q, baos);
-                if (baos.size() > 120 * 1024) {
-                    baos.reset();
-                    bm.compress(Bitmap.CompressFormat.JPEG, 70, baos);
+                // Throttle UI preview redraw to <=8fps so head unit touch UI stays silky smooth
+                if (now - lastUiNotifyMs >= 125L) {
+                    lastUiNotifyMs = now;
+                    FrameListener fl = listener;
+                    if (fl != null) fl.onFrameRendered();
                 }
-                byte[] jpg = baos.toByteArray();
-                lastJpeg = jpg;
 
-                OutputStream vos = vidOut;
-                if (vos != null && displayEnabled && jpg.length <= Cpv5Protocol.MAX_PAYLOAD) {
-                    byte[] frame = Cpv5Protocol.encodeFrame(Cpv5Protocol.MSG_FRAME_JPEG, 0,
-                            seqGen.getAndIncrement(), jpg, jpg.length);
-                    synchronized (vos) {
-                        vos.write(frame);
-                        vos.flush();
+                // Only compress JPEG when actively streaming to cluster (zero idle CPU burn!)
+                if (streaming) {
+                    baos.reset();
+                    bm.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                    if (baos.size() > 120 * 1024) {
+                        baos.reset();
+                        bm.compress(Bitmap.CompressFormat.JPEG, 66, baos);
                     }
-                    lastSendMs = now;
-                    fpsCount++;
-                } else {
-                    lastSendMs = now;
+                    byte[] jpg = baos.toByteArray();
+                    lastJpeg = jpg;
+                    if (jpg.length <= Cpv5Protocol.MAX_PAYLOAD) {
+                        byte[] frame = Cpv5Protocol.encodeFrame(Cpv5Protocol.MSG_FRAME_JPEG, 0,
+                                seqGen.getAndIncrement(), jpg, jpg.length);
+                        synchronized (vos) {
+                            vos.write(frame);
+                            vos.flush();
+                        }
+                        fpsCount++;
+                    }
                 }
 
                 if (now - fpsWindowStart >= 1000L) {
@@ -387,7 +435,6 @@ public final class Cpv5Transport {
                     fpsCount = 0;
                     fpsWindowStart = now;
                 }
-                Thread.sleep(33); // cap ~30 fps
             } catch (Throwable t) {
                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
             }

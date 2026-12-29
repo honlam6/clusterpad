@@ -23,6 +23,7 @@ static int      g_mfc_fail_next = 0;
 static int      g_dcache_cleans = 0;
 
 static int      g_lcd_enabled = 0;
+static int      g_oem_layer_enabled = 1;
 static int      g_lcd_syncs = 0;
 static uint32_t g_lcd_w = 0, g_lcd_h = 0;
 static uint32_t g_lcd_y = 0, g_lcd_u = 0;
@@ -58,11 +59,9 @@ typedef struct {
     uint32_t  y_addr;
     uint32_t  uv_addr;
     uint32_t  v_addr;
-    uint32_t  reserved;
+    uint32_t  reserved[2];
     uint16_t  width;
     uint16_t  height;
-    uint16_t  coded_w;
-    uint16_t  coded_h;
     uint32_t  out_fmt;
 } host_mfc_jpeg_hdr_t;
 
@@ -72,8 +71,6 @@ int32_t host5_mfc_jpegdec(void *hdr_ptr) {
     if (g_mfc_fail_next) { g_mfc_fail_next = 0; return -1; }
     h->width = 1280;
     h->height = 480;
-    h->coded_w = 1280;
-    h->coded_h = 480;
     h->uv_addr = h->y_addr + 1280U * 480U;
     h->out_fmt = 0x20001U;
     return 0;
@@ -82,7 +79,11 @@ int32_t host5_mfc_jpegdec(void *hdr_ptr) {
 int32_t host5_lcd_set_sync(uint8_t layer) { (void)layer; g_lcd_syncs++; return 0; }
 int32_t host5_lcd_set_size(uint8_t layer, uint32_t w, uint32_t h) { (void)layer; g_lcd_w = w; g_lcd_h = h; return 0; }
 int32_t host5_lcd_set_fmt(uint8_t layer, uint8_t fmt) { (void)layer; (void)fmt; return 0; }
-int32_t host5_lcd_enable(uint8_t layer, uint8_t en) { (void)layer; g_lcd_enabled = (int)en; return 0; }
+int32_t host5_lcd_enable(uint8_t layer, uint8_t en) {
+    if (layer == 0U) g_lcd_enabled = (int)en;
+    else if (layer == 1U) g_oem_layer_enabled = (int)en;
+    return 0;
+}
 int32_t host5_lcd_set_pos(uint8_t layer, int32_t x, int32_t y) { (void)layer; (void)x; (void)y; return 0; }
 int32_t host5_lcd_set_yaddr(uint8_t layer, uint32_t a) { (void)layer; g_lcd_y = a; return 0; }
 int32_t host5_lcd_set_uaddr(uint8_t layer, uint32_t a) { (void)layer; g_lcd_u = a; return 0; }
@@ -280,25 +281,21 @@ static void test_disconnect_and_fota_restore(void) {
     assert(cp5_handle_ctrl_frame(0x10U, ctrl, sizeof(ctrl)) == 0);
     assert(cp5_handle_video_frame(fake_jpg, sizeof(fake_jpg)) == 0);
     assert(cp5_is_video_active() == 1);
+    assert(g_lcd_enabled == 1 && g_oem_layer_enabled == 0);
 
-    /* Disconnect immediately restores OEM */
+    /* Disconnect immediately restores OEM Layer 1 and disables Layer 0 */
     cp5_on_video_disconnect();
     assert(cp5_is_video_active() == 0);
-    assert(g_lcd_enabled == 0);
+    assert(g_lcd_enabled == 0 && g_oem_layer_enabled == 1);
 
-    /* anim_done == 0 blocks video display */
-    g_anim_done = 0;
-    assert(cp5_handle_video_frame(fake_jpg, sizeof(fake_jpg)) < 0);
-    assert(cp5_is_video_active() == 0);
-    g_anim_done = 1;
-
-    /* OEM FOTA active immediately disables and blocks video */
+    /* OEM FOTA active immediately disables video and restores OEM Layer 1 */
     assert(cp5_handle_video_frame(fake_jpg, sizeof(fake_jpg)) == 0);
     assert(cp5_is_video_active() == 1);
+    assert(g_lcd_enabled == 1 && g_oem_layer_enabled == 0);
     g_upg_state = 1;
     cp5_watchdog_tick();
     assert(cp5_is_video_active() == 0);
-    assert(g_lcd_enabled == 0);
+    assert(g_lcd_enabled == 0 && g_oem_layer_enabled == 1);
     assert(cp5_handle_video_frame(fake_jpg, sizeof(fake_jpg)) < 0);
     printf("PASS: test_disconnect_and_fota_restore\n");
 }

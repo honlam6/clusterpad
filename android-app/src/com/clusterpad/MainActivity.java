@@ -151,26 +151,8 @@ public class MainActivity extends Activity {
     private final Runnable previewTick = new Runnable() {
         @Override public void run() {
             if (isFinishing()) return;
-            boolean sup = ReverseChannel.get().supportsGeometryFix();
-            if (sup != lastAutoLayoutSupported) {
-                lastAutoLayoutSupported = sup;
-                if (preview != null) {
-                    preview.setStyle(UiStyle.lyricFont(MainActivity.this),
-                            UiStyle.navFont(MainActivity.this),
-                            UiStyle.lyricLines(MainActivity.this));
-                    preview.invalidate();
-                }
-                UiStyle.sendAll(MainActivity.this);
-                updateConnPill();
-            }
-            long na = NavController.lastNavShownAt();
-            long la = NavNotificationService.lastLyricAt();
-            if (preview != null && (na != previewNavSeenAt || la != previewLyricSeenAt)) {
-                previewNavSeenAt = na;
-                previewLyricSeenAt = la;
-                preview.invalidate();
-            }
-            ui.postDelayed(this, 500);
+            updateConnPill();
+            ui.postDelayed(this, 1000);
         }
     };
 
@@ -774,16 +756,26 @@ public class MainActivity extends Activity {
                 setStatus("已切换 v5 风格：" + pr[0]);
             }), 1f);
         }
+        addRow(v5Bar, chipBtn("昼/夜", () -> {
+            ClusterSceneState sc = Cpv5Transport.get().getScene();
+            boolean nextNight = !sc.effectiveNight();
+            sc.forceTheme = true;
+            sc.forcedNight = nextNight;
+            Cpv5Transport.get().markDirty();
+            preview.invalidate();
+            setStatus(nextNight ? "已切换 v5 夜景配色" : "已切换 v5 昼景配色");
+        }), 0.8f);
         addRow(v5Bar, chipBtn("✏ 调布局", () -> {
             boolean next = !preview.isV5EditMode();
             preview.setV5EditMode(next);
             setStatus(next ? "已进入 v5 拖拽编辑模式：点选控件拖动位置，拖橙点缩放" : "已退出编辑模式并保存布局");
         }), 1f);
-        addRow(v5Bar, chipBtn("切原厂", () -> {
+        addRow(v5Bar, chipBtn("原厂/v5", () -> {
             boolean next = !Cpv5Transport.get().isDisplayEnabled();
             Cpv5Transport.get().setDisplayEnabled(next);
+            updateConnPill();
             setStatus(next ? "已开启 v5.0 硬件解码仪表显示" : "已一键切回原厂仪表显示");
-        }), 0.9f);
+        }), 0.95f);
         addGap(left, v5Bar, 4);
 
         left.addView(hint("v5.0 全渲染硬解引擎：4 套旗舰风格一键切换；点「✏ 调布局」自由拖放 12 个控件；换壁纸/车模秒生效无需重刷；断链 3 秒或方向盘连按 3 次自动秒回原厂。"));
@@ -1855,15 +1847,20 @@ public class MainActivity extends Activity {
 
     private void updateConnPill() {
         if (tvConnPill == null) return;
-        ReverseChannel rev = ReverseChannel.get();
-        boolean revOk = rev.isActive();
-        boolean tcpOk = sender != null && sender.isConnected();
-        boolean connected = revOk || tcpOk;
-        String fw = revOk ? (" · " + rev.firmwareVersionLabel()) : "";
-        tvConnPill.setText(connected ? ("● 已连接仪表" + fw) : "● 等待仪表连入");
-        tvConnPill.setTextColor(connected ? 0xFF6FF0A0 : 0xFFFFC069);
-        tvConnPill.setBackground(rr(connected ? 0xFF102B22 : 0xFF2B2111, 12,
-                connected ? 0xFF2B7A58 : 0xFF7A5622, 1));
+        Cpv5Transport v5 = Cpv5Transport.get();
+        boolean fullOk = v5.isCtrlConnected() && v5.isVidConnected();
+        boolean halfOk = v5.isCtrlConnected() || v5.isVidConnected();
+        tvConnPill.setText("● " + v5.statusSummary());
+        if (fullOk && v5.isDisplayEnabled()) {
+            tvConnPill.setTextColor(0xFF6FF0A0);
+            tvConnPill.setBackground(rr(0xFF102B22, 12, 0xFF2B7A58, 1));
+        } else if (halfOk) {
+            tvConnPill.setTextColor(0xFF7DD3FC);
+            tvConnPill.setBackground(rr(0xFF0E2238, 12, 0xFF2B6CB0, 1));
+        } else {
+            tvConnPill.setTextColor(0xFFFFC069);
+            tvConnPill.setBackground(rr(0xFF2B2111, 12, 0xFF7A5622, 1));
+        }
     }
 
     private void updateLeftChips() {
