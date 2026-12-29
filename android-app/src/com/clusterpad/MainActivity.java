@@ -381,8 +381,7 @@ public class MainActivity extends Activity {
         activeInstance = this;
         ThemeState.migrateThemeMode(this);
         bindSender();
-        ReverseChannel.get().ensureStarted(this);
-        ReverseChannel.get().setListener(revListener);
+        Cpv5Transport.get().start(this);
         updateConnPill();
         try {
             preview.setStyle(UiStyle.lyricFont(this), UiStyle.navFont(this), UiStyle.lyricLines(this));
@@ -412,6 +411,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        Cpv5Transport.get().setFrameListener(null);
         if (activeInstance == this) activeInstance = null;
         super.onDestroy();
     }
@@ -1416,6 +1416,7 @@ public class MainActivity extends Activity {
                 FirmwarePacker.packV5FromAssets(MainActivity.this, outZip);
                 SafetyGuard.Report rep = SafetyGuard.inspect(MainActivity.this, outZip, "v5", confirmed, false);
                 runOnUiThread(() -> {
+                    expectedMode = "v5";
                     lastZip = outZip;
                     lastReport = rep;
                     renderGateSummary(rep);

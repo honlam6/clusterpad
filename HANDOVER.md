@@ -16,7 +16,7 @@
 |---|---|
 | 分支与版本 | `feat/host-rendered-cluster`：**v5.0**（`versionCode=51`，`versionName="5.0"`，内置 `BUNDLED_FW_VERSION="5.0"`；`main` 仍为 v4.9 / v4.3） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD 视频层**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
-| 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`，`.text` 仅 `3784 B`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址（`analysis/verify_e260s_v5_symbols.py`）；`mfc_jpegdec` (`0x200C627C`) + `ark_lcd_*` (`0x200633BC..0x20063A20`) + `vbuf` (`0x200716CC..0x2007180C`)；3 秒看门狗自动还原原厂、方向盘连按三下切原厂、FOTA 升级时自动停播退回原厂 |
+| 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`，`.text` 仅 `3724 B`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址（`analysis/verify_e260s_v5_symbols.py`）；`mfc_jpegdec` (`0x200C627C`) + `ark_lcd_*` (`0x200633BC..0x20063A20`) + `vbuf` (`0x200716CC..0x2007180C`)；3 秒看门狗自动还原原厂、方向盘连按三下切原厂、FOTA 升级时自动停播退回原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `176 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 自适应最高 30 fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
 | 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 昼/夜双配色 + **12 个独立可调控件**（车机触控拖拽/缩放 + 手机网页控台 `/api/v5/*`）+ **车模/壁纸免重刷实时热换**（`CarModelAssetLoader` + `invalidateAssets()`） |
 | 保留能力 | 完整保留 `main` 全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |
@@ -24,9 +24,9 @@
 
 ### 关键构建产物 SHA-256（v5.0 分支基准）
 
-- v5.0 硬解引擎固件 `firmware/update_v5.bin`（及 `android-app/assets/base_v5_update.bin`）：`54c0e87cd495d90e6359d274c93ce75f068d264ed1a10a72d950dd761c06734c`（`20551616 B`，代码段 `fw[0x40:roma_off]` SHA-256 = `90133b7c97cb1ffbc712ecf4c67fe2a19d6d0bd2e71a2d73c6a0e7c1129fe84e`，`.text` `3784 B`，`suspect branches: 0`）
-- v5.0 刷机包 `firmware/cluster_ICsystem_v5.zip`：`1903ef458be82c94b11aa4b09e6f99a26dfa07904883280e3b0bc263f40bdf29`（`11 MB`）
-- 签名安装包 `android-app/ClusterPad.apk`（v5.0 / code 51，APK v3 签名）：`5742463421fb60515250f98cead3a973131279889823eaeec86fa3bdc46ccfef`（`39 MB`）
+- v5.0 硬解引擎固件 `firmware/update_v5.bin`（及 `android-app/assets/base_v5_update.bin`）：`ecfbfc3b4c5b076f6fb71d5e2ddf490bd0c5aa32da4083b0fba0d30e9bf9c6f4`（`20551616 B`，代码段 `fw[0x40:roma_off]` SHA-256 = `cf2cde9d825576b5987a27ab06faa454438559ec7e48b7a240a1f6f6014286b8`，`.text` `3724 B`，`suspect branches: 0`）
+- v5.0 刷机包 `firmware/cluster_ICsystem_v5.zip`：`775721b579f2ed47ab314fd127238317f2e76efa77c950b7c1cc21f2a7546e81`（`11 MB`）
+- 签名安装包 `android-app/ClusterPad.apk`（v5.0 / code 51，APK v3 签名）：`e1f6bbd0f68557e3cdbbcba43d1d84c81572a667176e4d2f8ffd53c18af27b44`（`39 MB`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 - （`main` 历史基准 v4.3 固件 `firmware/update_final.bin`：`841fde6a68b40b6f22451ba63d3b3cbc415558577c9758fb694149fa468029d3`）
 
@@ -49,7 +49,7 @@
   - `ClusterPreviewView.java` 支持 1:1 实时帧预览与触控拖拽/缩放；`LanLogServer.java` 新增 `/api/v5/preview.jpg`、`/api/v5/layout`、`/api/v5/preset`，并在上传壁纸/车模/图标/套装后自动 `Cpv5Transport.get().invalidateAssets()` 热生效。
   - `FirmwarePacker.packV5FromAssets` + `SafetyGuard` v5 校验分支 + `MainActivity` Tab ③ `🚀 打包并体检 v5.0 硬解引擎固件`（保留全部硬门禁与免责弹窗）。
 - **验证状态**：
-  - C ASan/UBSan 6/6 PASS；C TSan 6/6 PASS；`/usr/bin/python3 analysis/verify_stub.py --v5` → `v5 code bytes: 3784, suspect branches: 0`；
+  - C ASan/UBSan 6/6 PASS；C TSan 6/6 PASS；`/usr/bin/python3 analysis/verify_stub.py --v5` → `v5 code bytes: 3724, suspect branches: 0`；
   - `bash android-app/tests/run_tests.sh` 全部通过（纯模块 + 安全与协议 JVM 测试）；
   - `cd android-app && bash build_apk.sh` 构建通过并完成 APK v3 签名。
 - **实车验证清单（待上车首测）**：

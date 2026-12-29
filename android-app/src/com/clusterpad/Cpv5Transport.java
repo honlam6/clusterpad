@@ -55,6 +55,7 @@ public final class Cpv5Transport {
     private volatile Socket ctrlSock, vidSock;
     private volatile OutputStream ctrlOut, vidOut;
     private volatile Bitmap frameBitmap;
+    private Bitmap backBitmap;
     private volatile byte[] lastJpeg = new byte[0];
     private volatile FrameListener listener;
 
@@ -84,6 +85,9 @@ public final class Cpv5Transport {
         if (!running.compareAndSet(false, true)) return;
         if (frameBitmap == null || frameBitmap.isRecycled()) {
             frameBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
+        }
+        if (backBitmap == null || backBitmap.isRecycled()) {
+            backBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
         }
         ctrlThread = new Thread(this::ctrlAcceptLoop, "CPV5-Ctrl");
         vidThread = new Thread(this::vidAcceptLoop, "CPV5-Vid");
@@ -166,28 +170,37 @@ public final class Cpv5Transport {
     }
 
     private void ctrlAcceptLoop() {
-        try {
-            ServerSocket ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(Cpv5Protocol.CTRL_PORT));
-            ctrlServer = ss;
-            while (running.get()) {
-                Socket s = ss.accept();
-                s.setTcpNoDelay(true);
-                s.setSoTimeout(5000);
-                ctrlSock = s;
-                ctrlOut = s.getOutputStream();
-                ctrlConnected = true;
-                legacyV4Detected = false;
-                AppLog.log(appCtx, "CPV5", "Cluster connected on TCP 10004 from " + s.getRemoteSocketAddress());
-                sendDisplayCtrlAsync(displayEnabled);
-                handleCtrlClient(s);
-                ctrlConnected = false;
-                ctrlOut = null;
-                closeQuiet(s);
+        while (running.get()) {
+            ServerSocket ss = null;
+            try {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(Cpv5Protocol.CTRL_PORT));
+                ctrlServer = ss;
+                while (running.get()) {
+                    Socket s = ss.accept();
+                    s.setTcpNoDelay(true);
+                    s.setSoTimeout(5000);
+                    ctrlSock = s;
+                    ctrlOut = s.getOutputStream();
+                    ctrlConnected = true;
+                    legacyV4Detected = false;
+                    AppLog.log(appCtx, "CPV5", "Cluster connected on TCP 10004 from " + s.getRemoteSocketAddress());
+                    sendDisplayCtrlAsync(displayEnabled);
+                    handleCtrlClient(s);
+                    ctrlConnected = false;
+                    ctrlOut = null;
+                    closeQuiet(s);
+                }
+            } catch (Throwable t) {
+                if (running.get()) {
+                    AppLog.log(appCtx, "CPV5", "Ctrl server retry in 1.5s: " + t.getMessage());
+                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                }
+            } finally {
+                closeQuiet(ss);
+                if (ctrlServer == ss) ctrlServer = null;
             }
-        } catch (Throwable t) {
-            if (running.get()) AppLog.log(appCtx, "CPV5", "Ctrl server stopped: " + t.getMessage());
         }
     }
 
@@ -327,7 +340,7 @@ public final class Cpv5Transport {
                 dirty = false;
                 syncAppSourcesIntoScene();
 
-                Bitmap bm = frameBitmap;
+                Bitmap bm = backBitmap;
                 if (bm == null || bm.isRecycled()) {
                     Thread.sleep(50);
                     continue;
@@ -336,6 +349,10 @@ public final class Cpv5Transport {
                 synchronized (scene) {
                     engine.render(canvas, scene, layout);
                 }
+                // Publish completed frame to UI thread atomically, keeping previous front buffer as next back buffer
+                Bitmap prevFront = frameBitmap;
+                frameBitmap = bm;
+                backBitmap = prevFront;
 
                 FrameListener fl = listener;
                 if (fl != null) fl.onFrameRendered();

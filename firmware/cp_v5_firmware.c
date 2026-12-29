@@ -339,7 +339,7 @@ int cp5_handle_ctrl_frame(uint8_t msg_type, const uint8_t *payload, uint32_t len
         if (!payload || len < 1U) return -1;
         if (payload[0] == 0U) {
             g_cp5.display_allowed = 0U;
-            cp5_restore_oem_layer();
+            /* LCD/vbuf teardown is owned exclusively by cp5_vid_task via cp5_watchdog_tick() */
         } else {
             g_cp5.display_allowed = 1U;
             g_cp5.user_oem_override = 0U;
@@ -367,9 +367,8 @@ int cp5_handle_video_frame(const uint8_t *jpg, uint32_t len) {
         if (!g_cp5.mfc_handle) { g_cp5.err_frames++; return -4; }
     }
 
-    if (HW_VBUF_LOCK(100U) != 0) { g_cp5.err_frames++; return -5; }
+    /* FN_VBUF_GET_FREE / SET_DISP / RELEASE acquire and release the internal vbuf mutex themselves */
     uint32_t out_addr = HW_VBUF_GET_FREE();
-    HW_VBUF_UNLOCK();
     if (out_addr == 0U) { g_cp5.err_frames++; return -6; }
 
     uintptr_t jpg_va = (uintptr_t)jpg;
@@ -505,7 +504,7 @@ static void cp5_ctrl_task(void *param) {
         g_cp5.tel_sent_once = 0U;
         for (;;) {
             if (HW_UPG_STATE() != 0U) {
-                cp5_restore_oem_layer();
+                g_cp5.display_allowed = 0U;
                 ((fn_vtask_delay_t)FN_VTASK_DELAY)(500U);
                 continue;
             }
