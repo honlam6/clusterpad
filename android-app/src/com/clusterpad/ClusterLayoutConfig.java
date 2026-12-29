@@ -7,13 +7,22 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Pure-Java 12-widget layout configuration with 2 original built-in modern presets
- * ("Starlight Minimal" and "Aero Dual-Arc"), zero-dependency JSON serialization,
- * hit-testing, and strict bounds clamping.
+ * Pure-Java 12-widget layout configuration with 4 distinct flagship modern cockpit presets:
+ *  1. horizon_pro   (星际视界 — Borderless 3D EV wide-stage, NIO/SU7/Li Auto inspired)
+ *  2. taycan_chrono (泰坎双环 — Precision 60-tick twin optical dials, Taycan inspired)
+ *  3. aurora_wing   (极光翼境 — Symmetric luminous aerodynamic wings + center hero speed)
+ *  4. vinyl_stage   (黑胶剧场 — Immersive vinyl record & cinema lyric stage)
+ * All 12 widgets remain individually movable, resizable, scalable, and toggleable.
  */
 public final class ClusterLayoutConfig {
-    public static final String PRESET_STARLIGHT_MINIMAL = "starlight_minimal";
-    public static final String PRESET_AERO_DUAL_ARC     = "aero_dual_arc";
+    public static final String PRESET_HORIZON_PRO       = "horizon_pro";
+    public static final String PRESET_TAYCAN_CHRONO     = "taycan_chrono";
+    public static final String PRESET_AURORA_WING       = "aurora_wing";
+    public static final String PRESET_VINYL_STAGE       = "vinyl_stage";
+
+    // Backward-compatible aliases
+    public static final String PRESET_STARLIGHT_MINIMAL = PRESET_HORIZON_PRO;
+    public static final String PRESET_AERO_DUAL_ARC     = PRESET_TAYCAN_CHRONO;
 
     private String presetId;
     private final EnumMap<ClusterWidgetId, WidgetRect> rects = new EnumMap<>(ClusterWidgetId.class);
@@ -22,17 +31,12 @@ public final class ClusterLayoutConfig {
         this.presetId = presetId;
     }
 
-    public String getPresetId() {
-        return presetId;
-    }
+    public String getPresetId() { return presetId; }
+    public boolean isDualArc() { return PRESET_TAYCAN_CHRONO.equals(presetId); }
+    public boolean isAuroraWing() { return PRESET_AURORA_WING.equals(presetId); }
+    public boolean isVinylStage() { return PRESET_VINYL_STAGE.equals(presetId); }
 
-    public boolean isDualArc() {
-        return PRESET_AERO_DUAL_ARC.equals(presetId);
-    }
-
-    public synchronized WidgetRect get(ClusterWidgetId id) {
-        return rects.get(id);
-    }
+    public synchronized WidgetRect get(ClusterWidgetId id) { return rects.get(id); }
 
     public synchronized void set(ClusterWidgetId id, WidgetRect r) {
         if (id == null || r == null) return;
@@ -45,7 +49,6 @@ public final class ClusterLayoutConfig {
         return c;
     }
 
-    /** Returns the topmost visible foreground widget containing (px, py), or null. */
     public synchronized ClusterWidgetId hitTest(int px, int py) {
         ClusterWidgetId[] ids = ClusterWidgetId.values();
         for (int i = ids.length - 1; i >= 0; i--) {
@@ -58,57 +61,111 @@ public final class ClusterLayoutConfig {
     }
 
     public static ClusterLayoutConfig forPreset(String presetId) {
-        if (PRESET_AERO_DUAL_ARC.equals(presetId)) {
-            return buildAeroDualArc();
+        if (PRESET_TAYCAN_CHRONO.equals(presetId) || "aero_dual_arc".equals(presetId)) {
+            return buildTaycanChrono();
         }
-        return buildStarlightMinimal();
+        if (PRESET_AURORA_WING.equals(presetId)) {
+            return buildAuroraWing();
+        }
+        if (PRESET_VINYL_STAGE.equals(presetId)) {
+            return buildVinylStage();
+        }
+        return buildHorizonPro();
     }
 
-    /** Preset 1: Starlight Minimal — balanced 3-column modern EV digital cockpit (0 overlaps). */
-    private static ClusterLayoutConfig buildStarlightMinimal() {
-        ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_STARLIGHT_MINIMAL);
+    /** Preset 1: Horizon Pro — Open borderless 3D EV horizon cockpit (0 overlaps). */
+    private static ClusterLayoutConfig buildHorizonPro() {
+        ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_HORIZON_PRO);
         c.set(ClusterWidgetId.BG_PIP_LAYER,   new WidgetRect(0, 0, 1280, 480));
-        c.set(ClusterWidgetId.TELLTALE_BAR,   new WidgetRect(24, 10, 996, 38));
-        c.set(ClusterWidgetId.STATUS_BAR,     new WidgetRect(1036, 10, 220, 38));
+        c.set(ClusterWidgetId.TELLTALE_BAR,   new WidgetRect(28, 12, 980, 36));
+        c.set(ClusterWidgetId.STATUS_BAR,     new WidgetRect(1024, 12, 228, 36));
 
-        // Left wing (x=24..352)
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(24, 62, 328, 196));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(24, 274, 328, 188));
+        // Left: Borderless sculptural Speed + Power ribbon + Battery/Range
+        c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(28, 66, 336, 174));
+        c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(28, 254, 336, 86));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 354, 336, 108));
 
-        // Center stage (x=372..908)
-        c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(372, 62, 276, 42));
-        c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(664, 62, 244, 42));
-        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(372, 116, 536, 112));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(372, 240, 536, 222));
+        // Center: Open 3D road & hero car stage + floating gear/traffic + sleek nav
+        c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(388, 66, 260, 40));
+        c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(664, 66, 228, 40));
+        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(388, 118, 504, 106));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(388, 236, 504, 226));
 
-        // Right wing (x=928..1256)
-        c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(928, 62, 328, 176));
-        c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(928, 252, 328, 86));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(928, 352, 328, 110));
+        // Right: Floating atmospheric lyrics + Trip/TPMS
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(916, 66, 336, 194));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(916, 274, 336, 188));
         return c;
     }
 
-    /** Preset 2: Aero Dual-Arc — symmetric twin performance arc dials + center stage (0 overlaps). */
-    private static ClusterLayoutConfig buildAeroDualArc() {
-        ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_AERO_DUAL_ARC);
+    /** Preset 2: Taycan Chrono — Precision twin 60-tick optical dials + center stage (0 overlaps). */
+    private static ClusterLayoutConfig buildTaycanChrono() {
+        ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_TAYCAN_CHRONO);
         c.set(ClusterWidgetId.BG_PIP_LAYER,   new WidgetRect(0, 0, 1280, 480));
-        c.set(ClusterWidgetId.TELLTALE_BAR,   new WidgetRect(24, 10, 996, 36));
-        c.set(ClusterWidgetId.STATUS_BAR,     new WidgetRect(1036, 10, 220, 36));
+        c.set(ClusterWidgetId.TELLTALE_BAR,   new WidgetRect(28, 10, 980, 34));
+        c.set(ClusterWidgetId.STATUS_BAR,     new WidgetRect(1024, 10, 228, 34));
 
-        // Left dial pod (x=24..376)
-        c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(24, 60, 352, 276));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(24, 348, 352, 114));
+        // Left Precision Power/Regen Chrono Dial
+        c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(20, 56, 368, 310));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 374, 352, 92));
 
-        // Center stage (x=396..884)
-        c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(396, 60, 248, 40));
-        c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(656, 60, 228, 40));
-        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(396, 110, 488, 104));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(396, 224, 488, 144));
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(396, 378, 488, 84));
+        // Center Stage
+        c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(408, 56, 244, 38));
+        c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(664, 56, 208, 38));
+        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(408, 104, 464, 98));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(408, 212, 464, 156));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(408, 378, 464, 88));
 
-        // Right dial pod (x=904..1256)
-        c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(904, 60, 352, 276));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(904, 348, 352, 114));
+        // Right Precision Speed Chrono Dial
+        c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(892, 56, 368, 310));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(900, 374, 352, 92));
+        return c;
+    }
+
+    /** Preset 3: Aurora Wing — Symmetric aerodynamic light-wings + center hero speed (0 overlaps). */
+    private static ClusterLayoutConfig buildAuroraWing() {
+        ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_AURORA_WING);
+        c.set(ClusterWidgetId.BG_PIP_LAYER,   new WidgetRect(0, 0, 1280, 480));
+        c.set(ClusterWidgetId.TELLTALE_BAR,   new WidgetRect(28, 10, 980, 34));
+        c.set(ClusterWidgetId.STATUS_BAR,     new WidgetRect(1024, 10, 228, 34));
+
+        // Left Wing: Power + Battery + Trip
+        c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(24, 58, 356, 178));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(24, 248, 356, 100));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(24, 360, 356, 104));
+
+        // Center Hero: Giant Centered Speed + Gear/Traffic + Hero Car
+        c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(404, 54, 472, 160));
+        c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(404, 224, 244, 38));
+        c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(660, 224, 216, 38));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(404, 272, 472, 192));
+
+        // Right Wing: Nav + Media
+        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(900, 58, 356, 184));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(900, 256, 356, 208));
+        return c;
+    }
+
+    /** Preset 4: Vinyl Stage — Immersive vinyl record + cinema lyrics + right telemetry column (0 overlaps). */
+    private static ClusterLayoutConfig buildVinylStage() {
+        ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_VINYL_STAGE);
+        c.set(ClusterWidgetId.BG_PIP_LAYER,   new WidgetRect(0, 0, 1280, 480));
+        c.set(ClusterWidgetId.TELLTALE_BAR,   new WidgetRect(28, 10, 980, 34));
+        c.set(ClusterWidgetId.STATUS_BAR,     new WidgetRect(1024, 10, 228, 34));
+
+        // Left Wide Vinyl & Cinema Lyric Stage
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(28, 60, 540, 290));
+        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(28, 362, 540, 102));
+
+        // Center Compact Car & Status
+        c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(588, 60, 288, 40));
+        c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(588, 112, 288, 40));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(588, 164, 288, 186));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(588, 362, 288, 102));
+
+        // Right Sculptural Speed + Power + Battery
+        c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(896, 60, 356, 184));
+        c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(896, 256, 356, 94));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(896, 362, 356, 102));
         return c;
     }
 
@@ -138,9 +195,9 @@ public final class ClusterLayoutConfig {
     private static final Pattern P_WIDGET = Pattern.compile("\"([a-z_]+)\"\\s*:\\s*\\{([^}]*)\\}");
 
     public static ClusterLayoutConfig fromJson(String json) {
-        if (json == null || json.trim().isEmpty()) return forPreset(PRESET_STARLIGHT_MINIMAL);
+        if (json == null || json.trim().isEmpty()) return forPreset(PRESET_HORIZON_PRO);
         try {
-            String preset = PRESET_STARLIGHT_MINIMAL;
+            String preset = PRESET_HORIZON_PRO;
             Matcher mp = P_PRESET.matcher(json);
             if (mp.find()) preset = mp.group(1);
             ClusterLayoutConfig cfg = forPreset(preset);
@@ -161,7 +218,7 @@ public final class ClusterLayoutConfig {
             }
             return cfg;
         } catch (Throwable ignored) {
-            return forPreset(PRESET_STARLIGHT_MINIMAL);
+            return forPreset(PRESET_HORIZON_PRO);
         }
     }
 

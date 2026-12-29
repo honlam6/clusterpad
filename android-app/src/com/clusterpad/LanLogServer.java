@@ -299,7 +299,9 @@ public final class LanLogServer {
                 float zoom = parseFloatParam(queryParam(query, "zoom"), 1.0f);
                 if (contentLen <= 0) { sendJson(out, "400 Bad Request", jsonErr("空文件")); return; }
                 byte[] raw = readExact(in, contentLen);
-                sendJson(out, "200 OK", handleWallpaperUpload(appCtx, slot, cx, cy, zoom, raw));
+                String res = handleWallpaperUpload(appCtx, slot, cx, cy, zoom, raw);
+                Cpv5Transport.get().invalidateAssets();
+                sendJson(out, "200 OK", res);
                 return;
             }
             if ("/api/upload/icon".equals(path) && "POST".equalsIgnoreCase(method)) {
@@ -309,13 +311,17 @@ public final class LanLogServer {
                 }
                 if (contentLen <= 0) { sendJson(out, "400 Bad Request", jsonErr("空文件")); return; }
                 byte[] raw = readExact(in, contentLen);
-                sendJson(out, "200 OK", handleIconUpload(appCtx, slot, raw));
+                String res = handleIconUpload(appCtx, slot, raw);
+                Cpv5Transport.get().invalidateAssets();
+                sendJson(out, "200 OK", res);
                 return;
             }
             if ("/api/upload/nomcar".equals(path) && "POST".equalsIgnoreCase(method)) {
                 if (contentLen <= 0) { sendJson(out, "400 Bad Request", jsonErr("空文件")); return; }
                 byte[] raw = readExact(in, contentLen);
-                sendJson(out, "200 OK", handleNomCarUpload(appCtx, raw));
+                String res = handleNomCarUpload(appCtx, raw);
+                Cpv5Transport.get().invalidateAssets();
+                sendJson(out, "200 OK", res);
                 return;
             }
             if ("/api/asset".equals(path)) {
@@ -329,7 +335,9 @@ public final class LanLogServer {
             if ("/api/pack/import".equals(path) && "POST".equalsIgnoreCase(method)) {
                 if (contentLen <= 0) { sendJson(out, "400 Bad Request", jsonErr("空套装文件")); return; }
                 byte[] raw = readExact(in, contentLen);
-                sendJson(out, "200 OK", handlePackImport(appCtx, raw));
+                String res = handlePackImport(appCtx, raw);
+                Cpv5Transport.get().invalidateAssets();
+                sendJson(out, "200 OK", res);
                 return;
             }
             if ("/api/clear".equals(path) && "POST".equalsIgnoreCase(method)) {
@@ -387,6 +395,36 @@ public final class LanLogServer {
                 ok.put("ok", true);
                 ok.put("report", report);
                 sendJson(out, "200 OK", ok.toString());
+                return;
+            }
+            if ("/api/v5/preview.jpg".equals(path)) {
+                byte[] jpg = Cpv5Transport.get().getLastJpeg();
+                if (jpg == null || jpg.length == 0) {
+                    sendText(out, "503 Service Unavailable", "text/plain; charset=utf-8", "v5 renderer warming up", null);
+                    return;
+                }
+                sendBytes(out, "200 OK", "image/jpeg", jpg, null);
+                return;
+            }
+            if ("/api/v5/layout".equals(path)) {
+                if ("POST".equalsIgnoreCase(method)) {
+                    byte[] rawBody = contentLen > 0 ? readExact(in, contentLen) : new byte[0];
+                    String bodyStr = new String(rawBody, StandardCharsets.UTF_8);
+                    ClusterLayoutConfig cfg = ClusterLayoutConfig.fromJson(bodyStr);
+                    Cpv5Transport.get().setLayout(cfg);
+                    sendJson(out, "200 OK", "{\"ok\":true,\"layout\":" + cfg.toJson() + "}");
+                } else {
+                    sendJson(out, "200 OK", Cpv5Transport.get().getLayout().toJson());
+                }
+                return;
+            }
+            if ("/api/v5/preset".equals(path) && "POST".equalsIgnoreCase(method)) {
+                byte[] rawBody = contentLen > 0 ? readExact(in, contentLen) : new byte[0];
+                JSONObject req = new JSONObject(new String(rawBody, StandardCharsets.UTF_8));
+                if (req.has("preset")) Cpv5Transport.get().setPreset(req.optString("preset"));
+                if (req.has("display")) Cpv5Transport.get().setDisplayEnabled(req.optBoolean("display", true));
+                if (req.optBoolean("cycleInfo", false)) Cpv5Transport.get().cycleInfoCardPage();
+                sendJson(out, "200 OK", "{\"ok\":true,\"layout\":" + Cpv5Transport.get().getLayout().toJson() + "}");
                 return;
             }
             if ("/download".equals(path)) {

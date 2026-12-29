@@ -744,13 +744,51 @@ public class MainActivity extends Activity {
                 setStatus("已调整画中画：" + w + "×" + h + " @(" + x + "," + y + ")");
             }
         });
+        preview.setV5EditListener(new ClusterPreviewView.V5EditListener() {
+            @Override public void onV5WidgetSelected(ClusterWidgetId id) {
+                setStatus(id != null ? ("v5 已选中「" + id.label + "」，拖动移动 / 右下橙点缩放") : "v5 编辑模式：点选任意控件调整");
+            }
+            @Override public void onV5LayoutChanged(ClusterLayoutConfig cfg) {
+                preview.invalidate();
+            }
+        });
+        Cpv5Transport.get().setFrameListener(() -> runOnUiThread(() -> {
+            if (preview != null) preview.invalidate();
+        }));
         LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(-1, 0, 1f);
         pvLp.setMargins(0, 0, 0, dp(6));
         left.addView(preview, pvLp);
 
-        left.addView(hint("提示：拖动日期/导航/歌词调位置；画中画可拖框体移动、右下角 ↘ 调大小。v3.9+ 上传壁纸支持实时热推（重连自动补推）；图标/车模需刷写生效。"));
+        // v5.0 Quick Style & WYSIWYG Edit Strip (4 flagship styles + edit + OEM toggle)
+        LinearLayout v5Bar = row();
+        String[][] v5Presets = {
+                {"星际视界", ClusterLayoutConfig.PRESET_HORIZON_PRO},
+                {"泰坎双环", ClusterLayoutConfig.PRESET_TAYCAN_CHRONO},
+                {"极光翼境", ClusterLayoutConfig.PRESET_AURORA_WING},
+                {"黑胶剧场", ClusterLayoutConfig.PRESET_VINYL_STAGE}
+        };
+        for (final String[] pr : v5Presets) {
+            addRow(v5Bar, chipBtn(pr[0], () -> {
+                Cpv5Transport.get().setPreset(pr[1]);
+                preview.invalidate();
+                setStatus("已切换 v5 风格：" + pr[0]);
+            }), 1f);
+        }
+        addRow(v5Bar, chipBtn("✏ 调布局", () -> {
+            boolean next = !preview.isV5EditMode();
+            preview.setV5EditMode(next);
+            setStatus(next ? "已进入 v5 拖拽编辑模式：点选控件拖动位置，拖橙点缩放" : "已退出编辑模式并保存布局");
+        }), 1f);
+        addRow(v5Bar, chipBtn("切原厂", () -> {
+            boolean next = !Cpv5Transport.get().isDisplayEnabled();
+            Cpv5Transport.get().setDisplayEnabled(next);
+            setStatus(next ? "已开启 v5.0 硬件解码仪表显示" : "已一键切回原厂仪表显示");
+        }), 0.9f);
+        addGap(left, v5Bar, 4);
 
-        tvStatusBar = tv("就绪 · 实时联动已在后台运行", 12, 0xFF93AAC7, false);
+        left.addView(hint("v5.0 全渲染硬解引擎：4 套旗舰风格一键切换；点「✏ 调布局」自由拖放 12 个控件；换壁纸/车模秒生效无需重刷；断链 3 秒或方向盘连按 3 次自动秒回原厂。"));
+
+        tvStatusBar = tv("就绪 · CPV5 实时渲染引擎已在后台运行", 12, 0xFF93AAC7, false);
         tvStatusBar.setSingleLine(true);
         tvStatusBar.setPadding(dp(8), dp(5), dp(8), dp(5));
         tvStatusBar.setBackground(rr(0xFF080F1B, 8, 0xFF17263A, 1));
@@ -1369,6 +1407,28 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- Tab 2: 刷写仪表（重做版） ----------------
+    private void packV5AndVerify() {
+        setStatus("正在打包 v5.0 硬解显示引擎固件并执行 SafetyGuard 体检…");
+        final boolean confirmed = confirmReady && cbConfirm != null && cbConfirm.isChecked();
+        new Thread(() -> {
+            try {
+                File outZip = new File(getFilesDir(), "cluster_ICsystem_v5.zip");
+                FirmwarePacker.packV5FromAssets(MainActivity.this, outZip);
+                SafetyGuard.Report rep = SafetyGuard.inspect(MainActivity.this, outZip, "v5", confirmed, false);
+                runOnUiThread(() -> {
+                    lastZip = outZip;
+                    lastReport = rep;
+                    renderGateSummary(rep);
+                    if (btnFlash != null) btnFlash.setEnabled(rep.ok);
+                    if (btnForceFlash != null) btnForceFlash.setVisibility(rep.canForceOverride ? View.VISIBLE : View.GONE);
+                    setStatus(rep.ok ? "v5.0 固件体检通过！挂 P 档后可点击刷写" : "v5.0 固件体检未通过，请查看详情");
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> setStatus("v5.0 打包失败: " + t.getMessage()));
+            }
+        }, "PackV5").start();
+    }
+
     private View buildFlashTab() {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
@@ -1400,11 +1460,12 @@ public class MainActivity extends Activity {
         heroTop.addView(pillStable);
         addGap(hero, heroTop, 6);
 
-        tvBaseMode = tv("当前底包：v" + AppConfig.BUNDLED_FW_VERSION + "（基于 v4.0 重编 · 含限速牌 / 大字粗体子页 / 峰值功率修正）",
+        tvBaseMode = tv("当前底包：v" + AppConfig.BUNDLED_FW_VERSION + " 硬解显示引擎（3.7KB 极简双钩 · 30fps 1280×480 硬件 JPEG + 全量警示灯透传）",
                 12, 0xFFBFD7F5, false);
-        addGap(hero, tvBaseMode, 4);
-        hero.addView(tv("① 选策略打包体检  →  ② 挂 P 档拉手刹确认  →  ③ 一键刷写并自动监控",
+        addGap(hero, tvBaseMode, 6);
+        hero.addView(tv("① 一键打包体检 v5.0  →  ② 挂 P 档拉手刹确认  →  ③ 一键刷写并自动监控（壁纸/车模今后秒生效无需重刷）",
                 11, 0xFF8CB0DA, false));
+        addGap(hero, makeBtn("🚀 打包并体检 v5.0 硬解引擎固件", true, false, this::packV5AndVerify), 0);
         addGap(l, hero, 8);
 
         // 2. Live 5-Step Progress Stepper + Progress Readout Card

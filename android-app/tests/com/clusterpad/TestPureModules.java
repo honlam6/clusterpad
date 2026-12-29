@@ -281,7 +281,12 @@ public class TestPureModules {
     }
 
     private static void testClusterLayoutConfig() {
-        String[] presets = { ClusterLayoutConfig.PRESET_STARLIGHT_MINIMAL, ClusterLayoutConfig.PRESET_AERO_DUAL_ARC };
+        String[] presets = {
+                ClusterLayoutConfig.PRESET_HORIZON_PRO,
+                ClusterLayoutConfig.PRESET_TAYCAN_CHRONO,
+                ClusterLayoutConfig.PRESET_AURORA_WING,
+                ClusterLayoutConfig.PRESET_VINYL_STAGE
+        };
         for (String p : presets) {
             ClusterLayoutConfig cfg = ClusterLayoutConfig.forPreset(p);
             check(cfg.getPresetId().equals(p), "preset id " + p);

@@ -486,4 +486,23 @@ public class FirmwarePacker {
             try { mcuapp.close(); } catch (Exception ignored) {}
         }
     }
+
+    /** Pack built-in v5.0 HW-JPEG display engine (base_v5_update.bin + mcuapp.bin) into a flashable zip. */
+    public static void packV5FromAssets(android.content.Context ctx, File zipFile) throws IOException {
+        File parent = zipFile.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        try (InputStream mcuapp = ctx.getAssets().open("mcuapp.bin");
+             InputStream upd = ctx.getAssets().open("base_v5_update.bin");
+             ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
+            byte[] buf = new byte[65536];
+            int n;
+            zos.putNextEntry(fixedEntry("mcuapp.bin"));
+            while ((n = mcuapp.read(buf)) > 0) zos.write(buf, 0, n);
+            zos.closeEntry();
+            zos.putNextEntry(fixedEntry("update.bin"));
+            while ((n = upd.read(buf)) > 0) zos.write(buf, 0, n);
+            zos.closeEntry();
+        }
+    }
 }
+

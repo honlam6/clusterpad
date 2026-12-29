@@ -153,7 +153,8 @@ def patch_firmware(blob, syms):
         zf.write(out_bin, "update.bin")
         zf.write(mcu_path, "mcuapp.bin")
 
-    code_sha = hashlib.sha256(fw[APP_OFF:BANI_OFF]).hexdigest()
+    roma_off = struct.unpack_from("<I", fw, 0x34)[0]
+    code_sha = hashlib.sha256(fw[0x40:roma_off]).hexdigest()
     bin_sha = hashlib.sha256(fw).hexdigest()
 
     # Append/update v5_* keys in android-app/assets/firmware_manifest.properties
