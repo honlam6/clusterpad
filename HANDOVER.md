@@ -17,7 +17,7 @@
 | App 版本 | **v4.7**（`versionCode=48`，`versionName="4.7"`，重做 5 步可视化刷写中心 + 深色座舱排版配色优化；保留统一导航卡/高德被动 AIDL/行程账本等全部 App 侧功能） |
 | 内置固件版本 | **v4.2**（`CP_FW_VER = 0x43500402U`，严格基于实测可刷 `v4.0` 主循环重编，补回全部新功能：`NavLimitSign.png` 限速牌、左翼大字/粗体子页、`Montserrat_Semi_Bold` 数字字体、伪粗体镜像、峰值功率修正 + 40B `sub 28` 遥测帧；未改动 `OEM_UPG_STATE_ADDR` / `OEM_UPG_WIN_PTR` 全局） |
 | 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `33040 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
-| 仓库地址与可见性 | `honlam6/e260s-clusterpad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
+| 仓库地址与可见性 | `honlam6/ClusterPad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
 ### 关键固件与 U 盘包 SHA-256（v4.2 基准）
@@ -233,7 +233,7 @@
 2. **悬浮桌面框选 + 局部高清 `MediaProjection`**：在 Tab ① 点 **「📐 去桌面框选」** → 回到 LingOS 分屏地图框选左侧地图 → 点 **「✓ 保存并投屏」**，实测 `MediaProjection` 捕获 `1280×720` 局部裁剪后的 `fps`、`enc+tx ms` 与清晰度。
 3. **高德离屏 & `psmap` 服务探测**：在先手动打开高德地图（使 `isMapRunning=1`）后再测 `高德离屏(后台)`；同时点一次 **「🧪 探测投屏」** 查看新增的 `com.sgmw.psmap` 服务列表，确认内置导航是否暴露离屏 Surface。
 4. **虚拟副屏结论**：已实测 `spm8666p2_64_mce` Android 9 上 `amDisplay=NO_DISPLAY_FLAG`（不支持 `am start --display` 投放第三方 Activity）。
-5. **仓库可见性**：`honlam6/e260s-clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
+5. **仓库可见性**：`honlam6/ClusterPad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
 6. **`cmd 112` 已确认**：实车返回 `p 26131554 8450555 E260SP600HA0140007`（已接入 `VehicleIdentity` 精确匹配）；`NavAccessibilityService` 曾显示 `已授权·待连接`（v4.1 已加入 watchdog 自动重绑 + 权限横幅修正）；`com.autonavi.amapauto` 广播被 ROM 拦截（Permission Denial uid=10042），v4.1 已恢复被动 `AmapJsonAidlBridge` 直连 `JsonProtocolService`；`com.sgmw.psmap` 的 `com.sgmw.navigation.NavigationAidlService` 存在且被 SystemUI/Launcher/Weather 绑定，但当前 `apks/psmap/classes.dex` 不含 `com.sgmw.navigation.*`，需完整 APK 核对接口。
 7. **外部参考 `xiaoling-assistant`（Gitee）**：已获取并分析 v0.85 APK 及 2023 星光（F510C ic_V2.77）/ 2024 星光 S（F510S V1.34）固件：其固件仅追加 2 个 Hook + 约 60–105KB 代码（Hook1 初始化创建 `qitune` 任务、Hook2 驾驶页控件更新），新增 160 个控件（5 行歌词×3 层阴影、大导航面板、102 个转向箭头、车道/限速牌/区间测速/三方向红绿灯/警示条、JPEG 卡片）与 102 张 NavArrow 等资源；**导航识别完全在 App 侧**（多源：AIDL/广播/无障碍/通知/QiNav），经 TCP 10004 `type=0x20 subtype=2` 下发解析结果，固件只渲染。不同车型（HWID/接口不同）不可直接移植其二进制，但可借鉴其解析与控件设计。
 8. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。

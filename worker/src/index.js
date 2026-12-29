@@ -121,7 +121,7 @@ async function githubHeaders(env, accept) {
 }
 
 async function fetchLatestRelease(env) {
-  const repo = env.GITHUB_REPO || 'honlam6/e260s-clusterpad';
+  const repo = env.GITHUB_REPO || 'honlam6/ClusterPad';
   const resp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
     headers: await githubHeaders(env)
   });
@@ -174,7 +174,7 @@ async function handleDownload(env, url, path) {
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
     const asset = assets.find(a => a.name === name);
     if (!asset) return new Response('asset not found', { status: 404 });
-    const repo = env.GITHUB_REPO || 'honlam6/e260s-clusterpad';
+    const repo = env.GITHUB_REPO || 'honlam6/ClusterPad';
     const resp = await fetch(`https://api.github.com/repos/${repo}/releases/assets/${asset.id}`, {
       headers: await githubHeaders(env, 'application/octet-stream'),
       redirect: 'follow'

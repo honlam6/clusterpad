@@ -16,7 +16,7 @@ public final class AppConfig {
     public static final String BUNDLED_FW_VERSION = "4.2";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
-    public static final String DEFAULT_GITHUB_REPO = "honlam6/e260s-clusterpad";
+    public static final String DEFAULT_GITHUB_REPO = "honlam6/ClusterPad";
     public static final String DEFAULT_MIRRORS = "https://ghfast.top/,https://gh-proxy.com/";
     // Optional anonymous usage counter endpoint (GET ?id=<random uuid>&v=<ver>&c=<code>).
     // Empty = disabled (nothing is sent).
@@ -71,9 +71,7 @@ public final class AppConfig {
     }
 
     public static String githubRepo(Context ctx) {
-        String raw = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_UPDATE_REPO, DEFAULT_GITHUB_REPO);
-        return normalizeRepo(raw);
+        return DEFAULT_GITHUB_REPO;
     }
 
     public static String normalizeRepo(String raw) {

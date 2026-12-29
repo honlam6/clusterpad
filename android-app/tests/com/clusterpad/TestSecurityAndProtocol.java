@@ -605,7 +605,7 @@ public class TestSecurityAndProtocol {
 
         // AppConfig & AssetOptions
         check("owner/repo".equals(AppConfig.normalizeRepo("https://github.com/owner/repo.git")), "normalizeRepo URL");
-        check("honlam6/e260s-clusterpad".equals(AppConfig.normalizeRepo("honlam6/e260s-clusterpad")), "normalizeRepo plain");
+        check("honlam6/ClusterPad".equals(AppConfig.normalizeRepo("honlam6/ClusterPad")), "normalizeRepo plain");
         List<String> mirrors = AppConfig.parseMirrors("https://ghfast.top/, , https://gh-proxy.com");
         check(mirrors.size() == 2, "parseMirrors trims empties");
         check(AssetOptions.SRC_BUILTIN.equals(AssetOptions.normalizeSource("bogus")), "normalizeSource fallback");

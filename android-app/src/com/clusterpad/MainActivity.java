@@ -1732,29 +1732,13 @@ public class MainActivity extends Activity {
         addRow(rFw2, chipBtn("导入原厂备份…", () -> pickAny(REQ_BACKUP)), 0.50f);
         addGap(box, rFw2, 12);
 
-        // 5. Auto-Update Repo & Mirrors (configurable for rename / public release)
-        box.addView(tv("自动更新源配置（仓库改名/公开后可改）", 14, 0xFF7FC1FF, true));
-        EditText etRepo = new EditText(this);
-        etRepo.setText(AppConfig.githubRepo(this));
-        etRepo.setHint("owner/repo");
-        styleInput(etRepo);
-        addGap(box, etRepo, 4);
-        EditText etMirrors = new EditText(this);
-        etMirrors.setText(AppConfig.mirrorsRaw(this));
-        etMirrors.setHint("国内镜像前缀，逗号分隔");
-        styleInput(etMirrors);
-        addGap(box, etMirrors, 4);
-        CheckBox cbAutoUpd = makeCheck("启动时自动静默检查更新", AppConfig.isAutoCheckEnabled(this), null);
+        // 5. Built-in Auto-Update (zero configuration required)
+        box.addView(tv("版本更新（已内置官方源）", 14, 0xFF7FC1FF, true));
+        addGap(box, hint("已内置更新仓库与加速通道：" + AppConfig.DEFAULT_GITHUB_REPO + "（无需手动填写，开箱即用）。"), 4);
+        CheckBox cbAutoUpd = makeCheck("启动时自动静默检查更新", AppConfig.isAutoCheckEnabled(this),
+                (v, c) -> sp.edit().putBoolean(AppConfig.KEY_AUTO_CHECK_UPDATE, c).apply());
         box.addView(cbAutoUpd);
-        LinearLayout rUpdCfg = row();
-        addRow(rUpdCfg, chipBtn("保存更新源", () -> {
-            AppConfig.saveUpdateConfig(this, etRepo.getText().toString(),
-                    etMirrors.getText().toString(), cbAutoUpd.isChecked());
-            toast("更新源已保存: " + AppConfig.githubRepo(this));
-            refreshPhoneStudioUi();
-        }), 0.50f);
-        addRow(rUpdCfg, chipBtn("立即检查更新", () -> checkForUpdates(false)), 0.50f);
-        addGap(box, rUpdCfg, 12);
+        addGap(box, chipBtn("立即检查更新", () -> checkForUpdates(false)), 12);
 
         // 6. Diagnostics & Logs
         box.addView(tv("排查与日志", 14, 0xFF7FC1FF, true));

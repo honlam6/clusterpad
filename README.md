@@ -4,9 +4,9 @@
 
 **宝骏悦也 Plus（SGMW E260S）组合仪表开源定制引擎与车机联动控制中心**
 
-[![Release](https://img.shields.io/github/v/release/honlam6/e260s-clusterpad?style=flat-square&color=2575fc)](https://github.com/honlam6/e260s-clusterpad/releases/latest)
+[![Release](https://img.shields.io/github/v/release/honlam6/ClusterPad?style=flat-square&color=2575fc)](https://github.com/honlam6/ClusterPad/releases/latest)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg?style=flat-square)](./LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/honlam6/e260s-clusterpad/release.yml?style=flat-square&label=CI%20%26%20Build)](https://github.com/honlam6/e260s-clusterpad/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/honlam6/ClusterPad/release.yml?style=flat-square&label=CI%20%26%20Build)](https://github.com/honlam6/ClusterPad/actions)
 [![Platform](https://img.shields.io/badge/Cluster-AMT630HV100%20%7C%20FreeRTOS%20%2B%20AWTK-0e9f6e?style=flat-square)](#-系统架构)
 [![HeadUnit](https://img.shields.io/badge/HeadUnit-Android%209%20%7C%20Zero--Root%20FOTA-6366f1?style=flat-square)](#-快速上手)
 
@@ -87,10 +87,18 @@
 ## 🚀 快速上手
 
 ### 1. 下载正式版安装包
-前往 [GitHub Releases](https://github.com/honlam6/e260s-clusterpad/releases/latest) 下载由 GitHub Actions 自动编译并签名的正式包：
-- `ClusterPad-v3.9-full.apk` — 车机端控制中心（v3.9，内置 **v3.9** 完整动态底包与原厂参考镜像）
-- `udisk_custom-v3.9.zip` — U 盘直刷完整版固件包（包含 `update/` 标准目录结构，内嵌 v3.9 固件）
+前往 [GitHub Releases](https://github.com/honlam6/ClusterPad/releases/latest) 下载由 GitHub Actions 自动编译并签名的正式包：
+- `ClusterPad-v4.8-full.apk` — 车机端控制中心（v4.8，内置 **v4.2** 全功能固件与原厂参考镜像，已内置 `honlam6/ClusterPad` 自动更新源）
+- `udisk_custom_v4.8.zip` — U 盘直刷完整版固件包（包含 `update/` 标准目录结构，内嵌 v4.2 固件）
 - `udisk_rollback_V1.13.zip` — 原厂回滚救砖包（**建议随车 U 盘常备**）
+
+### 2. 高德地图车机版（Amap Auto）导航联动实测与解决方案
+- **实测现象**：在 LingOS 车机系统上，高德车机版默认发送的标准导航广播 `AUTONAVI_STANDARD_BROADCAST_SEND` 会被系统权限策略拦截（logcat 报 `Permission Denial: not allowed to send broadcast AUTONAVI_STANDARD_BROADCAST_SEND, uid=10042`），导致仅依赖广播的第三方 App 无法获取导航转向/路名/红绿灯信息。
+- **本项目已验证的解决方案（`AmapJsonAidlBridge.java`）**：
+  1. **被动 AIDL 桥接**：以 `bindService(..., 0)`（**不使用 `BIND_AUTO_CREATE`**，绝不后台强制拉起高德）直连 `com.autonavi.amapauto` 的 `JsonProtocolService`。
+  2. **注册回调接收实时推送**：仅通过 `tx2` 注册 `IJsonProtocolReceiveInterface` 回调，被动接收 `protocolId=30407`（`GuideInfoModel`：转向图标、距离、路名、剩余里程/时长、ETA、限速）和 `protocolId=80189`（红绿灯倒计时）。
+  3. **禁止主动 `tx1` 轮询**：实测向 `JsonProtocolService` 主动发 `tx1` 请求会触发高德内部每 10 秒拉起一次 `MainMapActivity`，现已彻底移除主动轮询，改为纯被动等待推送。
+  4. **多重兜底**：同时保留内置 `psmap` AIDL 回调（`com.sgmw.navigation.NavigationService`）与无障碍读屏碎片合并兜底，确保无论使用高德车机版还是原厂导航都能稳定上屏。
 
 ### 2. 四页签极简操作
 1. **① 联动**：权限引导、三套座舱风格、多引擎投屏（自动优选/高德离屏/虚拟副屏/录屏高速/ADB截图）与 **「🧪 探测投屏」**、可折叠画中画微调（也可直接在左侧预览框拖动/缩放）、日期/歌词开关。
