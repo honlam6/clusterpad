@@ -482,7 +482,7 @@ public final class LanLogServer {
                 j.put("tripRawPwr", ts.rawPwr);
                 j.put("tripRawCurr", ts.rawCurr);
             } else {
-                j.put("tripSummary", "等待 v4.0+ 仪表遥测…");
+                j.put("tripSummary", "等待仪表遥测…");
             }
             j.put("pipMode", StreamingController.pipModeEnabled(ctx));
             int[] pr = StreamingController.pipRect(ctx);

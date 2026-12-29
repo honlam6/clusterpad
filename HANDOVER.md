@@ -17,8 +17,8 @@
 | 分支与版本 | `main`（由 PR #1 `feat/host-rendered-cluster` 合并）：**v5.0**（`versionCode=51`，`versionName="5.0"`，内置 `BUNDLED_FW_VERSION="5.0"`） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
-| 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `176 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
-| 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 高对比度车载 LCD 昼/夜双配色 + **12 个独立可调控件** + **30 层车模按 `AssetSpec` 像素级对齐** + 256×256 高清专辑封面 + 车模/壁纸免重刷实时热换 |
+| 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
+| 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 高对比度车载 LCD 昼/夜双配色 + **11 个可调控件 + 全屏背景层** + **30 层车模按 `AssetSpec` 像素级对齐** + 256×256 高清专辑封面 + 车模/壁纸免重刷实时热换 |
 | 保留能力 | 完整保留全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/进度条/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
@@ -40,27 +40,33 @@
   3. **默认内置黄色悦也 Plus 30 层车模 + 车灯精准对齐**：`CarModelAssetLoader` 在无用户导入车模时自动回退加载 APK 内置 `assets/nomcar_default/` 黄色车模（首次下载打开即见完整车模，不再显示占位方框）；`ClusterRenderEngine.drawCarStage` 修正远光 `dy=-60`（消除车头暗缝）、左右刹车灯 `(13,63)/(79,63)` 居中对准圆形尾灯，示宽灯改用左右圆形尾灯柔光（不再用横向红条横穿备胎）。
   4. **v5.0 原生高清投屏（全屏 + 圈选区域双适配）**：`StreamingController` 在 v5 模式改为 `MediaProjection` 原生 `1280×720` 采集 + 32-bit `ARGB_8888` 零降采样直出（彻底摆脱旧版 `480×320` / `RGB_565` 模糊），`Cpv5Transport` 升级 `ARGB_8888` 缓存与 ~27fps 推流节奏，`ClusterRenderEngine` 使用双线性滤波 + 等比 `cover`/`contain` 适配全屏背景与画中画窗口（零拉伸变形）。
   5. **手机网页控台 & 车机 App 全面去冗余**：`LanLogServer` 升级为 v5.0 极简控台（顶部实时 `/api/v5/preview.jpg` 预览、4 套旗舰风格、日夜同步 `Cpv5Transport`、原厂/v5 切换、高清投屏、免重刷壁纸与车模热换），彻底移除旧版 v3/v4 死按钮与误导性刷写提示；同步更新 `README.md` 黄色车模实机预览图。
-- **立项背景**：v4.x 依赖盲猜 AWTK 控件像素坐标、受限于 ROMA 静态资源且无法离线 1:1 视觉验收。v5.0 改为 **Android 宿主端 `Canvas` 全帧渲染 `1280×480` + 仪表端仅做 AMT630HV100 硬件 MFC JPEG 解码与 176B 车况透传**，所有视觉与逻辑集中在 App 端，换主题/换车模/换壁纸/调布局均毫秒级实时生效，无需再重刷仪表固件。
+- **立项背景**：v4.x 依赖盲猜 AWTK 控件像素坐标、受限于 ROMA 静态资源且无法离线 1:1 视觉验收。v5.0 改为 **Android 宿主端 `Canvas` 全帧渲染 `1280×480` + 仪表端仅做 AMT630HV100 硬件 MFC JPEG 解码与 204B 车况透传**，所有视觉与逻辑集中在 App 端，换主题/换车模/换壁纸/调布局均毫秒级实时生效，无需再重刷仪表固件。
 - **E260S (`HV10260P`) 硬件符号核验（`analysis/verify_e260s_v5_symbols.py` + `firmware/e260s_v5_syms.h`）**：
   - 全部 35 个函数、2 个 Hook、9 个全局地址均直接对照 `analysis/app.asm` / `analysis/app_cluster.bin` 核验（0 缺失、0 歧义）。
   - 关键硬件地址：`FN_MFC_JPEGDEC = 0x200C627C`、`FN_MFC_INIT = 0x200C647C`（fmt `110`=JPEG）、`FN_MFC_UNINIT = 0x200C6584`、`FN_DCACHE_CLEAN = 0x20083A0C`、`FN_LCD_* = 0x200633BC..0x20063A20`、`FN_VBUF_* = 0x200716CC..0x2007180C`（较 F410S 整体偏移 `-0x14C`，表地址 `0x2207E874`）。
   - 关键遥测地址：`VEH_PKT10_ADDR = 0x2207DF78`（112 B）、`VEH_PKT11_ADDR = 0x2207E4AC`（56 B）、`REG_ANIM_DONE = 0x22080108`、`OEM_UPG_STATE_ADDR = 0x220800F3`。完整信号与指示灯位图见 `docs/e260s_signal_map.md`。
 - **v5.0 固件安全机制（`firmware/cp_v5_firmware.c` + `firmware/build_v5.py`）**：
   - 仅 2 个最小化 Hook（线程启动 + 方向盘按键）；不修改 ROMA/AWTK；通过 `repack.Firmware.rebuild()` 重算并断言全部 3 份 UPDF CRC；`v5_code_sha256` 严格对齐 `SafetyGuard.java` 的 `fw[0x40:roma_off]` 区间。
-  - **故障自恢复**：超过 3 秒未收到新帧、TCP 断连、FOTA 升级标志置位或方向盘连续三击，自动关闭视频覆盖层瞬间还原原厂 AWTK 仪表。
+  - **故障自恢复**：超过 3 秒未收到新帧、TCP 断连、FOTA 升级标志置位或 App/手机控台一键切换原厂，自动关闭视频覆盖层瞬间还原原厂 AWTK 仪表。
 - **Android 渲染、协议与交互层**：
   - `Cpv5Protocol.java`、`VehicleSignals.java`、`TripComputer.java`、`CarModelAssetLoader.java`、`Cpv5Transport.java`（兼容检测旧 v4.x 固件并提示升级）。
-  - `ClusterWidgetId.java`、`WidgetRect.java`、`ClusterLayoutConfig.java`、`ClusterPalette.java`、`ClusterSceneState.java`、`ClusterRenderEngine.java`：4 套无边框旗舰风格 + 昼/夜双主题 + 12 控件独立位置/缩放/透明度/显隐；附离线 `1280×480` PNG 预览生成器 `RenderPreviewHost.java`（预览图在 `docs/previews/v5/`）。
+  - `ClusterWidgetId.java`、`WidgetRect.java`、`ClusterLayoutConfig.java`、`ClusterPalette.java`、`ClusterSceneState.java`、`ClusterRenderEngine.java`：4 套无边框旗舰风格 + 昼/夜双主题 + 11 个可调控件独立位置/缩放/透明度/显隐（全屏背景层固定铺满）；附离线 `1280×480` PNG 预览生成器 `RenderPreviewHost.java`（预览图在 `docs/previews/v5/`）。
   - `ClusterPreviewView.java` 支持 1:1 实时帧预览与触控拖拽/缩放；`LanLogServer.java` 新增 `/api/v5/preview.jpg`、`/api/v5/layout`、`/api/v5/preset`，并在上传壁纸/车模/图标/套装后自动 `Cpv5Transport.get().invalidateAssets()` 热生效。
   - `FirmwarePacker.packV5FromAssets` + `SafetyGuard` v5 校验分支 + `MainActivity` Tab ③ `🚀 打包并体检 v5.0 硬解引擎固件`（保留全部硬门禁与免责弹窗）。
 - **验证状态**：
   - C ASan/UBSan 6/6 PASS；C TSan 6/6 PASS；`/usr/bin/python3 analysis/verify_stub.py --v5` → `v5 code bytes: 3724, suspect branches: 0`；
   - `bash android-app/tests/run_tests.sh` 全部通过（纯模块 + 安全与协议 JVM 测试）；
   - `cd android-app && bash build_apk.sh` 构建通过并完成 APK v3 签名。
-- **实车验证清单（待上车首测）**：
+- **实车验证记录（v5.0 已实车验证并发布，以下为回归关注项）**：
   1. 驻车挂 P 档安装 `ClusterPad.apk` (v5.0)，在 Tab ③ 打包体检 `cluster_ICsystem_v5.zip` 并刷入；确认启动后原厂仪表正常，车机连接 TCP `10004` / `10006` 后无闪屏切换至 v5.0 画面；
-  2. 核对 4 套风格昼夜切换、12 控件拖拽、手机控台实时换车模/壁纸；
-  3. 实测拔线/杀 App 后 3 秒自动恢复原厂仪表、方向盘三击切原厂、高德/psmap 导航与歌词联动、故障灯/车门/胎压实车位图核对。
+  2. 核对 4 套风格昼夜切换、11 个控件拖拽、手机控台实时换车模/壁纸；
+  3. 拔线/杀 App 后 3 秒自动恢复原厂仪表、高德/psmap 导航与歌词联动、故障灯/车门/胎压核对。
+
+### 2.0i 仓库更名、许可协议同步与文档一致性修正（2026-12-29）
+- 仓库由 `honlam6/e260s-clusterpad` 更名为 `honlam6/clusterpad`；同步更新本地 remote、`README.md`、`HANDOVER.md`、`AppConfig.DEFAULT_GITHUB_REPO`、`worker/wrangler.toml` / `worker/src/index.js` 及对应单测。
+- `LICENSE` 由 GPLv3 正文替换为 **PolyForm Noncommercial License 1.0.0** 官方全文（含 `Required Notice` 与中文说明），与 README/CONTRIBUTING/AppConfig 声明一致。
+- 修正文档矛盾：README 架构图/仓库目录/构建步骤更新为 v5.0 2-Hook + TCP 10006 JPEG 流；HANDOVER 遥测帧长 `176 B` → `204 B`；移除已删除的“方向盘三击切原厂”描述；统一“实车验证记录”表述；`ANALYSIS.md` 路径修正为 `firmware/ANALYSIS.md`；`11 个可调控件 + 全屏背景层` 表述统一。
+- 更新 GitHub 仓库描述/topics 与 v5.0 Release 说明。
 
 ### 2.0b v4.0 核心升级（原生 4/5 功能块 + 纯整数行程/电耗/充电监控 + VHAL 只读探测）
 - **固件 Hook #4 原生左翼功能块轮转（`cp_trampoline.s` + `cp_firmware.c`）**：
@@ -256,24 +262,26 @@
 ### 固件与工具
 - `firmware/cp_firmware.c`、`cp_trampoline.s`、`tjpgd_mini.h`、`link_stub.py`、`build_dynamic.py`、`repack.py`、`test_firmware_host.c`。
 - `firmware/udisk_packages/{custom,rollback}/update/` 与 `udisk_custom_v3.9.zip`、`udisk_rollback_V1.13.zip`。
-- `analysis/verify_stub.py`、`analysis/ANALYSIS.md`（若在本地运行需 `python3-capstone`）。
+- `analysis/verify_stub.py`、`analysis/verify_e260s_v5_symbols.py`、`firmware/ANALYSIS.md`（若在本地运行需 `python3-capstone`）。
+- `firmware/cp_v5_firmware.c`、`cp_v5_trampoline.s`、`cp_v5.ld`、`e260s_v5_syms.h`、`build_v5.py`、`test_v5_host.c`（v5.0 硬解显示引擎）。
 - `.github/workflows/release.yml`：推送 `main` 或 `v*` 标签自动跑 C ASan/UBSan/TSan + 固件重建 + `verify_stub.py` + JVM 单测 + 签名 APK + Release 发布。
 
 ---
 
 ## 4. 其他车型适配结论（勿误导）
 - **纯资源换皮（`assets-only`）**：不需要反编译，用 `repack.py` 重打包 `UPDF v3 + ROMA` 与三重 CRC 即可。
-- **完整动态引擎（`full`）**：**不能直接在固件末尾追加代码**。必须反汇编目标车型 `app` 段确认 3 个 Hook、外部符号地址、日夜寄存器和空闲 `0xFF` 空间。
+- **完整动态引擎（`full`，v4 架构）**：**不能直接在固件末尾追加代码**。必须反汇编目标车型 `app` 段确认 3 个 Hook、外部符号地址、日夜寄存器和空闲 `0xFF` 空间。
+- **v5.0 硬解显示引擎**：需按目标车型反汇编核验 `mfc_jpegdec` / `ark_lcd_*` / `vbuf_*` 符号与 2 个 Hook 注入点（见 `analysis/verify_e260s_v5_symbols.py`）。
 - 仓库 `.gitignore` 中出现的 `firmware/49def1b56610b7224544cd183f6e46d5.zip` 为历史 MD5 命名包；实际 SGMW OTA 缓存路径未在源码中硬编码，因此 `OtaExtractor` 采用多目录 + `LocalAdb` 递归探测。
 
 ---
 
-## 5. 已知限制与待实车验证（v3.10 实车测试清单）
-1. **上传壁纸实时热推（`sub 26`）**：已验证 v3.9 仪表 ACK 通道正常（`status=5, rtt=327ms`）。待实车在 Tab ②/手机控台真正上传一张自定义壁纸，观察 `[WP_LIVE]` 是否返回 `status=0` 及分辨率是否命中 `1280×480` 还是降级 `640×240`；并验证熄火重连与切换日夜后 `ClusterBridgeService` 是否自动补推。
+## 5. 已知限制与待实车验证（v5.0 现状）
+1. **上传壁纸实时热推（`sub 26`，仅 v4 旧固件兼容路径）**：已验证 v3.9 仪表 ACK 通道正常（`status=5, rtt=327ms`）。v5.0 架构下壁纸/车模/风格均由车机宿主端实时渲染，**无需热推或重刷**；该路径仅保留给旧版 v4 固件。
 2. **悬浮桌面框选 + 局部高清 `MediaProjection`**：在 Tab ① 点 **「📐 去桌面框选」** → 回到 LingOS 分屏地图框选左侧地图 → 点 **「✓ 保存并投屏」**，实测 `MediaProjection` 捕获 `1280×720` 局部裁剪后的 `fps`、`enc+tx ms` 与清晰度。
 3. **高德离屏 & `psmap` 服务探测**：在先手动打开高德地图（使 `isMapRunning=1`）后再测 `高德离屏(后台)`；同时点一次 **「🧪 探测投屏」** 查看新增的 `com.sgmw.psmap` 服务列表，确认内置导航是否暴露离屏 Surface。
 4. **虚拟副屏结论**：已实测 `spm8666p2_64_mce` Android 9 上 `amDisplay=NO_DISPLAY_FLAG`（不支持 `am start --display` 投放第三方 Activity）。
-5. **仓库可见性**：`honlam6/ClusterPad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；若改名需更新 `AppConfig.DEFAULT_GITHUB_REPO`（或用户在 `⚙ 高级` 修改）。
+5. **仓库可见性与命名**：`honlam6/clusterpad` 目前为 `PRIVATE`，自动更新与国内镜像在转为 `PUBLIC` 后生效；仓库已由 `e260s-clusterpad` 更名为 `clusterpad`，`AppConfig.DEFAULT_GITHUB_REPO` 与 Cloudflare Worker 已同步为 `honlam6/clusterpad`。
 6. **`cmd 112` 已确认**：实车返回 `p 26131554 8450555 E260SP600HA0140007`（已接入 `VehicleIdentity` 精确匹配）；`NavAccessibilityService` 曾显示 `已授权·待连接`（v4.1 已加入 watchdog 自动重绑 + 权限横幅修正）；`com.autonavi.amapauto` 广播被 ROM 拦截（Permission Denial uid=10042），v4.1 已恢复被动 `AmapJsonAidlBridge` 直连 `JsonProtocolService`；`com.sgmw.psmap` 的 `com.sgmw.navigation.NavigationAidlService` 存在且被 SystemUI/Launcher/Weather 绑定，但当前 `apks/psmap/classes.dex` 不含 `com.sgmw.navigation.*`，需完整 APK 核对接口。
 7. **外部参考 `xiaoling-assistant`（Gitee）**：已获取并分析 v0.85 APK 及 2023 星光（F510C ic_V2.77）/ 2024 星光 S（F510S V1.34）固件：其固件仅追加 2 个 Hook + 约 60–105KB 代码（Hook1 初始化创建 `qitune` 任务、Hook2 驾驶页控件更新），新增 160 个控件（5 行歌词×3 层阴影、大导航面板、102 个转向箭头、车道/限速牌/区间测速/三方向红绿灯/警示条、JPEG 卡片）与 102 张 NavArrow 等资源；**导航识别完全在 App 侧**（多源：AIDL/广播/无障碍/通知/QiNav），经 TCP 10004 `type=0x20 subtype=2` 下发解析结果，固件只渲染。不同车型（HWID/接口不同）不可直接移植其二进制，但可借鉴其解析与控件设计。
 8. **主题套装在线库**：当前仅为占位卡片，后续可接入公开静态清单仓库（保留校验与签名）。
@@ -292,12 +300,15 @@
 ## 7. 构建与测试命令
 
 ```bash
-# C 固件引擎主机端测试（ASan + UBSan + TSan）
+# C 固件引擎主机端测试（v4 + v5，ASan + UBSan + TSan）
 clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -pthread firmware/test_firmware_host.c -o /tmp/test_asan && /tmp/test_asan
 clang -O1 -g -Wall -Wextra -fsanitize=thread -pthread firmware/test_firmware_host.c -o /tmp/test_tsan && /tmp/test_tsan
+gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ifirmware firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o /tmp/test_v5_asan && /tmp/test_v5_asan
+gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=thread -Ifirmware firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o /tmp/test_v5_tsan && /tmp/test_v5_tsan
 
-# 固件全量重建与 3-Hook 验证（需 arm-none-eabi / clang 与 python3-capstone）
+# 固件全量重建与 Hook 验证（需 arm-none-eabi / clang 与 python3-capstone）
 python3 firmware/build_dynamic.py --mode=all
+python3 firmware/build_v5.py
 python3 analysis/verify_stub.py
 
 # Android JVM 单测（含纯 Java + 安全/FOTA/协议/排版/采样/v3.8 工具）

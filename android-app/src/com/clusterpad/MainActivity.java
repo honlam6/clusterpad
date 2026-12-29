@@ -1340,7 +1340,7 @@ public class MainActivity extends Activity {
 
         // 3. v5.0 Layout Reset Card
         LinearLayout cLayout = card("v5.0 控件布局管理");
-        addGap(cLayout, hint("点左侧预览下方「✏ 调布局」可直接拖拽 12 个控件位置与大小；也可一键恢复当前风格默认排布。"), 6);
+        addGap(cLayout, hint("点左侧预览下方「✏ 调布局」可直接拖拽 11 个控件位置与大小（背景层固定铺满）；也可一键恢复当前风格默认排布。"), 6);
         cLayout.addView(makeBtn("重置当前风格默认布局", false, false, () -> {
             String curPreset = Cpv5Transport.get().getLayout().getPresetId();
             Cpv5Transport.get().setPreset(curPreset);
@@ -1744,7 +1744,7 @@ public class MainActivity extends Activity {
         // 4. Firmware Base Advanced
         box.addView(tv("固件底包与备份（进阶）", 14, 0xFF7FC1FF, true));
         LinearLayout rFw1 = row();
-        addRow(rFw1, chipBtn("完整动态包(推荐)", () -> useBuiltinBase("full")), 0.36f);
+        addRow(rFw1, chipBtn("v4 完整动态包(旧固件)", () -> useBuiltinBase("full")), 0.36f);
         addRow(rFw1, chipBtn("纯资源安全包", () -> useBuiltinBase("assets")), 0.34f);
         addRow(rFw1, chipBtn("原厂基础包", () -> useBuiltinBase("stock")), 0.30f);
         addGap(box, rFw1, 4);
@@ -2567,7 +2567,7 @@ public class MainActivity extends Activity {
                 if (tvBaseMode != null) {
                     tvBaseMode.setText(baseStock
                             ? "当前底包：纯资源安全包（仅替换壁纸/图标/车模）"
-                            : "当前底包：内置 v" + AppConfig.BUNDLED_FW_VERSION + " 完整动态包（硬件日夜·640×352高清投屏·歌词·导航）");
+                            : "当前底包：内置 v" + AppConfig.BUNDLED_FW_VERSION + " 硬解显示引擎底包（1280×480 宿主端全帧渲染 + 硬件 JPEG 解码）");
                 }
                 preview.setNightDim(nightDim);
                 preview.setCustomWallpapers(d, n);
@@ -2600,7 +2600,7 @@ public class MainActivity extends Activity {
         final boolean full = "full".equals(which);
         final String asset = full ? "base_full_update.bin"
                 : (stock ? "base_stock_update.bin" : "base_assets_update.bin");
-        final String label = full ? "完整动态包" : (stock ? "原厂基础包" : "纯资源安全包");
+        final String label = full ? "v4 完整动态包" : (stock ? "原厂基础包" : "纯资源安全包");
         toast("正在切换为内置" + label + "…");
         io.execute(() -> {
             File tmp = null;

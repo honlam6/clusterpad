@@ -23,12 +23,15 @@
 提交 PR 前，请先在本地跑通全部测试并确保无报错（`android-app/` 需保持 **Java 8 语法 / minSdk 28 / 零 Gradle 零外部依赖**）：
 
 ```bash
-# 1. C 固件引擎内存与并发测试
+# 1. C 固件引擎内存与并发测试（v4 + v5）
 clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -pthread firmware/test_firmware_host.c -o /tmp/test_asan && /tmp/test_asan
 clang -O1 -g -Wall -Wextra -fsanitize=thread -pthread firmware/test_firmware_host.c -o /tmp/test_tsan && /tmp/test_tsan
+gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ifirmware firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o /tmp/test_v5_asan && /tmp/test_v5_asan
+gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=thread -Ifirmware firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o /tmp/test_v5_tsan && /tmp/test_v5_tsan
 
-# 2. 若修改了固件代码或资源，重新生成底包与清单并验证 3-Hook
+# 2. 若修改了固件代码或资源，重新生成底包与清单并验证 Hook 汇编
 python3 firmware/build_dynamic.py --mode=all
+python3 firmware/build_v5.py
 python3 analysis/verify_stub.py
 
 # 3. Android JVM 单元测试与 APK 编译

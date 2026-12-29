@@ -4,13 +4,13 @@
 
 **宝骏悦也 Plus（SGMW E260S）组合仪表开源定制引擎与车机联动控制中心**
 
-[![Release](https://img.shields.io/github/v/release/honlam6/ClusterPad?style=flat-square&color=2575fc)](https://github.com/honlam6/ClusterPad/releases/latest)
+[![Release](https://img.shields.io/github/v/release/honlam6/clusterpad?style=flat-square&color=2575fc)](https://github.com/honlam6/clusterpad/releases/latest)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg?style=flat-square)](./LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/honlam6/ClusterPad/release.yml?style=flat-square&label=CI%20%26%20Build)](https://github.com/honlam6/ClusterPad/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/honlam6/clusterpad/release.yml?style=flat-square&label=CI%20%26%20Build)](https://github.com/honlam6/clusterpad/actions)
 [![Platform](https://img.shields.io/badge/Cluster-AMT630HV100%20%7C%20FreeRTOS%20%2B%20AWTK-0e9f6e?style=flat-square)](#-系统架构)
 [![HeadUnit](https://img.shields.io/badge/HeadUnit-Android%209%20%7C%20Zero--Root%20FOTA-6366f1?style=flat-square)](#-快速上手)
 
-*为 1280×480 全液晶仪表打造：v5.0 宿主端全帧渲染 + 仪表硬件 MFC JPEG 解码 · 4 套原创旗舰风格 · 12 控件自由拖放 · 30 层车模灯位像素对齐 · 全量警示灯/胎压透传 · 车模壁纸免重刷秒生效*
+*为 1280×480 全液晶仪表打造：v5.0 宿主端全帧渲染 + 仪表硬件 MFC JPEG 解码 · 4 套原创旗舰风格 · 11 个可调控件自由拖放（+ 全屏背景层）· 30 层车模灯位像素对齐 · 全量警示灯/胎压透传 · 车模壁纸免重刷秒生效*
 
 </div>
 
@@ -46,7 +46,7 @@
 | 模块 | 能力亮点 |
 | --- | --- |
 | **🚀 v5.0 宿主端全帧渲染 + 硬件 JPEG 解码** | 彻底告别盲调 AWTK 像素坐标！车机 Android `Canvas` 全帧渲染 `1280×480`（含静态背景层缓存与零拷贝 JPEG 推流），仪表 AMT630HV100 仅运行 **`3.7 KB` 极简双钩固件**调用硬件 `mfc_jpegdec` 直推 LCD Layer 0（关闭原厂 Layer 1），零 ROMA/AWTK 改动、默认首帧直进 v5。 |
-| **🎨 4 套原创旗舰风格 + 12 控件自由调布局** | 内置 **星际视界** / **泰坎双环** / **极光翼境** / **黑胶剧场** 4 套无边框风格与高对比度车载 LCD 昼夜双配色；点「✏ 调布局」可直接在 60/40 大预览框里自由拖拽/缩放 12 个控件。 |
+| **🎨 4 套原创旗舰风格 + 11 个可调控件自由调布局** | 内置 **星际视界** / **泰坎双环** / **极光翼境** / **黑胶剧场** 4 套无边框风格与高对比度车载 LCD 昼夜双配色；点「✏ 调布局」可直接在 60/40 大预览框里自由拖拽/缩放 11 个控件（全屏背景层固定铺满）。 |
 | **🚗 30 层车模像素级对齐 + 壁纸免重刷秒生效** | 严格按 [`AssetSpec.java`](./android-app/src/com/clusterpad/AssetSpec.java) 坐标贴合四门/尾门/近远光/刹车/倒车/后雾/转向灯；自定义壁纸自动叠加高对比度护眼蒙版，**换壁纸、换车模、换风格均毫秒级生效，一次刷入终身免重刷**。 |
 | **🚦 全量原厂车况与 40+ 警示灯解码** | 固件经 TCP `10004` 以 20Hz 透传 `pkt10[112] + pkt11[56]` 原始车况，完整解码 40+ 故障/指示灯、13 路车门/灯具、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 [`docs/e260s_signal_map.md`](./docs/e260s_signal_map.md)）。 |
 | **🧭 高德 / 车机导航 + 红绿灯 + 256×256 高清音乐** | 完整保留高德被动 `JsonProtocolService` AIDL（30407 + 80189，零拉起）、内置 `psmap` AIDL、无障碍碎片合并与规划页过滤；实时歌名、歌手、**256×256 ARGB_8888 高清不蒙雾专辑封面**、歌词三行与 `mm:ss` 播放进度同步。 |
@@ -89,17 +89,18 @@
 ## 🚀 快速上手（v5.0 三步即用）
 
 ### 1. 下载正式版安装包
-前往 [GitHub Releases](https://github.com/honlam6/e260s-clusterpad/releases/latest) 下载由 GitHub Actions 自动编译并正式签名的发布包：
+前往 [GitHub Releases](https://github.com/honlam6/clusterpad/releases/latest) 下载由 GitHub Actions 自动编译并正式签名的发布包：
 - `ClusterPad-v5.0-full.apk` — 车机端控制中心（v5.0，内置 **v5.0 硬解显示引擎固件** 与原厂参考镜像）
 - `firmware-v5-v5.0.zip` — v5.0 硬解显示引擎刷机包（单刷一次即可，今后换样式/车模/壁纸无需再刷）
 - `udisk_custom-v5.0.zip` — U 盘直刷 v5.0 固件包（标准 `update/` 目录结构）
 - `udisk_rollback_V1.13.zip` — 原厂回滚救砖包（**建议随车 U 盘常备**）
+- `firmware-full-v5.0.zip` / `firmware-recovery-v5.0.zip` / `firmware-assets-v5.0.zip` — 兼容旧版 v4 架构的完整 / 恢复 / 纯资源固件包
 - `SHA256SUMS.txt` — 全部发布产物校验表
 
 ### 2. 三步启用 v5.0 仪表
 1. 车机安装 `ClusterPad-v5.0-full.apk`，阅读并同意免责声明，授予通知监听权限。
 2. 驻车挂 P 档拉手刹，进入 **「刷写」** 页签，点击 **`① 打包并体检 v5.0 硬解引擎固件`** → 勾选确认 → 点击 **`③ 开始刷写到仪表`**。
-3. 刷写完成后仪表重启，保持本 App 在车机运行，3 秒内自动切入 v5.0 旗舰仪表（顶部状态胶囊显示绿色 `● v5.0 仪表已接管 · xx fps`）；随时在左侧预览下方一键切换 4 套风格、昼夜、副卡或拖拽调整 12 个控件。
+3. 刷写完成后仪表重启，保持本 App 在车机运行，3 秒内自动切入 v5.0 旗舰仪表（顶部状态胶囊显示绿色 `● v5.0 仪表已接管 · xx fps`）；随时在左侧预览下方一键切换 4 套风格、昼夜、副卡或拖拽调整 11 个控件（背景层除外）。
 
 ### 3. 高德地图车机版（Amap Auto）导航联动说明
 - LingOS 拦截 `AUTONAVI_STANDARD_BROADCAST_SEND` 广播；本项目通过 `AmapJsonAidlBridge` 以 `bindService(..., 0)` 被动注册 `tx2` 回调接收 `30407`（引导）与 `80189`（红绿灯），绝不主动拉起高德，同时保留内置 `psmap` AIDL 与无障碍读屏兜底。
@@ -134,39 +135,45 @@ clusterpad_pack.zip
 
 ```text
 ┌──────────────────────────────────────┐         USB RNDIS (192.168.2.99 ↔ 192.168.2.100)
-│     车机 Android 9 (ClusterPad v4.9) │
-│  • 实时控制 / 日夜 / 歌词 / 导航      │ ══ TCP 10004 (双向控制 / sub25-28 / 心跳 / ACK) ════► ┌──────────────────────────────────┐
-│  • 投屏 & 壁纸热推 (sub 26 WPLV)      │ ══ UDP 10005 (1360B 分片 + CRC32 + ACK/NACK) ══════════► │  组合仪表 AMT630HV100 (ARMv7)    │
+│   车机 Android 9 (ClusterPad v5.0)   │
+│  • 1280×480 Canvas 全帧渲染          │ ══ TCP 10004 (CPV5 控制 / 204B 遥测 / 心跳 / ACK) ═══► ┌──────────────────────────────────┐
+│  • 投屏画中画合入宿主 Canvas          │ ══ TCP 10006 (CPV5 1280×480 Baseline JPEG 帧流) ══════► │  组合仪表 AMT630HV100 (ARMv7)    │
 │  • 手机控台 (HTTP 18080) & OTA 提取   │                                                           │  • FreeRTOS + AWTK + Vivante GPU │
-│  • 7 项体检 + 分层强刷 + FOTA 引擎    │ ══ TCP 10003 (FOTA 升级 / 112 版本探测) ═══════════════► │  • 4-Hook 纯 C 主线程安全引擎     │
-└──────────────────────────────────────┘                                                           │  • graphic_buffer_t 安全读写锁   │
+│  • 7 项体检 + 分层强刷 + FOTA 引擎    │ ══ TCP 10003 (FOTA 升级 / 112 版本探测) ═══════════════► │  • 2-Hook 极简硬解显示引擎        │
+└──────────────────────────────────────┘                                                           │  • MFC 硬件 JPEG 解码 → LCD L0   │
                                                                                                    └──────────────────────────────────┘
 ```
 
 ### 仓库目录
-- [`firmware/`](./firmware/) — 纯 C 仪表固件引擎（`cp_firmware.c`、`cp_trampoline.s`、`tjpgd_mini.h`）、静态链接器（`link_stub.py`）、主机端 ASan/UBSan/TSan 测试（`test_firmware_host.c`）、UPDF/ROMA 打包工具（`build_dynamic.py`）与标准化 U 盘包（`udisk_packages/`）。
-- [`android-app/`](./android-app/) — 车机端零依赖原生 Android 工程（`src/com/clusterpad/`，Java 8 语法 / minSdk 28）、构建脚本（`build_apk.sh`）与 JVM 单元测试套件（`tests/`）。
-- [`analysis/`](./analysis/) — 固件逆向分析笔记（`ANALYSIS.md`）与 Capstone 4-Hook 二进制安全校验脚本（`verify_stub.py`）。
+- [`firmware/`](./firmware/) — 纯 C 仪表固件引擎：v5.0 硬解显示引擎（`cp_v5_firmware.c`、`cp_v5_trampoline.s`、`cp_v5.ld`、`e260s_v5_syms.h`）、兼容旧版 v4 动态引擎（`cp_firmware.c`、`cp_trampoline.s`、`tjpgd_mini.h`）、静态链接器（`link_stub.py`）、主机端 ASan/UBSan/TSan 测试（`test_v5_host.c`、`test_firmware_host.c`）、UPDF/ROMA 打包工具（`build_v5.py`、`build_dynamic.py`）、逆向笔记（`ANALYSIS.md`）与标准化 U 盘包（`udisk_packages/`）。
+- [`android-app/`](./android-app/) — 车机端零依赖原生 Android 工程（`src/com/clusterpad/`，含 `ClusterRenderEngine`、`Cpv5Transport`、`VehicleSignals` 等，Java 8 语法 / minSdk 28）、构建脚本（`build_apk.sh`）与 JVM 单元测试套件（`tests/`）。
+- [`analysis/`](./analysis/) — 固件逆向分析脚本与 Capstone Hook 二进制安全校验脚本（`verify_stub.py`、`verify_e260s_v5_symbols.py`）。
+- [`docs/`](./docs/) — v5.0 预览图（`previews/v5/`）、E260S 信号位图（`e260s_signal_map.md`）与 v5 架构设计/计划文档（`superpowers/`）。
 
 ---
 
 ## 🛠️ 本地构建与自动化测试
 
 ```bash
-# 1. C 固件引擎主机端测试（ASan + UBSan + TSan）
+# 1. C 固件主机端测试（v4 引擎 + v5 硬解引擎，ASan/UBSan/TSan）
 clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -pthread firmware/test_firmware_host.c -o /tmp/test_asan && /tmp/test_asan
 clang -O1 -g -Wall -Wextra -fsanitize=thread -pthread firmware/test_firmware_host.c -o /tmp/test_tsan && /tmp/test_tsan
+gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ifirmware firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o /tmp/test_v5_asan && /tmp/test_v5_asan
+gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=thread -Ifirmware firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o /tmp/test_v5_tsan && /tmp/test_v5_tsan
 
-# 2. 交叉编译全部 ARMv7 固件变体（full / recovery / assets-only）并同步 Android 底包与 SHA-256 清单
+# 2. 交叉编译 v4 全部 ARMv7 固件变体（full / recovery / assets-only）并同步 Android 底包与 SHA-256 清单
 python3 firmware/build_dynamic.py --mode=all
 
-# 3. 验证 4-Hook 汇编与外部符号白名单（需安装 python3-capstone）
+# 3. 交叉编译 v5.0 硬解显示引擎固件（update_v5.bin / cluster_ICsystem_v5.zip）
+python3 firmware/build_v5.py
+
+# 4. 验证 Hook 汇编与外部符号白名单（需安装 python3-capstone）
 python3 analysis/verify_stub.py
 
-# 4. 运行 Android 纯 Java + 协议/安全/排版/采样回归测试
+# 5. 运行 Android 纯 Java + 协议/安全/排版/采样回归测试
 bash android-app/tests/run_tests.sh
 
-# 5. 构建车机端 APK
+# 6. 构建车机端 APK
 cd android-app && bash build_apk.sh
 ```
 

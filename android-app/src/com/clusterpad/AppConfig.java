@@ -16,7 +16,7 @@ public final class AppConfig {
     public static final String BUNDLED_FW_VERSION = "5.0";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
-    public static final String DEFAULT_GITHUB_REPO = "honlam6/ClusterPad";
+    public static final String DEFAULT_GITHUB_REPO = "honlam6/clusterpad";
     public static final String DEFAULT_MIRRORS = "https://ghfast.top/,https://gh-proxy.com/";
     // Optional anonymous usage counter endpoint (GET ?id=<random uuid>&v=<ver>&c=<code>).
     // Empty = disabled (nothing is sent).
@@ -56,7 +56,7 @@ public final class AppConfig {
             + "   • update/update_config.txt\n"
             + "④ 车辆驻车挂 P 档、保持供电稳定，将 U 盘插入车机 USB 数据口。\n"
             + "⑤ 进入车机工程模式 / 离线升级界面触发仪表升级，等待进度完成并自动重启即可恢复原厂。\n\n"
-            + "💡 提示：v3.9+ 固件支持上传壁纸后实时热推预览（仅内存生效；v3.10 起后台重连与切换日夜自动补推）；满意后也可在「③ 刷写仪表」重新打包刷写固定。图标/车模始终需刷写生效。";
+            + "💡 提示：v5.0 起壁纸、车模与风格均由车机端实时渲染，修改后毫秒级生效、无需再刷写仪表；仅首次使用需刷入一次 v5.0 硬解显示引擎固件。";
 
     private AppConfig() {}
 
