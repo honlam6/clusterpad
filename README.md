@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Cluster-AMT630HV100%20%7C%20FreeRTOS%20%2B%20AWTK-0e9f6e?style=flat-square)](#-系统架构)
 [![HeadUnit](https://img.shields.io/badge/HeadUnit-Android%209%20%7C%20Zero--Root%20FOTA-6366f1?style=flat-square)](#-快速上手)
 
-*为 1280×480 全液晶仪表打造：640×352 无黑边高清投屏 · 画中画实时拖拽缩放 · 实验版动态壁纸 · 硬件级日夜同步 · 居中歌词与专辑封面 · 手机扫码控台与 OTA 指纹提取*
+*为 1280×480 全液晶仪表打造：统一导航卡（限速牌 + 红绿灯内嵌）· 原生左翼圆角歌词/行程电耗子页 · 640×352 高清投屏 · 硬件日夜同步 · 手机扫码控台*
 
 </div>
 
@@ -89,8 +89,9 @@
 ### 1. 下载正式版安装包
 前往 [GitHub Releases](https://github.com/honlam6/ClusterPad/releases/latest) 下载由 GitHub Actions 自动编译并签名的正式包：
 - `ClusterPad-v4.8-full.apk` — 车机端控制中心（v4.8，内置 **v4.2** 全功能固件与原厂参考镜像，已内置 `honlam6/ClusterPad` 自动更新源）
-- `udisk_custom_v4.8.zip` — U 盘直刷完整版固件包（包含 `update/` 标准目录结构，内嵌 v4.2 固件）
+- `udisk_custom-v4.8.zip` — U 盘直刷完整版固件包（包含 `update/` 标准目录结构，内嵌 v4.2 固件）
 - `udisk_rollback_V1.13.zip` — 原厂回滚救砖包（**建议随车 U 盘常备**）
+- 其余可选产物：`firmware-full-v4.8.zip`（完整动态包）、`firmware-recovery-v4.8.zip`（恢复包）、`firmware-assets-v4.8.zip`（纯资源安全包）、`SHA256SUMS.txt`（校验表）
 
 ### 2. 高德地图车机版（Amap Auto）导航联动实测与解决方案
 - **实测现象**：在 LingOS 车机系统上，高德车机版默认发送的标准导航广播 `AUTONAVI_STANDARD_BROADCAST_SEND` 会被系统权限策略拦截（logcat 报 `Permission Denial: not allowed to send broadcast AUTONAVI_STANDARD_BROADCAST_SEND, uid=10042`），导致仅依赖广播的第三方 App 无法获取导航转向/路名/红绿灯信息。
@@ -100,17 +101,17 @@
   3. **禁止主动 `tx1` 轮询**：实测向 `JsonProtocolService` 主动发 `tx1` 请求会触发高德内部每 10 秒拉起一次 `MainMapActivity`，现已彻底移除主动轮询，改为纯被动等待推送。
   4. **多重兜底**：同时保留内置 `psmap` AIDL 回调（`com.sgmw.navigation.NavigationService`）与无障碍读屏碎片合并兜底，确保无论使用高德车机版还是原厂导航都能稳定上屏。
 
-### 2. 四页签极简操作
-1. **① 联动**：权限引导、三套座舱风格、多引擎投屏（自动优选/高德离屏/虚拟副屏/录屏高速/ADB截图）与 **「🧪 探测投屏」**、可折叠画中画微调（也可直接在左侧预览框拖动/缩放）、日期/歌词开关。
-2. **② 壁纸**：白天/夜间壁纸裁剪上传（自动通过 `sub 26` 热推到仪表内存预览，建议满意后刷写固定）、模式图标替换与重置、30 层车模导入、**完整素材尺寸与 30 层车灯坐标参考表**（[`ASSETS_SPEC.md`](./ASSETS_SPEC.md)）、在线主题套装库（敬请期待）。
-3. **③ 刷写**：车型指纹与 `cmd 112` 探测、壁纸/图标/车模分项来源选择（**原厂 / 内置定制 / 我的自选**）、7 项安全体检、常规刷写与二次确认「坚持刷入」、FAT32 回滚教程入口。
-4. **④ 手机控台**：常驻大号扫码二维码、控台地址复制与开关、**OTA 包提取 & 车型指纹**（含可选脱敏勾选）、检测更新、免责/关于与回滚教程。
+### 3. 四页签极简操作
+1. **联动**：权限引导、座舱风格（`现代极简` / `全能融合` / `歌词剧场`）、多引擎投屏（自动优选/高德离屏/虚拟副屏/录屏高速/ADB截图）与 **「🧪 探测投屏」**、可折叠画中画微调（也可直接在左侧预览框拖动/缩放）、日期/歌词/原生功能块开关。
+2. **外观**：白天/夜间壁纸裁剪上传（自动通过 `sub 26` 热推到仪表内存预览，建议满意后刷写固定）、模式图标替换与重置、30 层车模导入、**完整素材尺寸与 30 层车灯坐标参考表**（[`ASSETS_SPEC.md`](./ASSETS_SPEC.md)）。
+3. **刷写**：**5 步横向进度条**（`1 打包` → `2 体检` → `3 上传` → `4 校验` → `5 安装`）、等宽耗时/体积/SHA-256 摘要、车型指纹与 `cmd 112` 探测、壁纸/图标/车模分项来源选择（**原厂 / 内置定制 / 我的自选**）、7 项安全体检、二次确认「坚持刷入」与 FAT32 回滚教程入口。
+4. **控台**：常驻大号扫码二维码、控台地址复制与开关、**OTA 包提取 & 车型指纹**（含可选脱敏勾选）、内置官方源检测更新、免责/关于与回滚教程。
 
 ---
 
 ## 📱 手机控台 & 主题套装规范
 
-扫描「④ 手机控台」二维码进入 Web 控制台，包含三个页面：
+扫描「控台」二维码进入 Web 控制台，包含三个页面：
 1. **⚡ 遥控设置**：座舱风格、日夜配色、日期/歌词/字号/偏移、选择投屏 App、画中画尺寸/位置/透明度、推荐最佳布局。
 2. **🎨 壁纸 / 图标 / 车模 & 套装**：1280×480 画布裁切上传、256×256 模式图标上传与重置、30 层车模 `.zip` 上传、主题套装打包导出/导入（兼容含子目录的 `.zip`）。
 3. **📋 诊断日志 & 工具**：按模块（含 `OTA` / `UPDATE`）过滤日志、一键复制/下载 `.txt`、**OTA 提取扫描与下载**、已下载更新 APK 下载。
@@ -136,11 +137,11 @@ clusterpad_pack.zip
 
 ```text
 ┌──────────────────────────────────────┐         USB RNDIS (192.168.2.99 ↔ 192.168.2.100)
-│     车机 Android 9 (ClusterPad v3.8) │
-│  • 实时控制 / 日夜 / 歌词 / 导航      │ ══ TCP 10004 (双向控制 / 心跳 / 硬件日夜 sub25 / ACK) ══► ┌──────────────────────────────────┐
-│  • 投屏 & 实验动态壁纸 (STRM)         │ ══ UDP 10005 (1360B 分片 + CRC32 + ACK/NACK) ══════════► │  组合仪表 AMT630HV100 (ARMv7)    │
+│     车机 Android 9 (ClusterPad v4.8) │
+│  • 实时控制 / 日夜 / 歌词 / 导航      │ ══ TCP 10004 (双向控制 / sub25-28 / 心跳 / ACK) ════► ┌──────────────────────────────────┐
+│  • 投屏 & 壁纸热推 (sub 26 WPLV)      │ ══ UDP 10005 (1360B 分片 + CRC32 + ACK/NACK) ══════════► │  组合仪表 AMT630HV100 (ARMv7)    │
 │  • 手机控台 (HTTP 18080) & OTA 提取   │                                                           │  • FreeRTOS + AWTK + Vivante GPU │
-│  • 7 项体检 + 分层强刷 + FOTA 引擎    │ ══ TCP 10003 (FOTA 升级 / 112 版本探测) ═══════════════► │  • 3-Hook 纯 C 主线程安全引擎     │
+│  • 7 项体检 + 分层强刷 + FOTA 引擎    │ ══ TCP 10003 (FOTA 升级 / 112 版本探测) ═══════════════► │  • 4-Hook 纯 C 主线程安全引擎     │
 └──────────────────────────────────────┘                                                           │  • graphic_buffer_t 安全读写锁   │
                                                                                                    └──────────────────────────────────┘
 ```
@@ -148,7 +149,7 @@ clusterpad_pack.zip
 ### 仓库目录
 - [`firmware/`](./firmware/) — 纯 C 仪表固件引擎（`cp_firmware.c`、`cp_trampoline.s`、`tjpgd_mini.h`）、静态链接器（`link_stub.py`）、主机端 ASan/UBSan/TSan 测试（`test_firmware_host.c`）、UPDF/ROMA 打包工具（`build_dynamic.py`）与标准化 U 盘包（`udisk_packages/`）。
 - [`android-app/`](./android-app/) — 车机端零依赖原生 Android 工程（`src/com/clusterpad/`，Java 8 语法 / minSdk 28）、构建脚本（`build_apk.sh`）与 JVM 单元测试套件（`tests/`）。
-- [`analysis/`](./analysis/) — 固件逆向分析笔记（`ANALYSIS.md`）与 Capstone 3-Hook 二进制安全校验脚本（`verify_stub.py`）。
+- [`analysis/`](./analysis/) — 固件逆向分析笔记（`ANALYSIS.md`）与 Capstone 4-Hook 二进制安全校验脚本（`verify_stub.py`）。
 
 ---
 
@@ -162,10 +163,10 @@ clang -O1 -g -Wall -Wextra -fsanitize=thread -pthread firmware/test_firmware_hos
 # 2. 交叉编译全部 ARMv7 固件变体（full / recovery / assets-only）并同步 Android 底包与 SHA-256 清单
 python3 firmware/build_dynamic.py --mode=all
 
-# 3. 验证 3-Hook 汇编与外部符号白名单（需安装 python3-capstone）
+# 3. 验证 4-Hook 汇编与外部符号白名单（需安装 python3-capstone）
 python3 analysis/verify_stub.py
 
-# 4. 运行 Android 纯 Java + 协议/安全/排版/采样/v3.8 工具 JVM 回归测试
+# 4. 运行 Android 纯 Java + 协议/安全/排版/采样回归测试
 bash android-app/tests/run_tests.sh
 
 # 5. 构建车机端 APK
@@ -176,7 +177,7 @@ cd android-app && bash build_apk.sh
 
 ## 🤝 参与贡献
 
-- 🐛 **反馈问题 / 提交新车型指纹**：请通过「④ 手机控台 → OTA 包提取 & 车型指纹」或诊断日志导出压缩包/`.txt` 附在 Issue 中（**公开发布建议勾选脱敏**）。
+- 🐛 **反馈问题 / 提交新车型指纹**：请通过「控台 → OTA 包提取 & 车型指纹」或诊断日志导出压缩包/`.txt` 附在 Issue 中（**公开发布建议勾选脱敏**）。
 - 🚗 **多车型适配 / 主题套装 / 新功能**：请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 后提交 Pull Request。
 - 📝 **文档同步约定**：每次重要变更后请同步更新 [HANDOVER.md](./HANDOVER.md)。
 

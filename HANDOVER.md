@@ -6,18 +6,18 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-29（对应 **v4.7** App + **v4.2** 全功能重编固件）
+> 最后更新：2026-12-29（对应 **v4.8** App + **v4.2** 全功能重编固件）
 
 ---
 
-## 1. 当前交付状态（v4.7 App / v4.2 固件）
+## 1. 当前交付状态（v4.8 App / v4.2 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v4.7**（`versionCode=48`，`versionName="4.7"`，重做 5 步可视化刷写中心 + 深色座舱排版配色优化；保留统一导航卡/高德被动 AIDL/行程账本等全部 App 侧功能） |
-| 内置固件版本 | **v4.2**（`CP_FW_VER = 0x43500402U`，严格基于实测可刷 `v4.0` 主循环重编，补回全部新功能：`NavLimitSign.png` 限速牌、左翼大字/粗体子页、`Montserrat_Semi_Bold` 数字字体、伪粗体镜像、峰值功率修正 + 40B `sub 28` 遥测帧；未改动 `OEM_UPG_STATE_ADDR` / `OEM_UPG_WIN_PTR` 全局） |
-| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `33040 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
-| 仓库地址与可见性 | `honlam6/ClusterPad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
+| App 版本 | **v4.8**（`versionCode=49`，`versionName="4.8"`：红绿灯并入导航卡内、中央歌词去掉重复专辑头彻底避开 `NomCar`、关闭 `(+1,+1)` 伪粗体重影；内置 `honlam6/ClusterPad` 官方更新源免手动填写；协议切换为 **PolyForm Noncommercial 1.0.0**） |
+| 内置固件版本 | **v4.2**（`CP_FW_VER = 0x43500402U`，严格基于实测可刷 `v4.0` 主循环重编：左翼圆角底卡、`NavLimitSign.png` 限速牌、左翼歌词 24px 防溢出、关闭伪粗体重影、峰值功率修正 + 40B `sub 28` 遥测帧） |
+| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `32888 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
+| 仓库地址与可见性 | `honlam6/ClusterPad`（**当前为 `PRIVATE` 私有仓库**；待在 GitHub 网页改名 `ClusterPad` 并按需设为 `PUBLIC`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
 ### 关键固件与 U 盘包 SHA-256（v4.2 基准）
