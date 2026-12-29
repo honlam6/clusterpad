@@ -127,6 +127,9 @@ public final class StreamingController {
     private static Bitmap workBmp;
     private static ByteBuffer workBuf;
     private static ShortBuffer workShortBuf;
+    private static Bitmap v5CropBmp;
+    private static int[] v5ArgbPixels;
+    private static int v5CropW = 0, v5CropH = 0;
     private static final ByteArrayOutputStream JPEG_BOS = new ByteArrayOutputStream(40960);
     private static int keyframeCounter = 0;
     private static boolean hasPrevFrame = false;
@@ -136,7 +139,7 @@ public final class StreamingController {
     private static volatile String optScaleMode = SCALE_COVER;
     private static volatile boolean optSwapRb = false;
     private static volatile boolean optPip = true;
-    private static volatile int optFps = 12;
+    private static volatile int optFps = 20;
     private static volatile float optRx = 0f, optRy = 0f, optRw = 1f, optRh = 1f;
     private static volatile int optPipX = BEST_PIP_X, optPipY = BEST_PIP_Y;
     private static volatile int optPipW = BEST_PIP_W, optPipH = BEST_PIP_H;
@@ -215,7 +218,7 @@ public final class StreamingController {
         optScaleMode = SCALE_CONTAIN.equals(sm) ? SCALE_CONTAIN : SCALE_COVER;
         optSwapRb = p.getBoolean(KEY_SWAP_RB, false);
         optPip = p.getBoolean(KEY_PIP_MODE, true);
-        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 12), 2, 25);
+        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 20), 2, 30);
         optPipW = PixelOps.clamp(p.getInt(KEY_PIP_W, BEST_PIP_W), 220, 960);
         optPipH = PixelOps.clamp(p.getInt(KEY_PIP_H, BEST_PIP_H), 140, 440);
         optPipX = PixelOps.clamp(p.getInt(KEY_PIP_X, BEST_PIP_X), 0, Math.max(0, 1280 - optPipW));
@@ -640,12 +643,13 @@ public final class StreamingController {
                 return;
             }
             mediaProjection = proj;
+            boolean v5Active = Cpv5Transport.get().isVidConnected() || Cpv5Transport.get().isCtrlConnected();
             ReverseChannel rev = ReverseChannel.get();
-            int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
-            int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+            int outW = v5Active ? 1280 : (rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W);
+            int outH = v5Active ? 720 : (rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H);
             boolean hasCrop = !isFullRegion(optRx, optRy, optRw, optRh);
             int[] real = realSize(app);
-            int[] capSize = computeProjectionSize(real[0], real[1], outW, outH, hasCrop);
+            int[] capSize = computeProjectionSize(real[0], real[1], outW, outH, v5Active || hasCrop);
             int w = capSize[0];
             int h = capSize[1];
             HandlerThread ht = new HandlerThread("mp-cast-reader");
@@ -655,7 +659,8 @@ public final class StreamingController {
             ImageReader ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
             mpReader = ir;
             final long[] nextAt = {0};
-            final long minGapMs = Math.max(30L, 1000L / Math.max(2, optFps));
+            final int targetFps = v5Active ? Math.max(20, optFps) : optFps;
+            final long minGapMs = Math.max(25L, 1000L / Math.max(2, targetFps));
             ir.setOnImageAvailableListener(r -> {
                 if (!running || mySession != session) return;
                 long now = SystemClock.elapsedRealtime();
@@ -674,10 +679,10 @@ public final class StreamingController {
             }, hd);
             mpDisplay = proj.createVirtualDisplay("ClusterPadMP", w, h, 160,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir.getSurface(), null, hd);
-            AppLog.log(app, "MIRROR", "MediaProjection 高速录屏已启动 capture=" + w + "x" + h
-                    + " out=" + outW + "x" + outH + " crop=" + (hasCrop ? regionLabel(app) : "full")
-                    + " launchTarget=" + launchTarget + " targetFps=" + optFps);
-            report(0, 0, 0, "高速录屏 " + w + "×" + h + (hasCrop ? " · 局部裁剪" : ""));
+            AppLog.log(app, "MIRROR", "MediaProjection 高清录屏已启动 capture=" + w + "x" + h
+                    + " v5=" + v5Active + " crop=" + (hasCrop ? regionLabel(app) : "full")
+                    + " launchTarget=" + launchTarget + " targetFps=" + targetFps);
+            report(0, 0, 0, "高清录屏 " + w + "×" + h + (hasCrop ? " · 局部裁剪" : ""));
             if (launchTarget && !hasCrop) {
                 new Thread(() -> launchTargetAppIfSelected(app), "clusterpad-launch-mp").start();
             }
@@ -1041,19 +1046,46 @@ public final class StreamingController {
             return;
         }
         boolean v5Active = Cpv5Transport.get().isVidConnected() || Cpv5Transport.get().isCtrlConnected();
+        if (v5Active) {
+            boolean cover = !flatten && !SCALE_CONTAIN.equals(optScaleMode);
+            int outCropW = 0, outCropH = 0;
+            synchronized (ENCODE_LOCK) {
+                Bitmap bmp = extractV5ArgbCropLocked(src, base, srcW, srcH, rowStride, pixelStride,
+                        rx, ry, rw, rh, swapRB);
+                if (bmp != null) {
+                    outCropW = bmp.getWidth();
+                    outCropH = bmp.getHeight();
+                    Cpv5Transport.get().setPipMapBitmap(bmp, !optPip, cover);
+                    sent++;
+                    windowFrames++;
+                } else {
+                    dropped++;
+                }
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now - windowStart >= 1000) {
+                double fps = windowFrames * 1000.0 / Math.max(1, now - windowStart);
+                windowStart = now;
+                windowFrames = 0;
+                String tag = "v5高清 " + outCropW + "×" + outCropH + (optPip ? " (画中画)" : " (全屏)");
+                report(fps, sent, dropped, tag);
+            }
+            return;
+        }
+
         ReverseChannel rev = ReverseChannel.get();
-        if (!v5Active && !rev.supportsV3()) {
+        if (!rev.supportsV3()) {
             sendLegacyRawFrame(src, base, srcW, srcH, rowStride, pixelStride, swapRB);
             return;
         }
 
-        final int outW = (v5Active || rev.supportsHdStream()) ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
-        final int outH = (v5Active || rev.supportsHdStream()) ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+        final int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+        final int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
         final int outPx = outW * outH;
         final int dispW = optPip ? optPipW : 1280;
         final int dispH = optPip ? optPipH : 480;
         final boolean cover = !flatten && !SCALE_CONTAIN.equals(optScaleMode);
-        final boolean ackEnabled = !v5Active && rev.supportsVideoAck();
+        final boolean ackEnabled = rev.supportsVideoAck();
 
         int payloadLen = -1;
         int fmt = VideoEncoderV3.FMT_TILE;
@@ -1065,16 +1097,6 @@ public final class StreamingController {
             resampleBoxRgb565(src, base, srcW, srcH, rowStride, pixelStride,
                     rx, ry, rw, rh, dispW, dispH, cover, flatten, swapRB,
                     currRgb565, outW, outH);
-
-            if (v5Active) {
-                workShortBuf.clear();
-                workShortBuf.put(currRgb565);
-                workBuf.clear();
-                workBmp.copyPixelsFromBuffer(workBuf);
-                Cpv5Transport.get().setPipMapBitmap(workBmp);
-                sent++;
-                return;
-            }
 
             boolean timeKeyDue = (lastKeyAt == 0) || (nowMs - lastKeyAt >= 3000L);
             boolean ackStale = ackEnabled && lastKeyAt > 0 && lastAckAt < lastKeyAt && (nowMs - lastKeyAt >= 1200L);
@@ -1163,6 +1185,81 @@ public final class StreamingController {
                     + " " + outW + "×" + outH + " ~" + avgKb + "KB";
             report(fps, sent, dropped, tag);
         }
+    }
+
+    /**
+     * Pure host-testable native-resolution ARGB_8888 crop extractor for v5.0 HD screen-casting.
+     * Strictly bounds-checked against ByteBuffer limit; preserves every native pixel without
+     * 16-bit RGB_565 color loss or forced downscaling.
+     */
+    public static boolean extractArgbCrop(ByteBuffer src, int base, int srcW, int srcH,
+                                          int rowStride, int pixelStride,
+                                          int x0, int y0, int cropW, int cropH,
+                                          boolean swapRB, int[] dst) {
+        if (src == null || dst == null || srcW <= 0 || srcH <= 0 || cropW <= 0 || cropH <= 0) return false;
+        if (pixelStride < 3 || rowStride < srcW * pixelStride || dst.length < cropW * cropH) return false;
+        int limit = src.limit();
+        if (base < 0 || base >= limit) return false;
+        int xStart = PixelOps.clamp(x0, 0, srcW - 1);
+        int yStart = PixelOps.clamp(y0, 0, srcH - 1);
+        int cw = Math.min(cropW, srcW - xStart);
+        int ch = Math.min(cropH, srcH - yStart);
+        if (cw <= 0 || ch <= 0) return false;
+
+        int dstRow = 0;
+        for (int y = 0; y < ch; y++) {
+            int rowOff = base + (yStart + y) * rowStride + xStart * pixelStride;
+            int lastByte = rowOff + (cw - 1) * pixelStride + 2;
+            if (rowOff < 0 || lastByte >= limit) {
+                java.util.Arrays.fill(dst, dstRow, dstRow + cw, 0xFF000000);
+                dstRow += cw;
+                continue;
+            }
+            int p = rowOff;
+            if (swapRB) {
+                for (int x = 0; x < cw; x++, p += pixelStride) {
+                    int b = src.get(p) & 0xFF;
+                    int g = src.get(p + 1) & 0xFF;
+                    int r = src.get(p + 2) & 0xFF;
+                    dst[dstRow + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            } else {
+                for (int x = 0; x < cw; x++, p += pixelStride) {
+                    int r = src.get(p) & 0xFF;
+                    int g = src.get(p + 1) & 0xFF;
+                    int b = src.get(p + 2) & 0xFF;
+                    dst[dstRow + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+            dstRow += cw;
+        }
+        return true;
+    }
+
+    private static Bitmap extractV5ArgbCropLocked(ByteBuffer src, int base, int srcW, int srcH,
+                                                  int rowStride, int pixelStride,
+                                                  float rx, float ry, float rw, float rh,
+                                                  boolean swapRB) {
+        int x0 = PixelOps.clamp(Math.round(PixelOps.clampf(rx, 0f, 1f) * srcW), 0, srcW - 1);
+        int y0 = PixelOps.clamp(Math.round(PixelOps.clampf(ry, 0f, 1f) * srcH), 0, srcH - 1);
+        int cropW = PixelOps.clamp(Math.round(PixelOps.clampf(rw, 0.0001f, 1f) * srcW), 1, srcW - x0);
+        int cropH = PixelOps.clamp(Math.round(PixelOps.clampf(rh, 0.0001f, 1f) * srcH), 1, srcH - y0);
+        int px = cropW * cropH;
+        if (v5ArgbPixels == null || v5ArgbPixels.length < px) {
+            v5ArgbPixels = new int[px];
+        }
+        if (v5CropBmp == null || v5CropBmp.isRecycled() || v5CropW != cropW || v5CropH != cropH) {
+            if (v5CropBmp != null && !v5CropBmp.isRecycled()) v5CropBmp.recycle();
+            v5CropBmp = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888);
+            v5CropW = cropW;
+            v5CropH = cropH;
+        }
+        if (!extractArgbCrop(src, base, srcW, srcH, rowStride, pixelStride,
+                x0, y0, cropW, cropH, swapRB, v5ArgbPixels)) {
+            return null;
+        }
+        v5CropBmp.setPixels(v5ArgbPixels, 0, cropW, 0, 0, cropW, cropH);
+        return v5CropBmp;
     }
 
     /**

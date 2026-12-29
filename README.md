@@ -23,8 +23,8 @@
 | ![Horizon Pro Night](./docs/previews/v5/v5_horizon_night.png) | ![Horizon Pro Day](./docs/previews/v5/v5_horizon_day.png) |
 | **Taycan Chrono · 泰坎 60 格双环** | **Aurora Wing · 极光翼境** |
 | ![Taycan Chrono](./docs/previews/v5/v5_taycan_night.png) | ![Aurora Wing](./docs/previews/v5/v5_aurora_night.png) |
-| **Vinyl Stage · 黑胶剧场（256×256 高清封面）** | **全量警示灯 / 车门 / 四轮胎压告警** |
-| ![Vinyl Stage](./docs/previews/v5/v5_vinyl_night.png) | ![Alert & Doors](./docs/previews/v5/v5_alert_doors_tpms_night.png) |
+| **Vinyl Stage · 黑胶剧场（256×256 高清封面）** | **Taycan Chrono · 泰坎双环（昼景）** |
+| ![Vinyl Stage](./docs/previews/v5/v5_vinyl_night.png) | ![Taycan Chrono Day](./docs/previews/v5/v5_taycan_day.png) |
 
 ---
 
@@ -50,7 +50,7 @@
 | **🚗 30 层车模像素级对齐 + 壁纸免重刷秒生效** | 严格按 [`AssetSpec.java`](./android-app/src/com/clusterpad/AssetSpec.java) 坐标贴合四门/尾门/近远光/刹车/倒车/后雾/转向灯；自定义壁纸自动叠加高对比度护眼蒙版，**换壁纸、换车模、换风格均毫秒级生效，一次刷入终身免重刷**。 |
 | **🚦 全量原厂车况与 40+ 警示灯解码** | 固件经 TCP `10004` 以 20Hz 透传 `pkt10[112] + pkt11[56]` 原始车况，完整解码 40+ 故障/指示灯、13 路车门/灯具、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 [`docs/e260s_signal_map.md`](./docs/e260s_signal_map.md)）。 |
 | **🧭 高德 / 车机导航 + 红绿灯 + 256×256 高清音乐** | 完整保留高德被动 `JsonProtocolService` AIDL（30407 + 80189，零拉起）、内置 `psmap` AIDL、无障碍碎片合并与规划页过滤；实时歌名、歌手、**256×256 ARGB_8888 高清不蒙雾专辑封面**、歌词三行与 `mm:ss` 播放进度同步。 |
-| **🛡️ 多重硬件自恢复 + 分层安全门禁** | **3 秒看门狗自动回原厂**、TCP 断连秒回原厂、车机 App / 手机控台一键切换原厂、原厂 FOTA 升级自动让权；保留全部 `SafetyGuard` 硬门禁（车速 `> 0.5 m/s`、炸弹包、UPDF、三重 CRC）与 FAT32 U 盘回滚包。 |
+| **🛡️ 分层安全门禁 + 原厂一键切回** | 车机 App / 手机控台一键切换原厂界面、原厂 FOTA 升级自动让权；保留全部 `SafetyGuard` 硬门禁（车速 `> 0.5 m/s`、炸弹包、UPDF、三重 CRC）与 FAT32 U 盘回滚包。 |
 | **📱 手机扫码控台 & 一键 OTA 提取** | 局域网 18080 端口手机控台支持 `/api/v5/preview.jpg` 实时画面预览、换风格、调布局、裁剪壁纸/上传 30 层车模热生效、OTA 原厂包提取与诊断日志导出。 |
 
 ---

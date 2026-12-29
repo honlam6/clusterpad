@@ -49,6 +49,8 @@ public final class ClusterSceneState {
     // Optional visual assets (ClusterPad custom wallpaper, car model, PiP map)
     public Bitmap wallpaperBitmap = null;
     public Bitmap pipMapBitmap = null;
+    public boolean pipFullScreen = false;
+    public boolean pipCoverScale = true;
     public Bitmap carBaseBitmap = null;
     public Bitmap carDoorFlBitmap = null;
     public Bitmap carDoorFrBitmap = null;

@@ -93,19 +93,32 @@ public final class RenderPreviewHost {
         g.draw(new Line2D.Float(x + rad, y + 0.5f, x + w - rad, y + 0.5f));
     }
 
-    /** Composites OEM NomCar + closed tailgate (or open tailgate) accurately. */
+    /** Loads an asset PNG from bundled nomcar_default directory. */
+    private static BufferedImage loadNomCarAsset(String name) {
+        try {
+            File f = new File("android-app/assets/nomcar_default/" + name);
+            if (f.exists()) return ImageIO.read(f);
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /** Composites built-in yellow Yep Plus NomCar + closed/open tailgate accurately. */
     private static BufferedImage loadCompositeCar(boolean tailOpen) {
         try {
-            File baseF = new File("firmware/img_NomCar.png");
+            File baseF = new File("android-app/assets/nomcar_default/NomCar.png");
+            if (!baseF.exists()) baseF = new File("firmware/img_NomCar.png");
             if (!baseF.exists()) return null;
             BufferedImage base = ImageIO.read(baseF);
             BufferedImage out = new BufferedImage(base.getWidth(), base.getHeight(), BufferedImage.TYPE_INT_ARGB);
             Graphics2D g = out.createGraphics();
             g.drawImage(base, 0, 0, null);
-            File tailF = new File(tailOpen ? "firmware/view_NomCarDoorTailO.png" : "firmware/view_NomCarDoorTailC.png");
+            File tailF = new File("android-app/assets/nomcar_default/"
+                    + (tailOpen ? "NomCarDoorTailO.png" : "NomCarDoorTailC.png"));
+            if (!tailF.exists()) {
+                tailF = new File(tailOpen ? "firmware/view_NomCarDoorTailO.png" : "firmware/view_NomCarDoorTailC.png");
+            }
             if (tailF.exists()) {
                 BufferedImage tail = ImageIO.read(tailF);
-                // Verified from ASSETS_SPEC.md: NomCar (150,216), DoorTailC (176,244) -> dx=26, dy=28
                 g.drawImage(tail, 26, 28, null);
             }
             g.dispose();
@@ -271,23 +284,45 @@ public final class RenderPreviewHost {
                 new Color[] { rgba(0, 0, 0, night ? 185 : 85), rgba(0, 0, 0, night ? 70 : 25), rgba(0, 0, 0, 0) }));
         g.fill(new Ellipse2D.Float(cx - carH * 0.68f, carY + carH * 0.64f, carH * 1.36f, carH * 0.38f));
 
-        // Headlight beams ahead of car when lights on
-        if (night && (sig.hasLamp(VehicleSignals.LAMP_LOW_BEAM) || sig.hasLamp(VehicleSignals.LAMP_HIGH_BEAM))) {
-            Path2D beam = new Path2D.Float();
-            beam.moveTo(cx - carH * 0.28f, carY + carH * 0.10f);
-            beam.lineTo(cx + carH * 0.28f, carY + carH * 0.10f);
-            beam.lineTo(cx + carH * 0.62f, topY);
-            beam.lineTo(cx - carH * 0.62f, topY);
-            beam.closePath();
-            g.setPaint(new LinearGradientPaint(cx, carY + carH * 0.10f, cx, topY,
-                    new float[] { 0f, 1f },
-                    new Color[] { rgba(186, 230, 253, 55), rgba(186, 230, 253, 0) }));
-            g.fill(beam);
-        }
-
         if (carImg != null) {
-            float carW = carH * ((float) carImg.getWidth() / Math.max(1, carImg.getHeight()));
-            g.drawImage(carImg, Math.round(cx - carW * 0.5f), Math.round(carY), Math.round(carW), Math.round(carH), null);
+            float s = carH / 108f;
+            float baseW = 109f * s;
+            float baseX = cx - baseW * 0.5f;
+            float baseY = carY;
+
+            boolean lowOn = sig.hasLamp(VehicleSignals.LAMP_LOW_BEAM);
+            boolean highOn = sig.hasLamp(VehicleSignals.LAMP_HIGH_BEAM);
+            if (highOn) {
+                BufferedImage hb = loadNomCarAsset("NomCarHighBeam.png");
+                if (hb != null) {
+                    g.drawImage(hb, Math.round(baseX + 0f * s), Math.round(baseY - 60f * s),
+                            Math.round(110f * s), Math.round(67f * s), null);
+                }
+            } else if (lowOn) {
+                BufferedImage lb = loadNomCarAsset("NomCarLowBeam.png");
+                if (lb != null) {
+                    g.drawImage(lb, Math.round(baseX + 1f * s), Math.round(baseY - 61f * s),
+                            Math.round(106f * s), Math.round(75f * s), null);
+                }
+            }
+
+            g.drawImage(carImg, Math.round(baseX), Math.round(baseY), Math.round(baseW), Math.round(carH), null);
+
+            if (lowOn || highOn) {
+                Composite oldC = g.getComposite();
+                g.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.65f));
+                BufferedImage bl = loadNomCarAsset("NomCarBrakeL.png");
+                BufferedImage br = loadNomCarAsset("NomCarBrakeR.png");
+                if (bl != null) {
+                    g.drawImage(bl, Math.round(baseX + 13f * s), Math.round(baseY + 63f * s),
+                            Math.round(18f * s), Math.round(20f * s), null);
+                }
+                if (br != null) {
+                    g.drawImage(br, Math.round(baseX + 79f * s), Math.round(baseY + 63f * s),
+                            Math.round(16f * s), Math.round(20f * s), null);
+                }
+                g.setComposite(oldC);
+            }
         }
     }
 

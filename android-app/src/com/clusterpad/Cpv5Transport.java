@@ -176,19 +176,30 @@ public final class Cpv5Transport {
     }
 
     private Bitmap pipCopyBitmap;
+    private Canvas pipCopyCanvas;
 
     public void setPipMapBitmap(Bitmap src) {
+        setPipMapBitmap(src, false, true);
+    }
+
+    public void setPipMapBitmap(Bitmap src, boolean fullScreen, boolean coverScale) {
         synchronized (scene) {
             if (src == null || src.isRecycled()) {
                 scene.pipMapBitmap = null;
+                scene.pipFullScreen = false;
             } else {
                 int w = src.getWidth(), h = src.getHeight();
-                if (pipCopyBitmap == null || pipCopyBitmap.isRecycled()
-                        || pipCopyBitmap.getWidth() != w || pipCopyBitmap.getHeight() != h) {
-                    pipCopyBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+                if (w > 0 && h > 0) {
+                    if (pipCopyBitmap == null || pipCopyBitmap.isRecycled()
+                            || pipCopyBitmap.getWidth() != w || pipCopyBitmap.getHeight() != h) {
+                        pipCopyBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                        pipCopyCanvas = new Canvas(pipCopyBitmap);
+                    }
+                    pipCopyCanvas.drawBitmap(src, 0f, 0f, null);
+                    scene.pipMapBitmap = pipCopyBitmap;
+                    scene.pipFullScreen = fullScreen;
+                    scene.pipCoverScale = coverScale;
                 }
-                new Canvas(pipCopyBitmap).drawBitmap(src, 0, 0, null);
-                scene.pipMapBitmap = pipCopyBitmap;
             }
         }
         dirty = true;
@@ -444,12 +455,13 @@ public final class Cpv5Transport {
                 long now = System.currentTimeMillis();
                 OutputStream vos = vidOut;
                 boolean streaming = (vos != null && displayEnabled);
-                long minInterval = streaming ? 50L : 120L;   // ~20fps when streaming, <=8fps when editing offline
+                boolean casting = (scene.pipMapBitmap != null);
+                long minInterval = streaming ? (casting ? 36L : 50L) : 120L;
                 long idleRefresh = streaming ? 800L : 2000L; // keepalive/clock refresh
                 long elapsed = now - lastRenderMs;
                 boolean needRender = (dirty && elapsed >= minInterval) || elapsed >= idleRefresh;
                 if (!needRender) {
-                    Thread.sleep(streaming ? 12 : 40);
+                    Thread.sleep(streaming ? 8 : 40);
                     continue;
                 }
                 dirty = false;

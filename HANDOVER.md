@@ -24,9 +24,9 @@
 
 ### 关键构建产物 SHA-256（v5.0 `main` 基准）
 
-- v5.0 硬解引擎固件 `firmware/update_v5.bin`（及 `android-app/assets/base_v5_update.bin`）：`9430d2e458e1d2f942392698cd63b90883d9a1d53d40bbbb016df7198f54d8b3`（`20551616 B`，代码段 `fw[0x40:roma_off]` SHA-256 = `1b767f72531b734cccb13cece44cad84b6083086f240b90226675a83006821f4`，`.text` `3772 B`，`suspect branches: 0`）
-- v5.0 刷机包 `firmware/cluster_ICsystem_v5.zip`：`0a6673d56aad732312d69d6d486250f4c518588cf5743d072b8222bb4bf1630a`（`11 MB`）
-- 签名安装包 `releases/ClusterPad_v5.0_release.apk`（v5.0 / code 51，APK v3 签名）：`650340aa58b318b7d0b9d55c396b569902e22ca603090d0f70c7010fd559c510`（`39 MB`）
+- v5.0 硬解引擎固件 `firmware/update_v5.bin`（及 `android-app/assets/base_v5_update.bin`）：`82439243863314cda5a153736bf0908fe7d511943af3e3d55a93d3c79592356a`（`20551616 B`，代码段 `fw[0x40:roma_off]` SHA-256 = `11ff731b5ba25217ede0e6f9e9be78996bfb86ee6be6b99e81657018799b120a`，`.text` `3644 B`，`suspect branches: 0`）
+- v5.0 刷机包 `firmware/cluster_ICsystem_v5.zip`：`d2aa50214f967ab9dbf88428317a465454e63f19212e5cf6eee0c2ecb45dfcfe`（`11 MB`）
+- 签名安装包 `releases/ClusterPad_v5.0_release.apk`（v5.0 / code 51，APK v3 签名）：见最新 GitHub Release `v5.0` 的 `SHA256SUMS.txt`
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---
@@ -35,10 +35,11 @@
 
 ### 2.0g v5.0 宿主端全帧渲染 + 硬件 JPEG 解码架构（2026-12-29，实车验证通过并合入 `main`）
 - **实车联调根因修复与全面精修**：
-  1. **原厂与 v5 每 1.1 秒来回闪烁根因**：FreeRTOS-Plus-TCP `FreeRTOS_recv` 正常超时返回 `0`（非 `-11`），已改为 `if (r == 0 || r == CP5_FRT_EAGAIN) continue; if (r < 0) break;`，并默认 `display_allowed=1` 首帧直进 v5。
+  1. **原厂与 v5 每 1.1 秒来回闪烁根因**：FreeRTOS-Plus-TCP `FreeRTOS_recv` 正常超时返回 `0`（非 `-11`），已改为 `if (r == 0 || r == CP5_FRT_EAGAIN) continue; if (r < 0) break;`，并默认 `display_allowed=1` 首帧直进 v5；移除方向盘三击切原厂逻辑（仅保留翻页切副卡）。
   2. **`mfc_jpegdec` 40B 结构体偏移 & LCD Layer 1 开关**：经 `analysis/app.asm` 核验修正 `width@+0x20, height@+0x22`；显示视频时关闭原厂 Layer 1 并同步双层，还原原厂先开 Layer 1 再关 Layer 0；移除会被原厂清零的 `REG_ANIM_DONE` 门禁。
-  3. **30 层车模车门/大灯/刹车/倒车/转向灯像素级对齐**：`ClusterRenderEngine.drawCarStage` 严格按 `AssetSpec.java` 相对 `(150, 216)` 109×108 坐标空间贴合全部车门与车灯（近/远光在 `dy=-61/-67` 车头正前方，不再误拉伸到车尾）。
-  4. **车载 LCD 可读性与视觉全面精修**：拉高昼/夜双配色文字对比度；修复 `pFill` 半透明残留导致的封面蒙雾并将专辑封面升为 `256×256 ARGB_8888`；自定义壁纸自适应高对比度遮罩（夜 `0xAA040812` / 昼 `0xB8EEF3FA`）；打通顶部「跟随/白天/夜间」与 `Cpv5Transport` 持久化；修复 `Taycan Chrono` 电机转速间距；重绘 `Aurora Wing` 非重叠斜翼光柱；`MainActivity` 预览区扩至 60/40、双排大按钮、精简 Tab ②/③ 去除旧版 v4.x 冗余项。
+  3. **默认内置黄色悦也 Plus 30 层车模 + 车灯精准对齐**：`CarModelAssetLoader` 在无用户导入车模时自动回退加载 APK 内置 `assets/nomcar_default/` 黄色车模（首次下载打开即见完整车模，不再显示占位方框）；`ClusterRenderEngine.drawCarStage` 修正远光 `dy=-60`（消除车头暗缝）、左右刹车灯 `(13,63)/(79,63)` 居中对准圆形尾灯，示宽灯改用左右圆形尾灯柔光（不再用横向红条横穿备胎）。
+  4. **v5.0 原生高清投屏（全屏 + 圈选区域双适配）**：`StreamingController` 在 v5 模式改为 `MediaProjection` 原生 `1280×720` 采集 + 32-bit `ARGB_8888` 零降采样直出（彻底摆脱旧版 `480×320` / `RGB_565` 模糊），`Cpv5Transport` 升级 `ARGB_8888` 缓存与 ~27fps 推流节奏，`ClusterRenderEngine` 使用双线性滤波 + 等比 `cover`/`contain` 适配全屏背景与画中画窗口（零拉伸变形）。
+  5. **手机网页控台 & 车机 App 全面去冗余**：`LanLogServer` 升级为 v5.0 极简控台（顶部实时 `/api/v5/preview.jpg` 预览、4 套旗舰风格、日夜同步 `Cpv5Transport`、原厂/v5 切换、高清投屏、免重刷壁纸与车模热换），彻底移除旧版 v3/v4 死按钮与误导性刷写提示；同步更新 `README.md` 黄色车模实机预览图。
 - **立项背景**：v4.x 依赖盲猜 AWTK 控件像素坐标、受限于 ROMA 静态资源且无法离线 1:1 视觉验收。v5.0 改为 **Android 宿主端 `Canvas` 全帧渲染 `1280×480` + 仪表端仅做 AMT630HV100 硬件 MFC JPEG 解码与 176B 车况透传**，所有视觉与逻辑集中在 App 端，换主题/换车模/换壁纸/调布局均毫秒级实时生效，无需再重刷仪表固件。
 - **E260S (`HV10260P`) 硬件符号核验（`analysis/verify_e260s_v5_symbols.py` + `firmware/e260s_v5_syms.h`）**：
   - 全部 35 个函数、2 个 Hook、9 个全局地址均直接对照 `analysis/app.asm` / `analysis/app_cluster.bin` 核验（0 缺失、0 歧义）。

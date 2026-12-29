@@ -39,26 +39,27 @@ public final class CarModelAssetLoader {
         }
         wallpaper = decodeIfExists(wpFile, wallpaper);
 
-        // 2. Custom car model layers — primary path files/nomcar/NomCar.png
+        // 2. Custom car model layers — primary files/nomcar/, legacy files/custom_car/,
+        //    bundled fallback assets/nomcar_default/ (yellow Yep Plus out-of-the-box!).
         File carDir = new File(ctx.getFilesDir(), "nomcar");
         File legacyCarDir = new File(ctx.getFilesDir(), "custom_car");
-        carBase      = decodeFirstExists(new File(carDir, "NomCar.png"), new File(legacyCarDir, "NomCar.png"), carBase);
-        doorFl       = decodeFirstExists(new File(carDir, "NomCarDoorLeftFO.png"), new File(legacyCarDir, "NomCarDoorLeftFO.png"), doorFl);
-        doorFr       = decodeFirstExists(new File(carDir, "NomCarDoorRightFO.png"), new File(legacyCarDir, "NomCarDoorRightFO.png"), doorFr);
-        doorRl       = decodeFirstExists(new File(carDir, "NomCarDoorLeftRO.png"), new File(legacyCarDir, "NomCarDoorLeftRO.png"), doorRl);
-        doorRr       = decodeFirstExists(new File(carDir, "NomCarDoorRightRO.png"), new File(legacyCarDir, "NomCarDoorRightRO.png"), doorRr);
-        doorTail     = decodeFirstExists(new File(carDir, "NomCarDoorTailO.png"), new File(legacyCarDir, "NomCarDoorTailO.png"), doorTail);
-        doorTailC    = decodeFirstExists(new File(carDir, "NomCarDoorTailC.png"), new File(legacyCarDir, "NomCarDoorTailC.png"), doorTailC);
-        lowBeam      = decodeFirstExists(new File(carDir, "NomCarLowBeam.png"), new File(legacyCarDir, "NomCarLowBeam.png"), lowBeam);
-        highBeam     = decodeFirstExists(new File(carDir, "NomCarHighBeam.png"), new File(legacyCarDir, "NomCarHighBeam.png"), highBeam);
-        brake        = decodeFirstExists(new File(carDir, "NomCarBrakeH.png"), new File(legacyCarDir, "NomCarBrakeH.png"), brake);
-        brakeL       = decodeFirstExists(new File(carDir, "NomCarBrakeL.png"), new File(legacyCarDir, "NomCarBrakeL.png"), brakeL);
-        brakeR       = decodeFirstExists(new File(carDir, "NomCarBrakeR.png"), new File(legacyCarDir, "NomCarBrakeR.png"), brakeR);
-        reverseLight = decodeFirstExists(new File(carDir, "NomCarReversingLight.png"), new File(legacyCarDir, "NomCarReversingLight.png"), reverseLight);
-        rearFog      = decodeFirstExists(new File(carDir, "NomCarRearFog.png"), new File(legacyCarDir, "NomCarRearFog.png"), rearFog);
-        posLight     = decodeFirstExists(new File(carDir, "NomCarPosition_DoorClose.png"), new File(legacyCarDir, "NomCarPosition_DoorClose.png"), posLight);
-        turnL        = decodeFirstExists(new File(carDir, "NomCarTurnLeft.png"), new File(legacyCarDir, "NomCarTurnLeft.png"), turnL);
-        turnR        = decodeFirstExists(new File(carDir, "NomCarTurnRight_FCRC.png"), new File(legacyCarDir, "NomCarTurnRight_FCRC.png"), turnR);
+        carBase      = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCar.png", carBase);
+        doorFl       = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarDoorLeftFO.png", doorFl);
+        doorFr       = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarDoorRightFO.png", doorFr);
+        doorRl       = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarDoorLeftRO.png", doorRl);
+        doorRr       = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarDoorRightRO.png", doorRr);
+        doorTail     = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarDoorTailO.png", doorTail);
+        doorTailC    = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarDoorTailC.png", doorTailC);
+        lowBeam      = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarLowBeam.png", lowBeam);
+        highBeam     = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarHighBeam.png", highBeam);
+        brake        = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarBrakeH.png", brake);
+        brakeL       = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarBrakeL.png", brakeL);
+        brakeR       = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarBrakeR.png", brakeR);
+        reverseLight = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarReversingLight.png", reverseLight);
+        rearFog      = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarRearFog.png", rearFog);
+        posLight     = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarPosition_DoorClose.png", posLight);
+        turnL        = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarTurnLeft.png", turnL);
+        turnR        = decodeCarLayer(ctx, carDir, legacyCarDir, "NomCarTurnRight_FCRC.png", turnR);
 
         applyTo(st);
     }
@@ -68,9 +69,28 @@ public final class CarModelAssetLoader {
         lastNightMode = -1;
     }
 
-    private static Bitmap decodeFirstExists(File primary, File fallback, Bitmap prev) {
-        if (primary != null && primary.exists() && primary.length() > 0) return decodeIfExists(primary, prev);
-        return decodeIfExists(fallback, prev);
+    private static Bitmap decodeCarLayer(Context ctx, File primaryDir, File legacyDir, String fileName, Bitmap prev) {
+        File primary = new File(primaryDir, fileName);
+        if (primary.exists() && primary.length() > 0) return decodeIfExists(primary, prev);
+        File legacy = new File(legacyDir, fileName);
+        if (legacy.exists() && legacy.length() > 0) return decodeIfExists(legacy, prev);
+        return decodeAsset(ctx, "nomcar_default/" + fileName, prev);
+    }
+
+    private static Bitmap decodeAsset(Context ctx, String assetPath, Bitmap prev) {
+        if (ctx == null) return prev;
+        java.io.InputStream is = null;
+        try {
+            is = ctx.getAssets().open(assetPath);
+            Bitmap bm = BitmapFactory.decodeStream(is);
+            if (bm != null) return bm;
+        } catch (Throwable ignored) {
+        } finally {
+            if (is != null) {
+                try { is.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return prev;
     }
 
     private void applyTo(ClusterSceneState st) {

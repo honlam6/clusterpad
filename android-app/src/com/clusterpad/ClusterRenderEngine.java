@@ -32,6 +32,7 @@ public final class ClusterRenderEngine {
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rf = new RectF();
+    private final RectF rf2 = new RectF();
     private final Rect srcR = new Rect();
     private final Path path = new Path();
 
@@ -167,21 +168,77 @@ public final class ClusterRenderEngine {
         }
 
         if (bgR != null && bgR.visible && st.pipMapBitmap != null && !st.pipMapBitmap.isRecycled()) {
-            WidgetRect carR = layout.get(ClusterWidgetId.CAR_STAGE);
-            if (carR != null) {
-                srcR.set(0, 0, st.pipMapBitmap.getWidth(), st.pipMapBitmap.getHeight());
-                rf.set(carR.x, carR.y, carR.x + carR.w, carR.y + carR.h);
-                c.save();
-                path.reset();
-                path.addRoundRect(rf, 20f, 20f, Path.Direction.CW);
-                c.clipPath(path);
-                c.drawBitmap(st.pipMapBitmap, srcR, rf, null);
-                c.restore();
-                pStroke.setShader(null);
-                pStroke.setStrokeWidth(2f);
-                pStroke.setColor(ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.55f : 0.40f));
-                c.drawRoundRect(rf, 20f, 20f, pStroke);
+            pFill.setShader(null);
+            pFill.setAlpha(255);
+            pFill.setFilterBitmap(true);
+            pFill.setDither(true);
+            if (st.pipFullScreen) {
+                rf.set(0f, 0f, W, H);
+                drawAspectAdaptedBitmap(c, st.pipMapBitmap, rf, st.pipCoverScale);
+                // Subtle top/bottom HUD readability scrims for full-screen casting
+                pFill.setShader(new LinearGradient(0, 0, 0, 62f,
+                        0xB803060D, 0x0003060D, Shader.TileMode.CLAMP));
+                c.drawRect(0, 0, W, 62f, pFill);
+                pFill.setShader(new LinearGradient(0, H - 72f, 0, H,
+                        0x0003060D, 0xB803060D, Shader.TileMode.CLAMP));
+                c.drawRect(0, H - 72f, W, H, pFill);
+                pFill.setShader(null);
+            } else {
+                WidgetRect carR = layout.get(ClusterWidgetId.CAR_STAGE);
+                if (carR != null) {
+                    rf.set(carR.x, carR.y, carR.x + carR.w, carR.y + carR.h);
+                    c.save();
+                    path.reset();
+                    path.addRoundRect(rf, 20f, 20f, Path.Direction.CW);
+                    c.clipPath(path);
+                    pFill.setColor(0xFF060B14);
+                    c.drawRect(rf, pFill);
+                    drawAspectAdaptedBitmap(c, st.pipMapBitmap, rf, st.pipCoverScale);
+                    c.restore();
+                    pStroke.setShader(null);
+                    pStroke.setStrokeWidth(2f);
+                    pStroke.setColor(ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.55f : 0.40f));
+                    c.drawRoundRect(rf, 20f, 20f, pStroke);
+                }
             }
+        }
+    }
+
+    /** Aspect-ratio-preserving high-quality bilinear draw (zero distortion for full-screen or cropped cast). */
+    private void drawAspectAdaptedBitmap(Canvas c, Bitmap bm, RectF dst, boolean cover) {
+        int bw = bm.getWidth(), bh = bm.getHeight();
+        float dw = dst.width(), dh = dst.height();
+        if (bw <= 0 || bh <= 0 || dw <= 1f || dh <= 1f) return;
+        float srcAsp = bw / (float) bh;
+        float dstAsp = dw / dh;
+        pFill.setShader(null);
+        pFill.setAlpha(255);
+        pFill.setFilterBitmap(true);
+        if (cover) {
+            if (srcAsp > dstAsp) {
+                int cropW = Math.max(1, Math.round(bh * dstAsp));
+                int x0 = Math.max(0, (bw - cropW) / 2);
+                srcR.set(x0, 0, Math.min(bw, x0 + cropW), bh);
+            } else {
+                int cropH = Math.max(1, Math.round(bw / dstAsp));
+                int y0 = Math.max(0, (bh - cropH) / 2);
+                srcR.set(0, y0, bw, Math.min(bh, y0 + cropH));
+            }
+            c.drawBitmap(bm, srcR, dst, pFill);
+        } else {
+            srcR.set(0, 0, bw, bh);
+            float fw, fh;
+            if (srcAsp > dstAsp) {
+                fw = dw;
+                fh = dw / srcAsp;
+            } else {
+                fh = dh;
+                fw = dh * srcAsp;
+            }
+            float lx = dst.left + (dw - fw) * 0.5f;
+            float ty = dst.top + (dh - fh) * 0.5f;
+            rf2.set(lx, ty, lx + fw, ty + fh);
+            c.drawBitmap(bm, srcR, rf2, pFill);
         }
     }
 
@@ -751,11 +808,11 @@ public final class ClusterRenderEngine {
             float baseX = cx - baseW * 0.5f;
             float baseY = carY;
 
-            // 1. Front headlights (ABOVE car front, dy = -61 / -67 in 109x108 space!)
+            // 1. Front headlights (ABOVE car front, seamless with front hood)
             boolean lowOn = (sig.lightMask & VehicleSignals.LIGHT_LOW_BEAM) != 0 || sig.hasLamp(VehicleSignals.LAMP_LOW_BEAM);
             boolean highOn = (sig.lightMask & VehicleSignals.LIGHT_HIGH_BEAM) != 0 || sig.hasLamp(VehicleSignals.LAMP_HIGH_BEAM);
             if (highOn && st.carHighBeamBitmap != null && !st.carHighBeamBitmap.isRecycled()) {
-                drawCarLayer(c, st.carHighBeamBitmap, baseX, baseY, s, 1f, -67f, 110f, 67f);
+                drawCarLayer(c, st.carHighBeamBitmap, baseX, baseY, s, 0f, -60f, 110f, 67f);
             } else if (lowOn && st.carLowBeamBitmap != null && !st.carLowBeamBitmap.isRecycled()) {
                 drawCarLayer(c, st.carLowBeamBitmap, baseX, baseY, s, 1f, -61f, 106f, 75f);
             } else if (pal.isNight && (lowOn || highOn)) {
@@ -786,14 +843,22 @@ public final class ClusterRenderEngine {
             if ((sig.doorMask & VehicleSignals.DOOR_RL) != 0) drawCarLayer(c, st.carDoorRlBitmap, baseX, baseY, s, -10f, 11f, 37f, 43f);
             if ((sig.doorMask & VehicleSignals.DOOR_RR) != 0) drawCarLayer(c, st.carDoorRrBitmap, baseX, baseY, s, 83f, 11f, 37f, 43f);
 
-            // 4. Rear position, brake, reverse, rear-fog & turn signals (exact AssetSpec custom offsets)
-            if ((sig.lightMask & VehicleSignals.LIGHT_POSITION) != 0 || lowOn) {
-                drawCarLayer(c, st.carPosLightBitmap, baseX, baseY, s, 21f, 68f, 68f, 16f);
-            }
-            if ((sig.lightMask & VehicleSignals.LIGHT_BRAKE) != 0) {
+            // 4. Rear position, brake, reverse, rear-fog & turn signals
+            //    Position lights glow softly on the two round taillights (no horizontal bar across the spare tire!).
+            boolean brakeOn = (sig.lightMask & VehicleSignals.LIGHT_BRAKE) != 0;
+            boolean posOn = (sig.lightMask & VehicleSignals.LIGHT_POSITION) != 0 || lowOn || highOn;
+            if (brakeOn) {
                 drawCarLayer(c, st.carBrakeBitmap, baseX, baseY, s, 40f, 36f, 29f, 9f);
-                drawCarLayer(c, st.carBrakeLeftBitmap, baseX, baseY, s, 16f, 62f, 18f, 20f);
-                drawCarLayer(c, st.carBrakeRightBitmap, baseX, baseY, s, 77f, 62f, 16f, 20f);
+                drawCarLayer(c, st.carBrakeLeftBitmap, baseX, baseY, s, 13f, 63f, 18f, 20f);
+                drawCarLayer(c, st.carBrakeRightBitmap, baseX, baseY, s, 79f, 63f, 16f, 20f);
+            } else if (posOn) {
+                if ((st.carBrakeLeftBitmap != null && !st.carBrakeLeftBitmap.isRecycled())
+                        || (st.carBrakeRightBitmap != null && !st.carBrakeRightBitmap.isRecycled())) {
+                    drawCarLayerAlpha(c, st.carBrakeLeftBitmap, baseX, baseY, s, 13f, 63f, 18f, 20f, 165);
+                    drawCarLayerAlpha(c, st.carBrakeRightBitmap, baseX, baseY, s, 79f, 63f, 16f, 20f, 165);
+                } else {
+                    drawCarLayer(c, st.carPosLightBitmap, baseX, baseY, s, 21f, 68f, 68f, 16f);
+                }
             }
             if ((sig.lightMask & VehicleSignals.LIGHT_REVERSE) != 0 || sig.gear == 'R') {
                 drawCarLayer(c, st.carReverseBitmap, baseX, baseY, s, 41f, 78f, 26f, 12f);
@@ -821,12 +886,18 @@ public final class ClusterRenderEngine {
 
     private void drawCarLayer(Canvas c, Bitmap bm, float baseX, float baseY, float s,
                               float dx, float dy, float w, float h) {
+        drawCarLayerAlpha(c, bm, baseX, baseY, s, dx, dy, w, h, 255);
+    }
+
+    private void drawCarLayerAlpha(Canvas c, Bitmap bm, float baseX, float baseY, float s,
+                                   float dx, float dy, float w, float h, int alpha) {
         if (bm == null || bm.isRecycled()) return;
         pFill.setShader(null);
-        pFill.setAlpha(255);
+        pFill.setAlpha(alpha);
         srcR.set(0, 0, bm.getWidth(), bm.getHeight());
         rf.set(baseX + dx * s, baseY + dy * s, baseX + (dx + w) * s, baseY + (dy + h) * s);
         c.drawBitmap(bm, srcR, rf, pFill);
+        if (alpha != 255) pFill.setAlpha(255);
     }
 
     private void drawBitmapFit(Canvas c, Bitmap bm, RectF dst) {
