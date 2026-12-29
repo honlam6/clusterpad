@@ -472,10 +472,16 @@ static uint16_t cp5_htons(uint16_t v) {
 
 static int cp5_recv_exact(void *sock, uint8_t *buf, uint32_t n) {
     uint32_t got = 0U;
+    uint32_t timeouts = 0U;
     while (got < n) {
         int r = ((fn_fr_recv_t)FN_FR_RECV)(sock, buf + got, n - got, 0U);
-        if (r == CP5_FRT_EAGAIN) return 0; /* timeout */
-        if (r <= 0) return -1;
+        if (r == 0 || r == CP5_FRT_EAGAIN) {
+            /* FreeRTOS-Plus-TCP returns 0 on normal SO_RCVTIMEO; wait for remaining bytes */
+            if (++timeouts >= 15U) return -1;
+            continue;
+        }
+        if (r < 0) return -1;
+        timeouts = 0U;
         got += (uint32_t)r;
     }
     return (int)got;
@@ -523,8 +529,8 @@ static void cp5_ctrl_task(void *param) {
                 if (((fn_fr_send_t)FN_FR_SEND)(s, tx_buf, tn, 0U) <= 0) break;
             }
             int r = ((fn_fr_recv_t)FN_FR_RECV)(s, rx_hdr, CP5_HDR_BYTES, 0U);
-            if (r == CP5_FRT_EAGAIN) continue;
-            if (r <= 0) break;
+            if (r == 0 || r == CP5_FRT_EAGAIN) continue; /* Normal 50ms timeout */
+            if (r < 0) break;
             if ((uint32_t)r < CP5_HDR_BYTES) {
                 if (cp5_recv_exact(s, rx_hdr + r, CP5_HDR_BYTES - (uint32_t)r) <= 0) break;
             }
@@ -571,8 +577,8 @@ static void cp5_vid_task(void *param) {
         for (;;) {
             cp5_watchdog_tick();
             int r = ((fn_fr_recv_t)FN_FR_RECV)(s, hdr, CP5_HDR_BYTES, 0U);
-            if (r == CP5_FRT_EAGAIN) continue;
-            if (r <= 0) break;
+            if (r == 0 || r == CP5_FRT_EAGAIN) continue; /* Normal 200ms timeout; watchdog handles >3s stall */
+            if (r < 0) break;
             if ((uint32_t)r < CP5_HDR_BYTES) {
                 if (cp5_recv_exact(s, hdr + r, CP5_HDR_BYTES - (uint32_t)r) <= 0) break;
             }

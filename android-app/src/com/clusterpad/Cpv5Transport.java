@@ -217,7 +217,7 @@ public final class Cpv5Transport {
                 while (running.get()) {
                     Socket s = ss.accept();
                     s.setTcpNoDelay(true);
-                    s.setSoTimeout(5000);
+                    s.setSoTimeout(8000);
                     ctrlSock = s;
                     ctrlOut = s.getOutputStream();
                     ctrlConnected = true;
