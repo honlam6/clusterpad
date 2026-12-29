@@ -240,10 +240,9 @@ public class ClusterBridgeService extends Service {
         AmapJsonAidlBridge.get().start(this);
         UsageStats.reportAsync(this);
         PermissionAutoGrant.ensure(this);
-        ReverseChannel.get().ensureStarted(this);
+        Cpv5Transport.get().start(this);
         if (!listenersAttached) {
             listenersAttached = true;
-            ReverseChannel.get().addListener(revListener);
             Protocol.fromPrefs(this).addListener(senderListener);
         }
         ui.post(watchdog);
@@ -251,7 +250,7 @@ public class ClusterBridgeService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        ReverseChannel.get().ensureStarted(this);
+        Cpv5Transport.get().start(this);
         return START_STICKY;
     }
 
@@ -277,6 +276,7 @@ public class ClusterBridgeService extends Service {
             psmapBridge = null;
         }
         AmapJsonAidlBridge.get().stop();
+        Cpv5Transport.get().stop();
         if (registered) {
             try { unregisterReceiver(amapReceiver); } catch (Exception ignored) {}
             registered = false;

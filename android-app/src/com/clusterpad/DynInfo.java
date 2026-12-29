@@ -19,6 +19,9 @@ public final class DynInfo {
     private static volatile String trafficText = "", limitText = "";
     private static volatile int limitKmh = 0, curSpeedKmh = -1;
 
+    public static String getTrafficText() { return trafficText; }
+    public static int getLimitKmh() { return limitKmh; }
+
     private static Protocol.Sender sender(Context ctx) {
         return Protocol.fromPrefs(ctx);
     }
@@ -37,6 +40,7 @@ public final class DynInfo {
         if (text.equals(trafficText)) return;
         trafficText = text;
         trafficAt = nowMs();
+        Cpv5Transport.get().markDirty();
         push(ctx);
     }
 
@@ -47,11 +51,13 @@ public final class DynInfo {
         String text = DynInfo.limitKmh > 0 ? ("限速 " + DynInfo.limitKmh) : "";
         if (text.equals(limitText)) {
             if (text.isEmpty()) return;
+            Cpv5Transport.get().markDirty();
             push(ctx); // color may change when speed crosses the limit
             return;
         }
         limitText = text;
         limitAt = text.isEmpty() ? 0 : nowMs();
+        Cpv5Transport.get().markDirty();
         push(ctx);
     }
 

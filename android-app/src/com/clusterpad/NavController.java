@@ -941,6 +941,7 @@ public class NavController {
 
     private static void pushNavCard(Context ctx, String iconRes, String turn,
                                     String road, String remain, String eta) {
+        Cpv5Transport.get().markDirty();
         ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
         List<byte[]> f = new ArrayList<>();
         f.addAll(UiStyle.navStyleFrames(ctx));
