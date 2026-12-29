@@ -5,7 +5,7 @@
 **宝骏悦也 Plus（SGMW E260S）组合仪表开源定制引擎与车机联动控制中心**
 
 [![Release](https://img.shields.io/github/v/release/honlam6/e260s-clusterpad?style=flat-square&color=2575fc)](https://github.com/honlam6/e260s-clusterpad/releases/latest)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](./LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg?style=flat-square)](./LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/honlam6/e260s-clusterpad/release.yml?style=flat-square&label=CI%20%26%20Build)](https://github.com/honlam6/e260s-clusterpad/actions)
 [![Platform](https://img.shields.io/badge/Cluster-AMT630HV100%20%7C%20FreeRTOS%20%2B%20AWTK-0e9f6e?style=flat-square)](#-系统架构)
 [![HeadUnit](https://img.shields.io/badge/HeadUnit-Android%209%20%7C%20Zero--Root%20FOTA-6366f1?style=flat-square)](#-快速上手)
@@ -19,7 +19,7 @@
 > [!CAUTION]
 > ## ⚠️ 免责声明与适用车型说明（必读 / Disclaimer）
 >
-> 1. **仅供个人学习与技术研究**：本项目按 **GNU GPL v3.0** 协议开源，**仅限个人学习、研究与非商业交流**，与上汽通用五菱（SGMW）及其关联方无任何官方隶属、授权或合作关系，禁止用于任何商业盈利或违规用途。
+> 1. **仅供个人学习与技术研究**：本项目采用 **PolyForm Noncommercial License 1.0.0**（非商业许可），**仅限个人学习、研究与非商业交流**，与上汽通用五菱（SGMW）及其关联方无任何官方隶属、授权或合作关系，禁止用于任何商业盈利、收费刷机或违规用途。
 > 2. **仅在单一车型实车验证**：本项目目前**仅在「2024 款宝骏悦也 Plus 旗舰版（SGMW E260S）」**上完成完整实车测试与日常使用验证。**其他年份、配置、版本或同平台车型均未实测**，其仪表固件函数偏移、硬件屏幕及协议可能存在差异，**切勿盲目刷写！**
 > 3. **刷写风险完全自负**：本项目涉及对原厂组合仪表固件（UPDF / ROMA）的逆向分析、资源替换、内存补丁及车机联动。刷写固件存在导致仪表黑屏、变砖、功能异常或影响原厂质保的风险；强制刷入（「坚持刷入」）仅在用户明确知悉风险后自行选择。**下载、编译、安装、使用或刷写本项目的全部技术、法律及行车安全风险均由用户自行承担，作者与贡献者不对任何直接或间接损失承担责任。**
 > 4. **行车安全红线**：
@@ -176,5 +176,5 @@ cd android-app && bash build_apk.sh
 
 ## 📄 开源协议
 
-本项目基于 **[GNU General Public License v3.0 (GPLv3)](./LICENSE)** 协议开源。
-这意味着你可以自由使用、学习、修改与分发本项目代码，但任何衍生作品同样必须以 GPLv3 协议开放源码，并保留原作者版权与免责声明。
+本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（非商业许可协议，官方文本见 <https://polyformproject.org/licenses/noncommercial/1.0.0/>）。
+仅限个人学习、技术研究与非商业用途，严禁用于任何商业盈利、收费刷机或未经授权的商业分发。

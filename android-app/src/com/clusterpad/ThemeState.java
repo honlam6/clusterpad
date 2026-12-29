@@ -186,8 +186,8 @@ public class ThemeState {
         f.add(Protocol.setColor(Protocol.ID_LYRIC3, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC4, p.lyricOth));
         f.add(Protocol.setColor(Protocol.ID_LYRIC5, p.lyricOth));
-        f.add(Protocol.setColor(Protocol.ID_LYRIC2B, p.lyricCur));
-        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, true));
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
         sender.sendAllForce(f);
     }
 

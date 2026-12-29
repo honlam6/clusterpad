@@ -38,4 +38,4 @@ cd android-app && bash build_apk.sh
 
 ## 📄 协议说明
 
-提交至本仓库的所有贡献均默认遵循本项目的 **[GNU General Public License v3.0 (GPLv3)](./LICENSE)** 开源协议。
+提交至本仓库的所有贡献均默认遵循本项目的 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（非商业许可协议）。

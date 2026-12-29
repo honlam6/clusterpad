@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v4.7 / 内置全功能固件 v4.2）
+# ClusterPad 交接文档（App v4.8 / 内置全功能固件 v4.2）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -22,8 +22,8 @@
 
 ### 关键固件与 U 盘包 SHA-256（v4.2 基准）
 
-- 完整动态固件 `firmware/update_final.bin`（及 `android-app/assets/base_full_update.bin`）：`259af9e90ecda44e6f2c60920c41943ae97c1a6fa24eb95b2410b3774d556b23`（`15554624 B`，566 ROMA 资源，`driving_page.bin` 364 控件）
-- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`5d3bf52cbfdd8cd76dac19c392cee70f754f887b524aa7a42f0b1352ef7e3e82`（MD5：`458c7818e58043b90a9ca0859d010e1d`）
+- 完整动态固件 `firmware/update_final.bin`（及 `android-app/assets/base_full_update.bin`）：`69c6bb7f55d9a7daca6d065b6fd059a43179a18a710b6b821eb59f86f8cb7781`（`15554816 B`，566 ROMA 资源，`driving_page.bin` 364 控件，去重影）
+- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`e41462a4af0b17644ad7bb2bdf5ee5d05d19cf0541db3043252caeb5619aa686`（MD5：`cdaa585d1025ddd2b030e491f4251b60`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---

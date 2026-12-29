@@ -11,8 +11,8 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "4.7";
-    public static final int APP_VERSION_CODE = 48;
+    public static final String APP_VERSION = "4.8";
+    public static final int APP_VERSION_CODE = 49;
     public static final String BUNDLED_FW_VERSION = "4.2";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
@@ -35,7 +35,7 @@ public final class AppConfig {
             + "2. 目前仅在【2024 款宝骏悦也 Plus 旗舰版 (E260S / HV10260P)】实车完成验证。其他年份、配置或同平台车型硬件/软件偏移可能存在差异，强行刷入存在黑屏、死机、功能异常、影响原厂质保或需 U 盘救砖的风险。\n\n"
             + "3. 任何下载、安装、修改资源、提取固件或刷写操作，均视为用户已充分了解潜在风险并自愿承担全部技术、法律及财产后果；作者与贡献者不对任何直接或间接损失（包括但不限于设备损坏、黑屏变砖、数据丢失、质保失效或交通事故）承担责任。\n\n"
             + "4. 行车安全红线：刷写或回滚前务必将车辆停稳、挂入 P 档、拉紧手刹并保持供电稳定；严禁在车辆行驶途中操作本软件、调整布局、观看投屏或刷写固件。请务必随车常备 FAT32 格式 U 盘原厂回滚救砖包。\n\n"
-            + "5. 本项目基于 GNU GPL v3.0 协议开源，请勿将本软件或衍生作品用于非法破解、收费刷机或违反当地法律法规的用途。";
+            + "5. 本项目采用 PolyForm Noncommercial License 1.0.0（非商业许可），仅限个人学习、研究与非商业使用，严禁用于任何商业盈利、收费刷机或违反当地法律法规的用途。";
 
     public static final String FLASH_DISCLAIMER_TEXT =
             "即将向组合仪表写入固件，请再次确认：\n\n"

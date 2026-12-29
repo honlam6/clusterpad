@@ -662,7 +662,7 @@ public class NavNotificationService extends NotificationListenerService {
             lastMarqueeDisp = disp;
             java.util.List<byte[]> mf = new java.util.ArrayList<>(2);
             mf.add(Protocol.setText(Protocol.ID_LYRIC2, disp));
-            mf.add(Protocol.setText(Protocol.ID_LYRIC2B, disp));
+            mf.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
             Protocol.fromPrefs(this).sendAll(mf);
         }
     }
@@ -707,7 +707,8 @@ public class NavNotificationService extends NotificationListenerService {
         f.add(Protocol.setText(Protocol.ID_LYRIC4, prev2));
         f.add(Protocol.setText(Protocol.ID_LYRIC1, prev));
         f.add(Protocol.setText(Protocol.ID_LYRIC2, lastMarqueeDisp));
-        f.add(Protocol.setText(Protocol.ID_LYRIC2B, lastMarqueeDisp));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, next));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, next2));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
@@ -744,7 +745,8 @@ public class NavNotificationService extends NotificationListenerService {
         f.add(Protocol.setText(Protocol.ID_LYRIC4, s[0]));
         f.add(Protocol.setText(Protocol.ID_LYRIC1, s[1]));
         f.add(Protocol.setText(Protocol.ID_LYRIC2, s[2]));
-        f.add(Protocol.setText(Protocol.ID_LYRIC2B, s[2]));
+        f.add(Protocol.setText(Protocol.ID_LYRIC2B, ""));
+        f.add(Protocol.setVisible(Protocol.ID_LYRIC2B, false));
         f.add(Protocol.setText(Protocol.ID_LYRIC3, s[3]));
         f.add(Protocol.setText(Protocol.ID_LYRIC5, s[4]));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));

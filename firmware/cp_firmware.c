@@ -1552,8 +1552,6 @@ static void cp_mirror_lyric_widget(cp_state_t *st, uint8_t wid, const char *txt)
     else if (wid == 31U) target = SPW_SONG_ARTIST;
     if (target != 0xFFFFFFFFU) {
         cp_sp_set_text(st, st->sp_root_win, target, txt);
-        if (target == SPW_LYR_CUR) cp_sp_set_text(st, st->sp_root_win, SPW_LYR_CUR_B, txt);
-        else if (target == SPW_SONG_TITLE) cp_sp_set_text(st, st->sp_root_win, SPW_SONG_TITLE_B, txt);
     }
 }
 

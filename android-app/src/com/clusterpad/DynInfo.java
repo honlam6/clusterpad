@@ -88,12 +88,10 @@ public final class DynInfo {
             int[] dg = UiStyle.geometry(ctx, Protocol.ID_DYN1);
             f.add(Protocol.setGeometry(Protocol.ID_DYN1, dg[0], dg[1], dg[2], dg[3]));
             f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "16"));
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "text_align_h", "center"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "text_align_h", "left"));
             f.add(Protocol.setStyle(Protocol.ID_DYN1, "bg_color", p.cardBg));
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "border_color",
-                    red ? "#E5484D" : (green ? p.trafficOk : p.cardBorder)));
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "border_width", "1"));
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "round_radius", "12"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "border_width", "0"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "round_radius", "0"));
             f.add(Protocol.setColor(Protocol.ID_DYN1, red ? "#D93025" : (green ? p.trafficOk : p.speedAccent)));
             f.add(Protocol.setText(Protocol.ID_DYN1, trafficText));
             f.add(Protocol.setVisible(Protocol.ID_DYN1, true));
