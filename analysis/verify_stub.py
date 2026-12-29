@@ -132,7 +132,48 @@ def verify_recovery():
     return True
 
 
+def verify_v5():
+    v5_bin = os.path.join(FW_DIR, "update_v5.bin")
+    v5_sym = os.path.join(FW_DIR, "build_v5", "v5_symbols.json")
+    if not os.path.exists(v5_bin):
+        print("SKIP v5 (update_v5.bin not found)")
+        return True
+    print("=== Verifying V5 firmware (update_v5.bin) ===")
+    blob = open(v5_bin, "rb").read()
+    app_off, app_size = struct.unpack_from("<II", blob, 0x1C)
+    syms = json.load(open(v5_sym, "r", encoding="utf-8"))["symbols"]
+
+    w_sched = struct.unpack_from("<I", blob, HOOK2_VA - BASE)[0]
+    w_sub   = struct.unpack_from("<I", blob, HOOK4_VA - BASE)[0]
+    w_awtk  = struct.unpack_from("<I", blob, HOOK3_VA - BASE)[0]
+    op_s, tgt_s = decode_branch(HOOK2_VA, w_sched)
+    op_p, tgt_p = decode_branch(HOOK4_VA, w_sub)
+    assert op_s == 0xEA and tgt_s == syms["cp5_sched_hook"], f"v5 sched hook mismatch: 0x{tgt_s:08x}"
+    assert op_p == 0xEB and tgt_p == syms["cp5_subpage_tramp"], f"v5 subpage hook mismatch: 0x{tgt_p:08x}"
+    assert w_awtk == HOOK3_STOCK, f"v5 must NOT modify AWTK step hook: 0x{w_awtk:08x}"
+
+    code_end_va = int(syms["__code_end"])
+    stub_end_va = int(syms["__stub_end"])
+    assert app_off + app_size >= STUB_OFF + (stub_end_va - STUB_VA), "v5 stub exceeds app partition"
+    stub = blob[STUB_OFF:STUB_OFF + (code_end_va - STUB_VA)]
+    md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+    md.skipdata = True
+    bad = 0
+    for i in md.disasm(stub, STUB_VA):
+        if i.mnemonic in ("bl", "b") and i.op_str.startswith("#0x"):
+            t = int(i.op_str[1:].split(",")[0], 16)
+            if not (STUB_VA <= t < code_end_va) and t not in ALLOWED_EXT:
+                print(f"SUSPECT v5 branch 0x{i.address:08x} -> 0x{t:08x} ({i.mnemonic} {i.op_str})")
+                bad += 1
+    print(f"v5 code bytes: {len(stub)}, suspect branches: {bad}")
+    return bad == 0
+
+
 if __name__ == "__main__":
+    if "--v5" in sys.argv:
+        sys.exit(0 if verify_v5() else 1)
     ok1 = verify_full()
     ok2 = verify_recovery()
-    sys.exit(0 if (ok1 and ok2) else 1)
+    ok3 = verify_v5()
+    sys.exit(0 if (ok1 and ok2 and ok3) else 1)
+
