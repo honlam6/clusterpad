@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500402U /* 'CP' + v4.2 (v4.0 base + NavLimitSign + bold subpages + raw power/40B sub28) */
+#define CP_FW_VER           0x43500403U /* 'CP' + v4.3 (OEM +102.0kW power offset & peak power underflow fix) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -1358,6 +1358,7 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
     uint32_t spd_kmh = w1c & 0xFFFFU;
     int32_t  motor_rpm = (int32_t)(w1c >> 16) - 32768;
     uint32_t pwr_raw = w20 & 0x7FFFU;
+    uint32_t pwr_invalid = (w20 >> 15) & 1U;
     uint32_t volt_v = w20 >> 16;
     uint32_t curr_raw = w24 & 0xFFFFU;
     int32_t  curr_a = (int32_t)curr_raw - 1000;
@@ -1380,12 +1381,16 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
     st->tr_raw_curr = (uint16_t)curr_raw;
 
     int valid_vi = (volt_v >= 100U && volt_v <= 1000U);
-    uint32_t pwr_mag_w = (pwr_raw > 0U && pwr_raw < 3000U) ? (pwr_raw * 100U) : 0U;
-    int32_t p_watts;
-    if (pwr_mag_w > 0U) {
-        p_watts = (curr_a < 0) ? -(int32_t)pwr_mag_w : (int32_t)pwr_mag_w;
-    } else {
-        p_watts = valid_vi ? ((int32_t)volt_v * curr_a) : 0;
+    /* Verified in analysis/app.asm @ 0x20191e20..0x20191f0c:
+     *   bits [14:0] = pwr_raw in 0.1 kW steps with +102.0 kW offset (1020 == 0.0 kW)
+     *   bit  [15]   = 1 means invalid ("---")
+     *   < 1020 -> regen (negative watts), >= 1020 -> discharge (positive watts). */
+    int32_t p_watts = 0;
+    int valid_pwr = (!pwr_invalid && pwr_raw <= 3000U);
+    if (valid_pwr) {
+        p_watts = ((int32_t)pwr_raw - 1020) * 100;
+    } else if (valid_vi) {
+        p_watts = (int32_t)volt_v * curr_a;
     }
 
     if (chrg == 3U) {
@@ -1393,10 +1398,10 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
             st->tr_in_chrg = 1U;
             st->tr_chrg_mws = 0ULL;
         }
-        uint32_t chrg_p_w = (pwr_raw > 0U && pwr_raw < 3000U)
-                ? (pwr_raw * 100U)
-                : (uint32_t)(p_watts < 0 ? -p_watts : p_watts);
-        st->tr_chrg_mws += (uint64_t)chrg_p_w * dt_ms;
+        uint32_t chrg_p_w = (uint32_t)(p_watts < 0 ? -p_watts : p_watts);
+        if (chrg_p_w <= 150000U) {
+            st->tr_chrg_mws += (uint64_t)chrg_p_w * dt_ms;
+        }
         st->tr_prev_pwr_w = 0;
     } else {
         st->tr_in_chrg = 0U;
@@ -1412,13 +1417,16 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
             st->tr_spd_ms += (uint64_t)spd_kmh * dt_ms;
             if (spd_kmh > st->tr_max_spd) st->tr_max_spd = spd_kmh;
         }
-        if (valid_vi) {
+        if (valid_pwr || valid_vi) {
             int32_t avg_p = (p_watts + st->tr_prev_pwr_w) / 2;
             if (avg_p >= 0) {
                 st->tr_dis_mws += (uint64_t)avg_p * dt_ms;
-                if ((uint32_t)p_watts > st->tr_max_pwr_w) st->tr_max_pwr_w = (uint32_t)p_watts;
             } else {
                 st->tr_reg_mws += (uint64_t)(-avg_p) * dt_ms;
+            }
+            /* Only strictly positive discharge power (<= 150 kW) may update peak power. */
+            if (p_watts > 0 && (uint32_t)p_watts <= 150000U && (uint32_t)p_watts > st->tr_max_pwr_w) {
+                st->tr_max_pwr_w = (uint32_t)p_watts;
             }
             st->tr_prev_pwr_w = p_watts;
         }

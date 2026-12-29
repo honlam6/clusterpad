@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v4.8 / 内置全功能固件 v4.2）
+# ClusterPad 交接文档（App v4.9 / 内置全功能固件 v4.3）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,24 +6,24 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-29（对应 **v4.8** App + **v4.2** 全功能重编固件）
+> 最后更新：2026-12-29（对应 **v4.9** App + **v4.3** 功耗修正版固件）
 
 ---
 
-## 1. 当前交付状态（v4.8 App / v4.2 固件）
+## 1. 当前交付状态（v4.9 App / v4.3 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v4.8**（`versionCode=49`，`versionName="4.8"`：红绿灯并入导航卡内、中央歌词去掉重复专辑头彻底避开 `NomCar`、关闭 `(+1,+1)` 伪粗体重影；内置 `honlam6/ClusterPad` 官方更新源免手动填写；协议切换为 **PolyForm Noncommercial 1.0.0**） |
-| 内置固件版本 | **v4.2**（`CP_FW_VER = 0x43500402U`，严格基于实测可刷 `v4.0` 主循环重编：左翼圆角底卡、`NavLimitSign.png` 限速牌、左翼歌词 24px 防溢出、关闭伪粗体重影、峰值功率修正 + 40B `sub 28` 遥测帧） |
-| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `32888 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
+| App 版本 | **v4.9**（`versionCode=50`，`versionName="4.9"`：内置 `honlam6/ClusterPad` 官方更新源；保留红绿灯并入导航卡内、中央歌词避开 `NomCar`、去除重影） |
+| 内置固件版本 | **v4.3**（`CP_FW_VER = 0x43500403U`：经 `analysis/app.asm` 反汇编核验修复 **`+102.0 kW` 功率偏移（`pwr_raw - 1020`）+ bit15 有效位 + 峰值功率负数强转 `uint32_t` 下溢 `4294870.5 kW`**） |
+| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `32908 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
 | 仓库地址与可见性 | `honlam6/ClusterPad`（**当前为 `PRIVATE` 私有仓库**；待在 GitHub 网页改名 `ClusterPad` 并按需设为 `PUBLIC`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键固件与 U 盘包 SHA-256（v4.2 基准）
+### 关键固件与 U 盘包 SHA-256（v4.3 基准）
 
-- 完整动态固件 `firmware/update_final.bin`（及 `android-app/assets/base_full_update.bin`）：`69c6bb7f55d9a7daca6d065b6fd059a43179a18a710b6b821eb59f86f8cb7781`（`15554816 B`，566 ROMA 资源，`driving_page.bin` 364 控件，去重影）
-- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`e41462a4af0b17644ad7bb2bdf5ee5d05d19cf0541db3043252caeb5619aa686`（MD5：`cdaa585d1025ddd2b030e491f4251b60`）
+- 完整动态固件 `firmware/update_final.bin`（及 `android-app/assets/base_full_update.bin`）：`841fde6a68b40b6f22451ba63d3b3cbc415558577c9758fb694149fa468029d3`（`15554816 B`，566 ROMA 资源，`driving_page.bin` 364 控件）
+- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`5531e4c1861c8a06b7f98f930e7244df25bf1d8cb49354ab4b44ecb91fd0af61`（MD5：`66936daaf58db98397cc9039b7bf9e95`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---
@@ -120,6 +120,14 @@
   2. **根因 2（红绿灯读秒飘在左上角蘑菇上）**：`custom_dyn_1` / `custom_dyn_2` / `custom_dyn_7` 是**根级控件（`parentOf == 0`）**，原预设却误填了卡片相对坐标 `(86,80)`。现全部改为**屏幕绝对坐标**（`DYN7`/`DYN2` 精确嵌入导航卡右侧，`DYN1` 居中于导航卡正下方）并加入 `autoNavGeometry` / `autoLayoutFrames`；同时在 `DynInfo.java` 中为 `DYN1` 添加圆角描边胶囊底板。
   3. **根因 3（中央歌词压到黄色 `NomCar` 车模）**：重新规划 5 套预设的歌词盒高度与位置（默认 `现代极简` `(360,224,560,90)`、`歌词剧场` `(340,204,600,110)`），均在 `y<=314` 收口，避开 `NomCar`；加入一次性迁移 `ui_v47_layout_fix` 自动清理旧坐标缓存。
   4. **左翼原生子页加圆角底卡**：在 `build_dynamic.py` 与 `cp_sp_apply_theme` 中为 `custom_sp_lyric` / `custom_sp_trip` 增加圆角底卡（`round_radius=20`，日 `#F4F8FF/#C9D8EB`，夜 `#0D182E/#2A3E57`），彻底告别文字直接裸浮在花哨壁纸上。
+
+### 2.0j 固件 v4.3 / App v4.9 功耗与峰值功率根因修复（2026-12-29）
+- **实车现象**：`0.5 km / 05:11` 显示 `净耗电量 7.23 kWh`、`动能回收 0.75 kWh`、`平均电耗 99.9`、`峰值功率 4294870.5 kW`（`SOC 98% · 390km`）。
+- **反汇编根因（`analysis/app.asm` @ `0x20191e20..0x20191f0c`）**：
+  1. **`+102.0 kW` 功率偏移缺失**：原厂 `w20`（`+0x20`）低 15 位 `pwr_raw` 为 `0.1 kW` 步长并带 **`0x42cc0000` (`102.0 kW`) 偏置**（即 `1020 == 0.0 kW`，`<1020` 为回收，`>=1020` 为放电），bit 15 为无效位（`1` 显示 `---`）。旧版漏减 `1020`，导致停车/低速时每秒被当成 ~`102 kW` 狂积，5 分钟虚高至 `7.23 kWh`。
+  2. **`4294870.5 kW` 无符号下溢**：`cp_sample_telemetry` 在 `if (avg_p >= 0)` 分支里用 `(uint32_t)p_watts > st->tr_max_pwr_w` 更新峰值功率；当上一拍放电、本拍切入回收（`p_watts < 0`）而平均值仍 `>= 0` 时，负数强转 `uint32_t` 下溢成 `4,294,870,500 W`（`-96.8 kW`）。
+- **修复**：`p_watts = (!pwr_invalid && pwr_raw <= 3000U) ? (((int32_t)pwr_raw - 1020) * 100) : (valid_vi ? V*I : 0)`；峰值功率仅允许 `p_watts > 0 && (uint32_t)p_watts <= 150000U` 更新；充电功率积分同步限制 `<= 150 kW`。
+- **验证**：`test_firmware_host.c` 同步使用真实 `+1020` 偏置并新增 `assert(st->tr_max_pwr_w == 17500U)` 回归断言，**12/12 通过**；`build_dynamic.py --mode=all` 与 `run_tests.sh` 全部通过。
 
 ### 2.0a v3.10 核心升级（基于 v3.9 实车日志 `clusterpad_diag_20261227_234550.txt`）
 - **实车投屏根因结论**：

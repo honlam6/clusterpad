@@ -594,7 +594,7 @@ int main(int argc, char **argv) {
         wr_le32(cur + 0x18, 100U); /* OEM trip = 10.0 km */
         /* 350 V, +50 A -> 17.5 kW (raw curr = 1050), spd = 36 km/h, range = 320 km, SOC = 80% */
         wr_le32(cur + 0x1C, 36U | ((32768U + 2500U) << 16));
-        wr_le32(cur + 0x20, (175U) | (350U << 16));
+        wr_le32(cur + 0x20, (1195U) | (350U << 16));
         wr_le32(cur + 0x24, (1050U) | (320U << 16));
         wr_le32(cur + 0x28, (0U) | (80U << 16));
 
@@ -683,7 +683,7 @@ int main(int argc, char **argv) {
             cp_sample_telemetry(st, cur, g_mock_tick_ms);
         }
         /* Switch to regen: -30A / 10.5 kW for 40s (~0.116 kWh) */
-        wr_le32(cur + 0x20, (105U) | (350U << 16));
+        wr_le32(cur + 0x20, (915U) | (350U << 16));
         wr_le32(cur + 0x24, (970U) | (320U << 16));
         for (int s = 0; s < 40; s++) {
             g_mock_tick_ms += 1000U;
@@ -697,12 +697,13 @@ int main(int argc, char **argv) {
         assert(st->trip_tx_pending == 1U && rd_le32(st->trip_tx_frame + 8) == 28U && rd_le32(st->trip_tx_frame + 16) == 100U);
         assert(rd_le32(st->trip_tx_frame + 24) > 16000U); /* > 1600.0 Wh discharged */
         assert(rd_le32(st->trip_tx_frame + 28) > 1000U);  /* > 100.0 Wh regenerated */
+        assert(st->tr_max_pwr_w == 17500U); /* Regression: negative regen must never underflow uint32 peak power */
         assert(strstr(((mock_widget_t *)host_find_child(win, "sp_tr_km_val"))->text, "10.0 km") != NULL);
         assert(strcmp(((mock_widget_t *)host_find_child(win, "sp_tr_avg_val"))->text, "--.-") != 0);
 
         /* Charging passthrough (chrg=3) hides custom subpages, shows custom_sp_chrg, integrates 7.0 kW */
         wr_le32(cur + 0x44, (3U << 8));
-        wr_le32(cur + 0x20, (70U) | (350U << 16)); /* 7.0 kW charging */
+        wr_le32(cur + 0x20, (1090U) | (350U << 16)); /* 1020 + 70 = 7.0 kW charging */
         cp_subpage_hook(prev, cur, win);
         assert(w_ch->visible == 1 && w_ly->visible == 0 && w_tr->visible == 0 && w_dt->visible == 0);
         for (int s = 0; s < 10; s++) {
