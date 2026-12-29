@@ -27,6 +27,7 @@ public class TestPureModules {
         testCpv5Protocol();
         testVehicleSignalsDecodeAll();
         testTripComputerPowerOffsetAndPeakGuard();
+        testClusterLayoutConfig();
         System.out.println("ALL PURE MODULE TESTS OK");
     }
 
@@ -278,5 +279,49 @@ public class TestPureModules {
         check(sn.tripKm >= 0.99f && sn.netKwh > 0.25f && sn.regenKwh > 0.02f, "trip integration");
         System.out.println("TripComputer OK (peak=" + sn.peakPowerKw + "kW, net=" + sn.netKwh + "kWh, regen=" + sn.regenKwh + "kWh)");
     }
+
+    private static void testClusterLayoutConfig() {
+        String[] presets = { ClusterLayoutConfig.PRESET_STARLIGHT_MINIMAL, ClusterLayoutConfig.PRESET_AERO_DUAL_ARC };
+        for (String p : presets) {
+            ClusterLayoutConfig cfg = ClusterLayoutConfig.forPreset(p);
+            check(cfg.getPresetId().equals(p), "preset id " + p);
+            ClusterWidgetId[] ids = ClusterWidgetId.values();
+            check(ids.length == 12, "12 widgets");
+            for (ClusterWidgetId id : ids) {
+                WidgetRect r = cfg.get(id);
+                check(r != null, "missing rect " + id);
+                check(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1280 && r.y + r.h <= 480,
+                        p + " out of bounds: " + id + " " + r.x + "," + r.y + "," + r.w + "," + r.h);
+            }
+            // Verify zero overlap between foreground widgets
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == ClusterWidgetId.BG_PIP_LAYER) continue;
+                WidgetRect a = cfg.get(ids[i]);
+                for (int j = i + 1; j < ids.length; j++) {
+                    if (ids[j] == ClusterWidgetId.BG_PIP_LAYER) continue;
+                    WidgetRect b = cfg.get(ids[j]);
+                    boolean ov = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+                    check(!ov, p + " overlap between " + ids[i] + " and " + ids[j]);
+                }
+            }
+            // JSON round-trip
+            String json = cfg.toJson();
+            ClusterLayoutConfig rt = ClusterLayoutConfig.fromJson(json);
+            check(rt.getPresetId().equals(p), "rt preset");
+            for (ClusterWidgetId id : ids) {
+                WidgetRect a = cfg.get(id);
+                WidgetRect b = rt.get(id);
+                check(a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.visible == b.visible, "rt rect " + id);
+            }
+        }
+        // Corrupted JSON & out-of-bounds clamping
+        ClusterLayoutConfig bad = ClusterLayoutConfig.fromJson("{not valid json!!");
+        check(bad.get(ClusterWidgetId.SPEED_CLUSTER) != null, "corrupt json fallback");
+        WidgetRect clamped = new WidgetRect(-200, -50, 5000, 900, 9.9f, -1f, true).clamped(ClusterWidgetId.SPEED_CLUSTER);
+        check(clamped.x >= 0 && clamped.y >= 0 && clamped.x + clamped.w <= 1280 && clamped.y + clamped.h <= 480, "clamped bounds");
+        check(clamped.scale >= 0.6f && clamped.scale <= 1.6f && clamped.alpha >= 0.15f && clamped.alpha <= 1.0f, "clamped scale/alpha");
+        System.out.println("ClusterLayoutConfig OK (2 presets, 12 widgets, 0 overlaps)");
+    }
 }
+
 
