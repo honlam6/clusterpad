@@ -28,6 +28,14 @@ public class FirmwareUpdater {
         void onProgress(int percent);
     }
 
+    public enum Stage {
+        CONNECT, UPLOAD, FINALIZE, VERIFY, PRECHECK, INSTALL, DONE
+    }
+
+    public interface StageListener {
+        void onStage(Stage stage, int percent, String detail);
+    }
+
     /** Optional hook invoked right before 115/1 & 116/1 to re-verify vehicle P-gear/speed. */
     public interface PreInstallCheck {
         void verifyBeforeInstall() throws IOException;
@@ -41,6 +49,7 @@ public class FirmwareUpdater {
     private final String host, srcIp;
     private final int port;
     private final Listener listener;
+    private StageListener stageListener;
     private PreInstallCheck preInstallCheck;
     private volatile boolean cancelled = false;
     private volatile Socket sock;
@@ -55,8 +64,17 @@ public class FirmwareUpdater {
         this.listener = l;
     }
 
+    public void setStageListener(StageListener l) {
+        this.stageListener = l;
+    }
+
     public void setPreInstallCheck(PreInstallCheck check) {
         this.preInstallCheck = check;
+    }
+
+    private void emitStage(Stage stage, int percent, String detail) {
+        StageListener sl = stageListener;
+        if (sl != null) sl.onStage(stage, Math.max(0, Math.min(100, percent)), detail);
     }
 
     public void cancel() {
@@ -254,13 +272,22 @@ public class FirmwareUpdater {
     private void requestInstall(long timeoutMs) throws IOException {
         writeFrame(116, 1, 0, null);
         log("116/1 已发送，等待仪表解压安装并重启（断线将每 2 秒重连只读）");
-        long deadline = System.currentTimeMillis() + timeoutMs;
+        long startMs = System.currentTimeMillis();
+        long lastBeatMs = startMs;
+        long deadline = startMs + timeoutMs;
         List<byte[]> words = new ArrayList<>();
         byte[] w = new byte[4];
         int wpos = 0;
         int reconnectCount = 0;
 
         while (System.currentTimeMillis() < deadline && !cancelled) {
+            long now = System.currentTimeMillis();
+            if (now - lastBeatMs >= 15000L) {
+                lastBeatMs = now;
+                long elapsedSec = (now - startMs) / 1000L;
+                log("等待仪表安装重启中… 已耗时 " + elapsedSec + "s（请保持供电，勿熄火断电）");
+                emitStage(Stage.INSTALL, 92, "仪表安装中 · 已耗时 " + elapsedSec + "s");
+            }
             try {
                 if (sock == null || sock.isClosed()) {
                     connect();
@@ -300,7 +327,7 @@ public class FirmwareUpdater {
             }
         }
         if (cancelled) throw new IOException("刷写已取消");
-        throw new IOException("116 安装结果等待超时(" + (timeoutMs / 1000) + "s)");
+        throw new IOException("116 安装结果等待超时(" + (timeoutMs / 1000) + "s)。若仪表黑屏重启或回到旧版本，请使用 FAT32 U 盘官方回滚包恢复。");
     }
 
     public void upgrade(File file) throws Exception {
@@ -317,11 +344,14 @@ public class FirmwareUpdater {
         if (hdr.length != 164) throw new IOException("header 长度错误: " + hdr.length);
 
         try {
+            emitStage(Stage.CONNECT, 0, "连接仪表 " + host + ":" + port);
             log("连接 " + host + ":" + port + (srcIp.isEmpty() ? "" : " (源 " + srcIp + ")"));
             connect();
             int offset = handshake(hdr, size);
             // Map upload transfer to 0..70% so verify/install have honest distinct stages
-            progress((int) (offset * 70L / size));
+            int initPct = (int) (offset * 70L / size);
+            progress(initPct);
+            emitStage(Stage.UPLOAD, initPct, "上传升级包 " + (offset / 1024) + " / " + (size / 1024) + " KB");
 
             RandomAccessFile raf = new RandomAccessFile(file, "r");
             byte[] chunk = new byte[CHUNK];
@@ -355,17 +385,21 @@ public class FirmwareUpdater {
                     }
                     consecutiveFailures = 0; // Reset consecutive error streak on every successful chunk!
                     offset += n;
-                    progress((int) (offset * 70L / size));
+                    int upPct = (int) (offset * 70L / size);
+                    progress(upPct);
+                    emitStage(Stage.UPLOAD, upPct, "上传升级包 " + (offset / 1024) + " / " + (size / 1024) + " KB");
                 }
             } finally {
                 try { raf.close(); } catch (Exception ignored) {}
             }
 
             progress(72);
+            emitStage(Stage.FINALIZE, 72, "结束传输 (113/3)");
             log("113/3 结束传输");
             exchange(113, 3, 0, null, 60000);
 
             progress(78);
+            emitStage(Stage.VERIFY, 78, "仪表校验完整性 (113/4)");
             log("113/4 仪表校验升级包完整性（请勿断电）");
             exchange(113, 4, hdr.length, hdr, 300000);
 
@@ -373,6 +407,7 @@ public class FirmwareUpdater {
                 preInstallCheck.verifyBeforeInstall();
             }
             progress(85);
+            emitStage(Stage.PRECHECK, 85, "安装条件检查 (115/1)");
             log("115/1 仪表安装条件检查");
             exchange(115, 1, 0, null, 60000);
 
@@ -380,9 +415,11 @@ public class FirmwareUpdater {
                 preInstallCheck.verifyBeforeInstall();
             }
             progress(90);
+            emitStage(Stage.INSTALL, 90, "仪表解压写入并重启中 (116/1)");
             log("116/1 开始安装（仪表将解压写入并重启，请耐心等待）");
-            requestInstall(240000L);
+            requestInstall(300000L);
             progress(100);
+            emitStage(Stage.DONE, 100, "仪表已确认安装成功");
             log("仪表已返回 116 安装成功确认！");
         } finally {
             close();

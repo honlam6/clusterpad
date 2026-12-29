@@ -85,9 +85,16 @@ public final class DynInfo {
         if (!trafficText.isEmpty()) {
             boolean red = trafficText.contains("红");
             boolean green = trafficText.contains("绿");
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "17"));
-            f.add(Protocol.setStyle(Protocol.ID_DYN1, "text_align_h", "left"));
-            f.add(Protocol.setColor(Protocol.ID_DYN1, red ? "#FF6B6B" : (green ? p.trafficOk : p.speedAccent)));
+            int[] dg = UiStyle.geometry(ctx, Protocol.ID_DYN1);
+            f.add(Protocol.setGeometry(Protocol.ID_DYN1, dg[0], dg[1], dg[2], dg[3]));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "font_size", "16"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "text_align_h", "center"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "bg_color", p.cardBg));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "border_color",
+                    red ? "#E5484D" : (green ? p.trafficOk : p.cardBorder)));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "border_width", "1"));
+            f.add(Protocol.setStyle(Protocol.ID_DYN1, "round_radius", "12"));
+            f.add(Protocol.setColor(Protocol.ID_DYN1, red ? "#D93025" : (green ? p.trafficOk : p.speedAccent)));
             f.add(Protocol.setText(Protocol.ID_DYN1, trafficText));
             f.add(Protocol.setVisible(Protocol.ID_DYN1, true));
         } else {
@@ -97,6 +104,10 @@ public final class DynInfo {
         if (!limitText.isEmpty()) {
             boolean over = limitKmh > 0 && curSpeedKmh > limitKmh + 5;
             if (v2) {
+                int[] g7 = UiStyle.geometry(ctx, Protocol.ID_DYN7);
+                int[] g2 = UiStyle.geometry(ctx, Protocol.ID_DYN2);
+                f.add(Protocol.setGeometry(Protocol.ID_DYN7, g7[0], g7[1], g7[2], g7[3]));
+                f.add(Protocol.setGeometry(Protocol.ID_DYN2, g2[0], g2[1], g2[2], g2[3]));
                 f.add(Protocol.setImage(Protocol.ID_DYN7, "NavLimitSign"));
                 f.add(Protocol.setVisible(Protocol.ID_DYN7, true));
                 f.add(Protocol.setStyle(Protocol.ID_DYN2, "font_name", "Montserrat_Semi_Bold"));

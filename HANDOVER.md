@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v4.6 / 内置固件 v4.1）
+# ClusterPad 交接文档（App v4.7 / 内置全功能固件 v4.2）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,24 +6,24 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-29（对应 **v4.6** App + **v4.1** 固件）
+> 最后更新：2026-12-29（对应 **v4.7** App + **v4.2** 全功能重编固件）
 
 ---
 
-## 1. 当前交付状态（v4.6 App / v4.1 固件）
+## 1. 当前交付状态（v4.7 App / v4.2 固件）
 
 | 事项 | 状态 |
 |---|---|
-| App 版本 | **v4.6**（`versionCode=47`，`versionName="4.6"`，统一导航卡 + 左翼大字/粗体 + 固件 v4.1；其余导航识别/OTA/匿名统计/Worker 更新代理保持） |
-| 内置固件版本 | **v4.1**（`CP_FW_VER = 0x43500401U`，左翼原生子页大字/粗体 + 统一导航卡限速牌资源 + 峰值功率修正 + 刷写期间 FOTA 静默模式/顶窗保护，保留 Hook #4 原生子页轮转 `sub 27`、行程/电耗/充电 `sub 28`、`sub 26` 壁纸热推 + `640×352` 投屏 + 硬件日夜同步） |
-| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `31720 B`，`.text` `29996 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
+| App 版本 | **v4.7**（`versionCode=48`，`versionName="4.7"`，重做 5 步可视化刷写中心 + 深色座舱排版配色优化；保留统一导航卡/高德被动 AIDL/行程账本等全部 App 侧功能） |
+| 内置固件版本 | **v4.2**（`CP_FW_VER = 0x43500402U`，严格基于实测可刷 `v4.0` 主循环重编，补回全部新功能：`NavLimitSign.png` 限速牌、左翼大字/粗体子页、`Montserrat_Semi_Bold` 数字字体、伪粗体镜像、峰值功率修正 + 40B `sub 28` 遥测帧；未改动 `OEM_UPG_STATE_ADDR` / `OEM_UPG_WIN_PTR` 全局） |
+| 固件内核 | 纯 C ARMv7 引擎（`cp_firmware.c` + `cp_trampoline.s` + `tjpgd_mini.h`，stub `33040 B`），4-Hook 主线程安全架构（`0x2008EC80` + `0x200524CC` + `0x201B34A8` + `0x2019191C`）；`recovery` 仍保持 Hook #2/#3/#4 原厂指令不变；`graphic_buffer_t` 读写锁 + RGBA8888；硬件日夜寄存器 `0x2207dfe0`（sub25）；上传壁纸热推 `sub 26`（`WPLV` 懒分配） |
 | 仓库地址与可见性 | `honlam6/e260s-clusterpad`（**当前为 `PRIVATE` 私有仓库**；国内加速镜像与未认证 GitHub Releases API 会返回 404，改为 `PUBLIC` 后自动更新生效；若改名需在 `AppConfig.java` 或车机 `⚙ 高级` 中更新 `owner/repo`） |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
-### 关键固件与 U 盘包 SHA-256（v4.1 基准）
+### 关键固件与 U 盘包 SHA-256（v4.2 基准）
 
-- 完整动态固件 `firmware/update_final.bin`：`3bcb3c7b85c6844521e0466a344cef2db96864d218c8e5524850b2d49998ba9d`（`15554624 B`，`driving_page.bin` 294 → 364 控件）
-- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`2e7886fa40213ce78b2eba681ad8611ea85f62a40672fb53aa3eb30f0a1b96c5`（MD5：`65c1738e938db4b7012b9b96081d0288`）
+- 完整动态固件 `firmware/update_final.bin`（及 `android-app/assets/base_full_update.bin`）：`259af9e90ecda44e6f2c60920c41943ae97c1a6fa24eb95b2410b3774d556b23`（`15554624 B`，566 ROMA 资源，`driving_page.bin` 364 控件）
+- 完整刷机包 `firmware/cluster_ICsystem_final.zip`：`5d3bf52cbfdd8cd76dac19c392cee70f754f887b524aa7a42f0b1352ef7e3e82`（MD5：`458c7818e58043b90a9ca0859d010e1d`）
 - U 盘回滚包 `firmware/udisk_packages/udisk_rollback_V1.13.zip`：`7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`（原厂未改动，MD5：`029F54FE047354931AB0D77C52033117`）
 
 ---
@@ -102,6 +102,24 @@
   3. Android 侧 `FirmwareUpdater.requestInstall` 116 等待超时由 900s 改为 240s（失败后及时释放独占锁）。
 - **验证**：`test_firmware_host.c` ASan/UBSan + TSan **12/12 通过**；`build_dynamic.py --mode=all` 通过（`update_final.bin` 15,554,624 B，stub 31,720 B，`.text` 29,996 B）；`verify_stub.py` full `suspect=0` / recovery 通过；`run_tests.sh` 全部通过；`build_apk.sh` 重建 APK（v4.6 / code 47）。
 - **待实车验证**：安装新 APK 后在「③ 刷写仪表」重试刷入 v4.1，观察应出现升级界面并在重启后返回 `116 安装成功确认`、反向通道版本变为 v4.1。若 116 仍失败，可先用 FAT32 U 盘刷入 `udisk_rollback_V1.13.zip` 官方原厂回滚包（回到原厂固件后再用 App 刷 v4.1），并反馈完整日志。
+
+### 2.0h v4.7 回退稳定固件 v4.0 + 重做 5 步刷写中心与深色座舱排版（2026-12-29）
+- **实车结论与决策**：用户实测确认 v4.1 刷写时**App 已成功传完升级包**，黑屏重启发生在**仪表盘自身刷写界面进度约百分之十几处**；而 **v4.0（`5e7f2bd`）是当前实测可正常刷入的最新稳定固件**。因此按用户要求：
+  1. **内置固件与源码完整回退至 `5e7f2bd`（v4.0）**：恢复 `cp_firmware.c`、`test_firmware_host.c`、`build_dynamic.py`、`update_final.bin`、`update_recovery.bin`、`cluster_ICsystem_final.zip`、`cluster_ICsystem_recovery.zip`、`android-app/assets/base_full_update.bin` 及 `firmware_manifest.properties`；移除 v4.1 独有的 `NavLimitSign.png`。`DynInfo.java` 与 `TripHistoryStore.java` 已天然兼容 v4.0（无 `NavLimitSign` 时回退纯文字限速；32B `sub 28` 遥测帧正常解码）。
+  2. **重构刷写状态机与进度可视化**：`FirmwareUpdater.java` 新增 `Stage` 枚举与可选 `StageListener`（`116` 等待超时由 `240s` 调整为 `300s`，每 15s 输出耗时心跳，超时提示 FAT32 U 盘官方回滚）；`UpgradeService.java` 新增 `STAGE_CHECK/UPLOAD/VERIFY/INSTALL/DONE/FAIL` 与 `StageListener` 实时推送阶段、百分比与耗时；保留全部 `SafetyGuard` 硬门禁与免责声明弹窗不变。
+  3. **重做深色座舱 UI 与刷写中心排版**：优化 `MainActivity.java` 配色层级、字体对比度与按钮触控尺寸；顶部页签改为分段胶囊栏（`联动` / `外观` / `刷写` / `控台`）；Tab ③「刷写中心」新增 **v4.0 稳定版徽章**、**5 步横向进度指示条**（`1 打包` → `2 体检` → `3 上传` → `4 校验` → `5 安装`）、等宽耗时/包体积/SHA-256 摘要 readout。
+### 2.0i 固件 v4.2（基于 v4.0 稳定底包补回全部新功能）
+- 按用户要求保留全部新功能并基于 `5e7f2bd`（v4.0）主循环干净重编 **v4.2**（`CP_FW_VER = 0x43500402U`，不引入 `OEM_UPG_STATE_ADDR` / `OEM_UPG_WIN_PTR` 额外拦截）：
+  - ROMA 新增 `NavLimitSign.png`（565 → 566 资源）；
+  - `driving_page.bin` 294 → 364 控件（+70）：左翼原生子页放大提亮、`Montserrat_Semi_Bold` 数字字体、伪粗体镜像 `sp_song_title_b` / `sp_lyric_cur_b`；
+  - `cp_sample_telemetry` 峰值功率修正（优先 `pwr_raw * 100 W`，电流仅判方向，回退 `V*I`）+ `sub 28` 扩展为 40B payload（60B 帧，追加 `peak_pwr_w` / `raw_pwr` / `raw_curr`）。
+- 验证：C host 测试 **12/12 通过**；`python3 firmware/build_dynamic.py --mode=all` 通过（`update_final.bin` `15,554,624 B` / stub `33,040 B`）；`run_tests.sh` 全部通过；`build_apk.sh` 构建 v3 签名 APK（`v4.7 / code 48`，`BUNDLED_FW_VERSION = "4.2"`）。
+- 待实车核验：当前环境未安装 `python3-capstone` 与 `libclang_rt.asan`，如需本地跑 `analysis/verify_stub.py` 与 ASan/TSan 请在 CI 或安装依赖后复核；请实车试刷 v4.2 并观察仪表升级进度及 `NavLimitSign`/粗体子页/峰值功率。
+- **实拍 `photo-1.jpg` 排版修复（零遮挡 + 卡片化）**：
+  1. **根因 1（导航卡遮挡 P R N D）**：原预设 `y=72` 盖住 OEM `MainGear (538,59,208,26)`（底边 `y=85`）。已全部下移至 **`y=96`**（留出 11px 呼吸间距）。
+  2. **根因 2（红绿灯读秒飘在左上角蘑菇上）**：`custom_dyn_1` / `custom_dyn_2` / `custom_dyn_7` 是**根级控件（`parentOf == 0`）**，原预设却误填了卡片相对坐标 `(86,80)`。现全部改为**屏幕绝对坐标**（`DYN7`/`DYN2` 精确嵌入导航卡右侧，`DYN1` 居中于导航卡正下方）并加入 `autoNavGeometry` / `autoLayoutFrames`；同时在 `DynInfo.java` 中为 `DYN1` 添加圆角描边胶囊底板。
+  3. **根因 3（中央歌词压到黄色 `NomCar` 车模）**：重新规划 5 套预设的歌词盒高度与位置（默认 `现代极简` `(360,224,560,90)`、`歌词剧场` `(340,204,600,110)`），均在 `y<=314` 收口，避开 `NomCar`；加入一次性迁移 `ui_v47_layout_fix` 自动清理旧坐标缓存。
+  4. **左翼原生子页加圆角底卡**：在 `build_dynamic.py` 与 `cp_sp_apply_theme` 中为 `custom_sp_lyric` / `custom_sp_trip` 增加圆角底卡（`round_radius=20`，日 `#F4F8FF/#C9D8EB`，夜 `#0D182E/#2A3E57`），彻底告别文字直接裸浮在花哨壁纸上。
 
 ### 2.0a v3.10 核心升级（基于 v3.9 实车日志 `clusterpad_diag_20261227_234550.txt`）
 - **实车投屏根因结论**：

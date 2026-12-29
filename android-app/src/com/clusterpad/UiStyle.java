@@ -167,6 +167,20 @@ public final class UiStyle {
             }
             e2.putBoolean("ui_v46_nav_unified", true).apply();
         }
+
+        // v4.7 zero-overlap migration: clear old PRND-overlapping nav_card and floating DYN1/2/7 prefs.
+        if (!p.getBoolean("ui_v47_layout_fix", false)) {
+            SharedPreferences.Editor e3 = p.edit();
+            int[] fixIds = {Protocol.ID_NAV_CARD, Protocol.ID_NAV_BG, Protocol.ID_NAV_ICON,
+                    Protocol.ID_NAV_TURN, Protocol.ID_NAV_ROAD, Protocol.ID_NAV_REMAIN, Protocol.ID_NAV_ETA,
+                    Protocol.ID_DYN1, Protocol.ID_DYN2, Protocol.ID_DYN7,
+                    Protocol.ID_LYRIC_BOX, Protocol.ID_ALBUM_ART, Protocol.ID_ALBUM_FRAME,
+                    Protocol.ID_SONG_TITLE, Protocol.ID_SONG_ARTIST,
+                    Protocol.ID_LYRIC1, Protocol.ID_LYRIC2, Protocol.ID_LYRIC3,
+                    Protocol.ID_LYRIC4, Protocol.ID_LYRIC5};
+            for (int id : fixIds) e3.remove(KEY_GEO_PREFIX + id);
+            e3.putBoolean("ui_v47_layout_fix", true).apply();
+        }
     }
 
     // ------------------------------------------------------------ fonts
@@ -362,109 +376,126 @@ public final class UiStyle {
         return i >= 0 ? WIDGET_DEFAULTS[i].clone() : new int[]{0, 0, 0, 0};
     }
 
-    /** Preset-specific default geometry (parent-relative). */
+    /**
+     * Preset-specific default geometry.
+     * Verified against driving_page.bin safe zones (1280x480):
+     *   - MainGear (P R N D): (538, 59, 208, 26) -> bottom y=85; nav cards start at y>=96!
+     *   - Left subpage slot:  (44, 114, 304, 286)
+     *   - Right Speed_dat:    (922, 187, 217, 157)
+     *   - Center NomCar zone: y>=318
+     * NOTE: ID_DYN1 (traffic light), ID_DYN2 (limit number), and ID_DYN7 (NavLimitSign)
+     * are ROOT widgets (parentOf == 0), so their coordinates MUST be screen-absolute!
+     */
     public static int[] presetGeometry(String preset, int id) {
         if (PRESET_SKY_BALANCED.equals(preset)) {
+            // Centered frosted nav card (360,96,560,90) + centered traffic pill + airy sky lyrics above NomCar
             switch (id) {
-                case Protocol.ID_NAV_CARD:    return new int[]{330, 72, 620, 108};
-                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 620, 108};
-                case Protocol.ID_NAV_ICON:    return new int[]{14, 14, 64, 64};
-                case Protocol.ID_NAV_TURN:    return new int[]{86, 2, 160, 44};
-                case Protocol.ID_NAV_ROAD:    return new int[]{250, 4, 280, 40};
-                case Protocol.ID_NAV_REMAIN:  return new int[]{86, 52, 230, 24};
-                case Protocol.ID_NAV_ETA:     return new int[]{322, 52, 180, 24};
-                case Protocol.ID_DYN1:        return new int[]{86, 80, 500, 22};
-                case Protocol.ID_DYN2:        return new int[]{546, 20, 56, 30};
-                case Protocol.ID_DYN7:        return new int[]{546, 8, 56, 56};
-                case Protocol.ID_LYRIC_BOX:   return new int[]{340, 186, 600, 198};
-                case Protocol.ID_ALBUM_ART:   return new int[]{150, 2, 60, 60};
-                case Protocol.ID_ALBUM_FRAME: return new int[]{150, 2, 60, 60};
-                case Protocol.ID_SONG_TITLE:  return new int[]{220, 4, 300, 30};
-                case Protocol.ID_SONG_ARTIST: return new int[]{220, 38, 300, 22};
-                case Protocol.ID_LYRIC1:      return new int[]{10, 76, 580, 30};
-                case Protocol.ID_LYRIC2:      return new int[]{4, 110, 592, 54};
-                case Protocol.ID_LYRIC3:      return new int[]{10, 168, 580, 30};
+                case Protocol.ID_NAV_CARD:    return new int[]{360, 96, 560, 90};
+                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 560, 90};
+                case Protocol.ID_NAV_ICON:    return new int[]{16, 15, 60, 60};
+                case Protocol.ID_NAV_TURN:    return new int[]{88, 10, 148, 36};
+                case Protocol.ID_NAV_ROAD:    return new int[]{240, 14, 232, 30};
+                case Protocol.ID_NAV_REMAIN:  return new int[]{88, 52, 224, 24};
+                case Protocol.ID_NAV_ETA:     return new int[]{316, 52, 160, 24};
+                case Protocol.ID_DYN7:        return new int[]{850, 113, 56, 56};   // absolute: inside right of nav card
+                case Protocol.ID_DYN2:        return new int[]{850, 127, 56, 28};   // absolute: centered in NavLimitSign
+                case Protocol.ID_DYN1:        return new int[]{460, 192, 360, 26};  // absolute: centered pill under card
+                case Protocol.ID_LYRIC_BOX:   return new int[]{360, 224, 560, 90};
+                case Protocol.ID_ALBUM_ART:   return new int[]{120, 2, 44, 44};
+                case Protocol.ID_ALBUM_FRAME: return new int[]{120, 2, 44, 44};
+                case Protocol.ID_SONG_TITLE:  return new int[]{174, 4, 280, 24};
+                case Protocol.ID_SONG_ARTIST: return new int[]{174, 26, 280, 20};
+                case Protocol.ID_LYRIC1:      return new int[]{10, 0, 540, 24};
+                case Protocol.ID_LYRIC2:      return new int[]{4, 26, 552, 38};
+                case Protocol.ID_LYRIC3:      return new int[]{10, 66, 540, 24};
             }
         } else if (PRESET_HUD_MINIMAL.equals(preset)) {
+            // Ultra-slim top nav pill (444,96,392,64) leaving max wallpaper visible
             switch (id) {
-                case Protocol.ID_NAV_CARD:   return new int[]{444, 92, 392, 62};
-                case Protocol.ID_NAV_BG:     return new int[]{0, 0, 392, 62};
-                case Protocol.ID_NAV_ICON:   return new int[]{18, 11, 40, 40};
-                case Protocol.ID_NAV_TURN:   return new int[]{68, 8, 104, 28};
-                case Protocol.ID_NAV_ROAD:   return new int[]{174, 10, 204, 24};
-                case Protocol.ID_NAV_REMAIN: return new int[]{68, 38, 196, 18};
-                case Protocol.ID_NAV_ETA:    return new int[]{266, 38, 112, 18};
-                case Protocol.ID_DYN1:       return new int[]{68, 58, 300, 18};
-                case Protocol.ID_DYN2:       return new int[]{336, 6, 48, 24};
-                case Protocol.ID_DYN7:       return new int[]{336, 0, 48, 48};
-                case Protocol.ID_LYRIC_BOX:  return new int[]{390, 214, 500, 96};
-                case Protocol.ID_LYRIC1:     return new int[]{10, 4, 480, 22};
-                case Protocol.ID_LYRIC2:     return new int[]{4, 30, 492, 36};
-                case Protocol.ID_LYRIC3:     return new int[]{10, 70, 480, 22};
+                case Protocol.ID_NAV_CARD:    return new int[]{444, 96, 392, 64};
+                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 392, 64};
+                case Protocol.ID_NAV_ICON:    return new int[]{14, 12, 40, 40};
+                case Protocol.ID_NAV_TURN:    return new int[]{64, 8, 108, 28};
+                case Protocol.ID_NAV_ROAD:    return new int[]{174, 10, 148, 24};
+                case Protocol.ID_NAV_REMAIN:  return new int[]{64, 38, 152, 20};
+                case Protocol.ID_NAV_ETA:     return new int[]{218, 38, 106, 20};
+                case Protocol.ID_DYN7:        return new int[]{776, 104, 48, 48};
+                case Protocol.ID_DYN2:        return new int[]{776, 116, 48, 24};
+                case Protocol.ID_DYN1:        return new int[]{480, 166, 320, 24};
+                case Protocol.ID_LYRIC_BOX:   return new int[]{390, 210, 500, 96};
+                case Protocol.ID_ALBUM_ART:   return new int[]{100, 2, 42, 42};
+                case Protocol.ID_ALBUM_FRAME: return new int[]{100, 2, 42, 42};
+                case Protocol.ID_SONG_TITLE:  return new int[]{150, 4, 240, 22};
+                case Protocol.ID_SONG_ARTIST: return new int[]{150, 25, 240, 18};
+                case Protocol.ID_LYRIC1:      return new int[]{10, 4, 480, 22};
+                case Protocol.ID_LYRIC2:      return new int[]{4, 30, 492, 36};
+                case Protocol.ID_LYRIC3:      return new int[]{10, 70, 480, 22};
             }
         } else if (PRESET_LYRIC_CINEMA.equals(preset)) {
+            // Slimmer nav island (380,96,520,74) + larger open-sky cinema lyrics (340,204,600,110)
             switch (id) {
-                case Protocol.ID_NAV_CARD:    return new int[]{330, 72, 620, 108};
-                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 620, 108};
-                case Protocol.ID_NAV_ICON:    return new int[]{14, 14, 64, 64};
-                case Protocol.ID_NAV_TURN:    return new int[]{86, 2, 160, 44};
-                case Protocol.ID_NAV_ROAD:    return new int[]{250, 4, 280, 40};
-                case Protocol.ID_NAV_REMAIN:  return new int[]{86, 52, 230, 24};
-                case Protocol.ID_NAV_ETA:     return new int[]{322, 52, 180, 24};
-                case Protocol.ID_DYN1:        return new int[]{86, 80, 500, 22};
-                case Protocol.ID_DYN2:        return new int[]{546, 20, 56, 30};
-                case Protocol.ID_DYN7:        return new int[]{546, 8, 56, 56};
-                case Protocol.ID_LYRIC_BOX:   return new int[]{345, 186, 600, 198};
-                case Protocol.ID_ALBUM_ART:   return new int[]{150, 2, 60, 60};
-                case Protocol.ID_ALBUM_FRAME: return new int[]{150, 2, 60, 60};
-                case Protocol.ID_SONG_TITLE:  return new int[]{220, 4, 300, 30};
-                case Protocol.ID_SONG_ARTIST: return new int[]{220, 38, 300, 22};
-                case Protocol.ID_LYRIC1:      return new int[]{10, 76, 580, 30};
-                case Protocol.ID_LYRIC2:      return new int[]{4, 110, 592, 54};
-                case Protocol.ID_LYRIC3:      return new int[]{10, 168, 580, 30};
+                case Protocol.ID_NAV_CARD:    return new int[]{380, 96, 520, 74};
+                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 520, 74};
+                case Protocol.ID_NAV_ICON:    return new int[]{14, 11, 52, 52};
+                case Protocol.ID_NAV_TURN:    return new int[]{78, 8, 134, 32};
+                case Protocol.ID_NAV_ROAD:    return new int[]{216, 11, 226, 28};
+                case Protocol.ID_NAV_REMAIN:  return new int[]{78, 44, 206, 22};
+                case Protocol.ID_NAV_ETA:     return new int[]{290, 44, 152, 22};
+                case Protocol.ID_DYN7:        return new int[]{834, 107, 52, 52};
+                case Protocol.ID_DYN2:        return new int[]{834, 119, 52, 28};
+                case Protocol.ID_DYN1:        return new int[]{460, 176, 360, 24};
+                case Protocol.ID_LYRIC_BOX:   return new int[]{340, 204, 600, 110};
+                case Protocol.ID_ALBUM_ART:   return new int[]{140, 2, 46, 46};
+                case Protocol.ID_ALBUM_FRAME: return new int[]{140, 2, 46, 46};
+                case Protocol.ID_SONG_TITLE:  return new int[]{196, 4, 280, 24};
+                case Protocol.ID_SONG_ARTIST: return new int[]{196, 27, 280, 20};
+                case Protocol.ID_LYRIC1:      return new int[]{10, 4, 580, 28};
+                case Protocol.ID_LYRIC2:      return new int[]{4, 34, 592, 44};
+                case Protocol.ID_LYRIC3:      return new int[]{10, 80, 580, 28};
             }
         } else if (PRESET_LEFT_COCKPIT.equals(preset)) {
+            // Left-wing tall nav card + center sky lyrics (0 overlap with PRND & NomCar)
             switch (id) {
-                case Protocol.ID_NAV_CARD:   return new int[]{28, 112, 342, 200};
-                case Protocol.ID_NAV_BG:     return new int[]{0, 0, 342, 200};
-                case Protocol.ID_NAV_ICON:   return new int[]{24, 22, 58, 58};
-                case Protocol.ID_NAV_TURN:   return new int[]{96, 24, 226, 46};
-                case Protocol.ID_NAV_ROAD:   return new int[]{24, 96, 294, 36};
-                case Protocol.ID_NAV_REMAIN: return new int[]{24, 154, 184, 26};
-                case Protocol.ID_NAV_ETA:    return new int[]{210, 154, 108, 26};
-                case Protocol.ID_DYN1:       return new int[]{24, 190, 300, 24};
-                case Protocol.ID_DYN2:       return new int[]{290, 14, 48, 26};
-                case Protocol.ID_DYN7:       return new int[]{290, 6, 48, 48};
-                case Protocol.ID_LYRIC_BOX:    return new int[]{380, 112, 520, 152};
-                case Protocol.ID_ALBUM_ART:    return new int[]{140, 2, 46, 46};
-                case Protocol.ID_ALBUM_FRAME:  return new int[]{140, 2, 46, 46};
-                case Protocol.ID_SONG_TITLE:   return new int[]{196, 4, 240, 24};
-                case Protocol.ID_SONG_ARTIST:  return new int[]{196, 28, 240, 18};
-                case Protocol.ID_LYRIC1:       return new int[]{10, 54, 500, 24};
-                case Protocol.ID_LYRIC2:       return new int[]{4, 80, 512, 42};
-                case Protocol.ID_LYRIC3:       return new int[]{10, 124, 500, 24};
+                case Protocol.ID_NAV_CARD:    return new int[]{44, 114, 304, 200};
+                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 304, 200};
+                case Protocol.ID_NAV_ICON:    return new int[]{18, 18, 56, 56};
+                case Protocol.ID_NAV_TURN:    return new int[]{86, 20, 148, 42};
+                case Protocol.ID_NAV_ROAD:    return new int[]{18, 92, 268, 36};
+                case Protocol.ID_NAV_REMAIN:  return new int[]{18, 142, 166, 24};
+                case Protocol.ID_NAV_ETA:     return new int[]{188, 142, 102, 24};
+                case Protocol.ID_DYN7:        return new int[]{288, 130, 48, 48};
+                case Protocol.ID_DYN2:        return new int[]{288, 142, 48, 24};
+                case Protocol.ID_DYN1:        return new int[]{44, 322, 304, 26};
+                case Protocol.ID_LYRIC_BOX:   return new int[]{370, 116, 540, 176};
+                case Protocol.ID_ALBUM_ART:   return new int[]{120, 2, 46, 46};
+                case Protocol.ID_ALBUM_FRAME: return new int[]{120, 2, 46, 46};
+                case Protocol.ID_SONG_TITLE:  return new int[]{176, 4, 240, 24};
+                case Protocol.ID_SONG_ARTIST: return new int[]{176, 28, 240, 18};
+                case Protocol.ID_LYRIC1:      return new int[]{10, 56, 520, 26};
+                case Protocol.ID_LYRIC2:      return new int[]{4, 86, 532, 46};
+                case Protocol.ID_LYRIC3:      return new int[]{10, 136, 520, 26};
             }
         } else if (PRESET_FUSION_PRO.equals(preset)) {
-            // Left Album+Song+Big Lyrics + Center Borderless Map + Unified Floating Nav Card
+            // Left Album+Song+Lyrics (44,114,304,286) + Centered Nav Card (376,96,528,88) + Center Map slot
             switch (id) {
-                case Protocol.ID_NAV_CARD:     return new int[]{392, 86, 520, 104};
-                case Protocol.ID_NAV_BG:       return new int[]{0, 0, 520, 104};
-                case Protocol.ID_NAV_ICON:     return new int[]{14, 14, 60, 60};
-                case Protocol.ID_NAV_TURN:     return new int[]{82, 4, 140, 40};
-                case Protocol.ID_NAV_ROAD:     return new int[]{228, 6, 220, 36};
-                case Protocol.ID_NAV_REMAIN:   return new int[]{82, 50, 200, 22};
-                case Protocol.ID_NAV_ETA:      return new int[]{288, 50, 160, 22};
-                case Protocol.ID_DYN1:         return new int[]{82, 76, 420, 22};
-                case Protocol.ID_DYN2:         return new int[]{462, 20, 52, 28};
-                case Protocol.ID_DYN7:         return new int[]{462, 8, 52, 52};
-                case Protocol.ID_LYRIC_BOX:    return new int[]{24, 118, 354, 214};
-                case Protocol.ID_ALBUM_ART:    return new int[]{6, 4, 78, 78};
-                case Protocol.ID_ALBUM_FRAME:  return new int[]{6, 4, 78, 78};
-                case Protocol.ID_SONG_TITLE:   return new int[]{96, 12, 250, 32};
-                case Protocol.ID_SONG_ARTIST:  return new int[]{96, 48, 250, 24};
-                case Protocol.ID_LYRIC1:       return new int[]{6, 94, 342, 28};
-                case Protocol.ID_LYRIC2:       return new int[]{6, 128, 342, 44};
-                case Protocol.ID_LYRIC3:       return new int[]{6, 178, 342, 28};
+                case Protocol.ID_NAV_CARD:    return new int[]{376, 96, 528, 88};
+                case Protocol.ID_NAV_BG:      return new int[]{0, 0, 528, 88};
+                case Protocol.ID_NAV_ICON:    return new int[]{14, 14, 60, 60};
+                case Protocol.ID_NAV_TURN:    return new int[]{84, 10, 140, 36};
+                case Protocol.ID_NAV_ROAD:    return new int[]{228, 13, 214, 30};
+                case Protocol.ID_NAV_REMAIN:  return new int[]{84, 52, 206, 22};
+                case Protocol.ID_NAV_ETA:     return new int[]{294, 52, 154, 22};
+                case Protocol.ID_DYN7:        return new int[]{834, 112, 56, 56};
+                case Protocol.ID_DYN2:        return new int[]{834, 126, 56, 28};
+                case Protocol.ID_DYN1:        return new int[]{460, 190, 360, 24};
+                case Protocol.ID_LYRIC_BOX:   return new int[]{44, 114, 304, 286};
+                case Protocol.ID_ALBUM_ART:   return new int[]{14, 10, 68, 68};
+                case Protocol.ID_ALBUM_FRAME: return new int[]{14, 10, 68, 68};
+                case Protocol.ID_SONG_TITLE:  return new int[]{94, 14, 196, 30};
+                case Protocol.ID_SONG_ARTIST: return new int[]{94, 48, 196, 22};
+                case Protocol.ID_LYRIC1:      return new int[]{8, 100, 288, 28};
+                case Protocol.ID_LYRIC2:      return new int[]{6, 136, 292, 54};
+                case Protocol.ID_LYRIC3:      return new int[]{8, 200, 288, 28};
             }
         }
         return defaultGeometry(id);
@@ -610,6 +641,9 @@ public final class UiStyle {
             case Protocol.ID_NAV_ROAD:
             case Protocol.ID_NAV_REMAIN:
             case Protocol.ID_NAV_ETA:
+            case Protocol.ID_DYN1:
+            case Protocol.ID_DYN2:
+            case Protocol.ID_DYN7:
                 return presetGeometry(preset, id);
             default:
                 return null;
@@ -704,7 +738,7 @@ public final class UiStyle {
                             Protocol.ID_LYRIC3, Protocol.ID_LYRIC4, Protocol.ID_LYRIC5}
                 : new int[]{Protocol.ID_NAV_CARD, Protocol.ID_NAV_BG, Protocol.ID_NAV_ICON,
                             Protocol.ID_NAV_TURN, Protocol.ID_NAV_ROAD, Protocol.ID_NAV_REMAIN,
-                            Protocol.ID_NAV_ETA};
+                            Protocol.ID_NAV_ETA, Protocol.ID_DYN1, Protocol.ID_DYN2, Protocol.ID_DYN7};
         for (int id : ids) {
             if (!geometryIsDefault(ctx, id)) continue;
             int[] g = autoGeometry(ctx, id);

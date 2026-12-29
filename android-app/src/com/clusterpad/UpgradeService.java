@@ -38,16 +38,30 @@ public class UpgradeService extends Service {
     public static final String EXTRA_ASSET_REV = "asset_rev";
     public static final String KEY_LAST_RESULT = "last_upgrade_result";
 
+    public static final int STAGE_NONE = 0;
+    public static final int STAGE_CHECK = 1;
+    public static final int STAGE_UPLOAD = 2;
+    public static final int STAGE_VERIFY = 3;
+    public static final int STAGE_INSTALL = 4;
+    public static final int STAGE_DONE = 5;
+    public static final int STAGE_FAIL = -1;
+
     public interface Listener {
         void onServiceProgress(int percent, String msg);
         void onServiceDone(boolean ok, String msg);
     }
 
+    public interface StageListener {
+        void onServiceStage(int stage, int percent, long elapsedMs, String detail);
+    }
+
     private static volatile Listener listener;
+    private static volatile StageListener stageListener;
     private static volatile boolean active = false;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     public static void setListener(Listener l) { listener = l; }
+    public static void setStageListener(StageListener l) { stageListener = l; }
     public static boolean isRunning() { return active; }
 
     private static final String CHANNEL_ID = "clusterpad_upgrade";
@@ -57,6 +71,7 @@ public class UpgradeService extends Service {
     private volatile boolean running = false;
     private volatile boolean exclusiveAcquired = false;
     private volatile FirmwareUpdater activeUpdater;
+    private volatile long taskStartMs = 0L;
     private int lastProgress = 0;
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -175,6 +190,14 @@ public class UpgradeService extends Service {
         try { nm.notify(NOTIF_ID, buildNotification(pct, phase, false)); } catch (Exception ignored) {}
     }
 
+    private void emitStage(final int stage, final int pct, final String detail) {
+        final long elapsed = taskStartMs > 0 ? Math.max(0L, System.currentTimeMillis() - taskStartMs) : 0L;
+        MAIN.post(() -> {
+            StageListener sl = stageListener;
+            if (sl != null) sl.onServiceStage(stage, pct, elapsed, detail);
+        });
+    }
+
     private File stagePrivateZip(File src) throws IOException {
         if (src == null || !src.isFile() || src.length() <= 0) {
             throw new IOException("升级包不存在或为空");
@@ -206,6 +229,7 @@ public class UpgradeService extends Service {
         boolean ok = false;
         String resultMsg = "升级失败";
         File stagedZip = null;
+        taskStartMs = System.currentTimeMillis();
         try {
             File srcZip = ACTION_ROLLBACK.equals(action)
                     ? BackupManager.backupFile(this)
@@ -219,6 +243,7 @@ public class UpgradeService extends Service {
             }
 
             // Stage into app-private directory BEFORE SafetyGuard to eliminate TOCTOU swaps
+            emitStage(STAGE_CHECK, 0, "暂存升级包并执行安全体检…");
             emitLog("复制升级包至私有安全暂存区…");
             stagedZip = stagePrivateZip(srcZip);
             final String stagedSha = BackupManager.sha256(stagedZip);
@@ -258,10 +283,25 @@ public class UpgradeService extends Service {
             int port = sp.getInt(ThemeState.KEY_PORT, Protocol.DEFAULT_PORT);
             String src = sp.getString(ThemeState.KEY_SRC_IP, Protocol.DEFAULT_SRC_IP);
             emitLog("开始向仪表发送升级包 zip (" + stagedZip.length() + " B)");
+            emitStage(STAGE_UPLOAD, 0, "连接仪表准备上传…");
 
             FirmwareUpdater updater = new FirmwareUpdater(host, port, src, new FirmwareUpdater.Listener() {
                 @Override public void onLog(String msg) { emitLog(msg); }
                 @Override public void onProgress(int percent) { emitProgress(percent); }
+            });
+            updater.setStageListener((st, pct, detail) -> {
+                int mapped;
+                switch (st) {
+                    case CONNECT:
+                    case UPLOAD: mapped = STAGE_UPLOAD; break;
+                    case FINALIZE:
+                    case VERIFY:
+                    case PRECHECK: mapped = STAGE_VERIFY; break;
+                    case INSTALL: mapped = STAGE_INSTALL; break;
+                    case DONE: mapped = STAGE_DONE; break;
+                    default: mapped = STAGE_NONE; break;
+                }
+                emitStage(mapped, pct, detail);
             });
             updater.setPreInstallCheck(() -> {
                 VehicleState.Result vr = VehicleState.check(this);
@@ -279,6 +319,7 @@ public class UpgradeService extends Service {
             }
             ok = true;
             resultMsg = "仪表已确认固件安装完成！";
+            emitStage(STAGE_DONE, 100, resultMsg);
             emitLog(resultMsg);
         } catch (Throwable t) {
             resultMsg = "升级失败: " + (t.getMessage() == null ? t.toString() : t.getMessage());
@@ -286,6 +327,7 @@ public class UpgradeService extends Service {
             if (t instanceof Exception) {
                 for (StackTraceElement el : t.getStackTrace()) AppLog.log(this, "UPGRADE", "  at " + el);
             }
+            emitStage(STAGE_FAIL, lastProgress, resultMsg);
             emitLog(resultMsg);
         } finally {
             activeUpdater = null;

@@ -28,7 +28,7 @@
 /* =====================================================================
  * Firmware Version & Protocol Constants
  * ===================================================================== */
-#define CP_FW_VER           0x43500401U /* 'CP' + v4.0 (native subpage ring sub 27, trip/energy telemetry sub 28, charging monitor) */
+#define CP_FW_VER           0x43500402U /* 'CP' + v4.2 (v4.0 base + NavLimitSign + bold subpages + raw power/40B sub28) */
 #define CP_FRAME_TYPE       0x00000072U
 #define CP_UDP_MAGIC        0x33565043U /* "CPV3" LE */
 #define CP_UDP_FLAG_KEY     0x01U
@@ -109,8 +109,6 @@ static inline void cp_bm_unlock(void *bm) {
 static inline uint32_t cp_get_tick_ms(void) {
     return host_tick_ms();
 }
-static inline int cp_stock_fota_active(void) { return 0; }
-static inline int cp_ui_root_is_top(const void *root_win) { (void)root_win; return 1; }
 #else
 
 typedef void *(*fn_look_a_t)(void);
@@ -169,12 +167,6 @@ typedef int   (*fn_frt_setsopt_t)(void *sock, int level, int opt, const void *va
 /* Verified @ 0x2006f02c & 0x201898e0 & 0x2019ca60: 112B live MCU struct @ 0x2207df78, day/night @ +0x68 */
 #define OEM_MCU_CUR_ADDR   0x2207df78U
 #define OEM_DAY_NIGHT_ADDR 0x2207dfe0U
-
-/* Stock FOTA/upgrade state globals in OEM app .bss (verified from stock 116 handler & USB worker).
- * While any of these is active the OEM installer owns the GUI thread / flash; our engine stays
- * completely passive so it can never interfere with the upgrade page / burn / reboot handshake. */
-#define OEM_UPG_STATE_ADDR   0x220800f3U  /* u8: 0=idle, 1=start, 2=ok, 3=fail (set by 116 / USB upgrade) */
-#define OEM_UPG_WIN_PTR      0x2207ec5cU  /* u32: upgrade page window (non-zero while shown) */
 static inline uint32_t cp_get_tick_ms(void) {
     return OEM_TICK_GET();
 }
@@ -184,21 +176,6 @@ static inline uint32_t cp_get_tick_ms(void) {
 #define OEM_PVMALLOC    ((fn_pvmalloc_t)0x200516c0U)
 #define OEM_PVFREE      ((fn_pvfree_t)0x20051898U)
 #define OEM_MEMCPY      ((fn_memcpy_t)0x2004d0a0U)
-
-/* Non-zero while the stock firmware's FOTA installer (USB or TCP 116) is running. */
-static inline int cp_stock_fota_active(void) {
-    if (*(const volatile uint8_t *)OEM_UPG_STATE_ADDR != 0U) return 1;
-    if (*(const volatile uint32_t *)OEM_UPG_WIN_PTR != 0U) return 1;
-    return 0;
-}
-
-/* True only while our cached driving-page root window is the current top window.
- * Prevents touching cached sp_w[] pointers when another window (e.g. upgrade page)
- * is on top, where the AWTK window manager may have closed the driving page. */
-static inline int cp_ui_root_is_top(const void *root_win) {
-    if (!root_win) return 0;
-    return OEM_LOOK_B(OEM_LOOK_A()) == root_win;
-}
 
 #define OEM_FRT_SOCKET   ((fn_frt_socket_t)0x200b4b84U)
 #define OEM_FRT_BIND     ((fn_frt_bind_t)0x200b52a0U)
@@ -1109,6 +1086,25 @@ static void cp_sp_apply_theme(cp_state_t *st, void *win, uint32_t theme) {
     const char *acc = night ? "#7FE0FF" : "#0066CC";
     const char *reg = night ? "#6BFFB8" : "#008A52";
 
+    const char *card_bg = night ? "#0D182E" : "#F4F8FF";
+    const char *card_bd = night ? "#2A3E57" : "#C9D8EB";
+    void *lbox = cp_sp_find(st, win, SPW_LYRIC);
+    if (lbox) {
+        ui_set_style(lbox, "bg_color", card_bg);
+        ui_set_style(lbox, "border_color", card_bd);
+        ui_set_style(lbox, "border_width", "1");
+        ui_set_style(lbox, "round_radius", "20");
+        ui_inval(lbox);
+    }
+    void *tbox = cp_sp_find(st, win, SPW_TRIP);
+    if (tbox) {
+        ui_set_style(tbox, "bg_color", card_bg);
+        ui_set_style(tbox, "border_color", card_bd);
+        ui_set_style(tbox, "border_width", "1");
+        ui_set_style(tbox, "round_radius", "20");
+        ui_inval(tbox);
+    }
+
     void *fr = cp_sp_find(st, win, SPW_ART_FRAME);
     if (fr) { ui_set_img(fr, night ? "AlbumFrame_Night" : "AlbumFrame_Day"); ui_inval(fr); }
     cp_sp_set_color(st, win, SPW_SONG_TITLE, fg);
@@ -1384,8 +1380,6 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
     st->tr_raw_curr = (uint16_t)curr_raw;
 
     int valid_vi = (volt_v >= 100U && volt_v <= 1000U);
-    /* MCU reports power magnitude in 0.1 kW (low 15 bits of +0x20); prefer it over V*I
-     * (current raw scale/sign may vary), using current sign only for discharge/regen direction. */
     uint32_t pwr_mag_w = (pwr_raw > 0U && pwr_raw < 3000U) ? (pwr_raw * 100U) : 0U;
     int32_t p_watts;
     if (pwr_mag_w > 0U) {
@@ -1433,7 +1427,7 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
     if (st->tr_last_ui_tick == 0U || (now_ms - st->tr_last_ui_tick) >= 1000U) {
         st->tr_last_ui_tick = now_ms;
         uint32_t kind = cp_sp_kind_at(st->sp_flags, st->sp_virt_pos);
-        if ((chrg == 3U || kind == SP_KIND_TRIP) && cp_ui_root_is_top(st->sp_root_win)) {
+        if (chrg == 3U || kind == SP_KIND_TRIP) {
             cp_trip_refresh_ui(st, st->sp_root_win);
         }
     }
@@ -1446,13 +1440,6 @@ static void cp_sample_telemetry(cp_state_t *st, const uint8_t *c, uint32_t now_m
 /* Hook #4 C handler (replaces bl 0x201907e8 at 0x2019191c) */
 int cp_subpage_hook(void *prev, const void *cur, void *win) {
     cp_state_t *st = g_cp;
-    if (cp_stock_fota_active()) {
-#ifdef HOST_TEST
-        return host_subpage_render(prev, cur, win);
-#else
-        return OEM_SUBPAGE_RENDER(prev, cur, win);
-#endif
-    }
     if (!st || !cur || !win) {
 #ifdef HOST_TEST
         return host_subpage_render(prev, cur, win);
@@ -1955,7 +1942,6 @@ static void ui_process_wp_clear(cp_state_t *st) {
 void cp_ui_tick(void) {
     cp_state_t *st = g_cp;
     if (!st) return;
-    if (cp_stock_fota_active()) return; /* stay passive during OEM FOTA */
 
     uint8_t *msg_buf = st->ui_msg_buf;
     uint8_t sub = 0;
@@ -2015,7 +2001,7 @@ void cp_ui_tick(void) {
             st->last_ui_oem_theme = cur_theme;
             cp_store_rel(&st->oem_theme_val, cur_theme);
             cp_store_rel(&st->oem_theme_pending, 1U);
-            if (st->sp_root_win && st->sp_inited && cp_ui_root_is_top(st->sp_root_win)) {
+            if (st->sp_root_win && st->sp_inited) {
                 uint32_t total = cp_sp_total_pages(st->sp_flags);
                 cp_sp_apply_visibility(st, st->sp_root_win,
                                        cp_sp_kind_at(st->sp_flags, st->sp_virt_pos),
@@ -2043,7 +2029,6 @@ void cp_ui_tick(void) {
  * ===================================================================== */
 void cp_hook114_enqueue(uint32_t subtype, const uint8_t *payload, uint32_t len) {
     cp_state_t *st = g_cp;
-    if (cp_stock_fota_active()) return;
     if (!st || !payload || len == 0 || len > 1024U) return;
     if ((subtype >= 1U && subtype <= 8U) || subtype == 15U || subtype == 21U || subtype == 22U) {
         spsc_push(&st->leg_q, (uint8_t)subtype, payload, (uint16_t)len);
@@ -2455,19 +2440,6 @@ static void cp_rev_task(void *param) {
     OEM_XTASKCREATE(cp_udp_task, "CPVid", 1024U, (void *)0, 1U, (void **)0);
 
     for (;;) {
-        if (cp_stock_fota_active()) {
-            /* OEM firmware upgrade in progress: keep the reverse link alive with heartbeats only. */
-            if (st->tcp_sock) {
-                cp_mkframe24(st->hb_frame, 13U, CP_FW_VER);
-                if (OEM_FRT_SEND(st->tcp_sock, st->hb_frame, 24U, 0U) < 1) {
-                    OEM_FRT_CLOSE(st->tcp_sock);
-                    st->tcp_sock = (void *)0;
-                    st->tcp_rx_fill = 0;
-                }
-            }
-            OEM_VTASKDELAY(3000U);
-            continue;
-        }
         if (!st->rev_enabled) {
             if (st->tcp_sock) {
                 OEM_FRT_CLOSE(st->tcp_sock);
@@ -2604,7 +2576,7 @@ static void cp_rev_task(void *param) {
             }
         }
 
-        /* Flush pending trip/energy/charging snapshot (subtype 28, 52B frame) */
+        /* Flush pending trip/energy/charging snapshot (subtype 28, 60B frame) */
         if (cp_load_acq(&st->trip_tx_pending)) {
             uint8_t tbuf[60];
             cp_memcpy(tbuf, st->trip_tx_frame, 60U);
@@ -2695,8 +2667,7 @@ static void cp_udp_task(void *param) {
                 continue;
             }
             if (n < 0) break; /* Fatal socket error -> recreate */
-            if (!cp_load_acq(&st->rev_enabled) || cp_load_acq(&st->stream_mode) == 0U
-                    || cp_stock_fota_active()) {
+            if (!cp_load_acq(&st->rev_enabled) || cp_load_acq(&st->stream_mode) == 0U) {
                 continue;
             }
             /* Defense in depth: only accept UDP video from the authorized head unit IP */

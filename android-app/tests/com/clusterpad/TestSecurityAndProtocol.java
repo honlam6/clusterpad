@@ -712,7 +712,7 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("4.6".equals(AppConfig.APP_VERSION) && "4.1".equals(AppConfig.BUNDLED_FW_VERSION), "AppConfig v4.6/v4.1");
+        check("4.7".equals(AppConfig.APP_VERSION) && "4.2".equals(AppConfig.BUNDLED_FW_VERSION), "AppConfig v4.7/v4.2");
         String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);
         check(pingUrl.equals("https://example.com/ping?id=11111111-2222-3333-4444-555555555555&v=4.6&c=47"),
                 "UsageStats ping url: " + pingUrl);

@@ -113,6 +113,8 @@ public class MainActivity extends Activity {
     // Tab 2: 刷写仪表
     private LinearLayout flashDirtyBanner;
     private TextView tvBaseMode, tvBackupStatus, tvProgress, tvConfirm, tvVehicleInfo;
+    private TextView tvFlashStage, tvFlashElapsed, tvFlashMeta;
+    private final TextView[] flashStepViews = new TextView[5];
     private Button btnBuild, btnFlash, btnForceFlash;
     private Button[] srcWpBtns = new Button[3], srcIconBtns = new Button[3], srcCarBtns = new Button[3];
     private CheckBox cbConfirm;
@@ -206,6 +208,8 @@ public class MainActivity extends Activity {
                 if (percent >= 0 && pbUpgrade != null) {
                     pbUpgrade.setProgress(percent);
                     tvProgress.setText("刷写进度 " + percent + "%" + (msg == null ? "" : " — " + msg));
+                } else if (msg != null && !msg.isEmpty() && tvProgress != null) {
+                    tvProgress.setText(msg);
                 }
                 if (msg != null && !msg.isEmpty()) setStatus(msg);
             });
@@ -214,8 +218,13 @@ public class MainActivity extends Activity {
         @Override public void onServiceDone(boolean ok, String msg) {
             ui.post(() -> {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                if (pbUpgrade != null) pbUpgrade.setProgress(ok ? 100 : 0);
+                if (pbUpgrade != null) pbUpgrade.setProgress(ok ? 100 : pbUpgrade.getProgress());
                 if (tvProgress != null) tvProgress.setText((ok ? "✓ " : "✗ ") + msg);
+                if (tvFlashStage != null) {
+                    tvFlashStage.setText(ok ? "✓ 刷写已完成" : "✗ 刷写未完成");
+                    tvFlashStage.setTextColor(ok ? 0xFF4ADE80 : 0xFFFF7A7A);
+                }
+                updateFlashStepper(ok ? 5 : -1, !ok, ok);
                 setStatus((ok ? "刷写完成: " : "刷写失败: ") + msg);
                 toast(msg);
                 refreshBackupStatus();
@@ -224,6 +233,79 @@ public class MainActivity extends Activity {
             });
         }
     };
+
+    private final UpgradeService.StageListener upgradeStageListener = (stage, percent, elapsedMs, detail) -> ui.post(() -> {
+        if (tvFlashElapsed != null) {
+            long s = Math.max(0L, elapsedMs / 1000L);
+            tvFlashElapsed.setText(String.format(java.util.Locale.US, "耗时 %02d:%02d", s / 60, s % 60));
+        }
+        if (stage == UpgradeService.STAGE_FAIL) {
+            updateFlashStepper(-1, true, false);
+            if (tvFlashStage != null) {
+                tvFlashStage.setText("✗ 刷写中断");
+                tvFlashStage.setTextColor(0xFFFF7A7A);
+            }
+            return;
+        }
+        if (stage == UpgradeService.STAGE_DONE) {
+            updateFlashStepper(5, false, true);
+            if (pbUpgrade != null) pbUpgrade.setProgress(100);
+            if (tvFlashStage != null) {
+                tvFlashStage.setText("✓ 仪表确认成功");
+                tvFlashStage.setTextColor(0xFF4ADE80);
+            }
+            return;
+        }
+        int stepIdx;
+        String stageTitle;
+        switch (stage) {
+            case UpgradeService.STAGE_CHECK:   stepIdx = 1; stageTitle = "步骤 2/5 · 安全体检"; break;
+            case UpgradeService.STAGE_UPLOAD:  stepIdx = 2; stageTitle = "步骤 3/5 · 上传升级包 " + percent + "%"; break;
+            case UpgradeService.STAGE_VERIFY:  stepIdx = 3; stageTitle = "步骤 4/5 · 仪表校验"; break;
+            case UpgradeService.STAGE_INSTALL: stepIdx = 4; stageTitle = "步骤 5/5 · 仪表写入重启"; break;
+            default:                           stepIdx = 0; stageTitle = "准备就绪"; break;
+        }
+        updateFlashStepper(stepIdx, false, false);
+        if (tvFlashStage != null) {
+            tvFlashStage.setText(stageTitle);
+            tvFlashStage.setTextColor(0xFF60A5FA);
+        }
+        if (detail != null && !detail.isEmpty() && tvProgress != null) {
+            tvProgress.setText(detail);
+        }
+        if (percent >= 0 && pbUpgrade != null) {
+            pbUpgrade.setProgress(percent);
+        }
+    });
+
+    private int lastActiveFlashStep = 0;
+
+    private void updateFlashStepper(int activeIdx, boolean failed, boolean allDone) {
+        if (activeIdx >= 0 && !failed) lastActiveFlashStep = activeIdx;
+        int failIdx = failed ? Math.max(0, Math.min(4, lastActiveFlashStep)) : -1;
+        String[] labels = {"1 打包", "2 体检", "3 上传", "4 校验", "5 安装"};
+        for (int i = 0; i < 5; i++) {
+            TextView v = flashStepViews[i];
+            if (v == null) continue;
+            if (allDone || (activeIdx >= 0 && i < activeIdx)) {
+                v.setText("✓ " + labels[i]);
+                v.setTextColor(0xFF86EFAC);
+                v.setBackground(rr(0xFF0E2B1E, 9, 0xFF22C55E, 1));
+            } else if (i == failIdx) {
+                v.setText("✗ " + labels[i]);
+                v.setTextColor(0xFFFCA5A5);
+                v.setBackground(rr(0xFF33151B, 9, 0xFFEF4444, 1));
+            } else if (i == activeIdx) {
+                v.setText("● " + labels[i]);
+                v.setTextColor(0xFFFFFFFF);
+                v.setBackground(rr(0xFF1D4ED8, 9, 0xFF60A5FA, 1));
+            } else {
+                v.setText(labels[i]);
+                v.setTextColor(0xFF7B93B2);
+                v.setBackground(rr(0xFF0B1422, 9, 0xFF1E3048, 1));
+            }
+        }
+    }
 
     private final ReverseChannel.Listener revListener = new ReverseChannel.Listener() {
         @Override public void onConnectionChanged(boolean connected, String endpoint) {
@@ -311,6 +393,7 @@ public class MainActivity extends Activity {
             if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) sendDate(ThemeState.todayLabel());
         } catch (Throwable ignored) {}
         UpgradeService.setListener(upgradeListener);
+        UpgradeService.setStageListener(upgradeStageListener);
         StreamingController.reloadOptions(this);
         updateMapUi();
         syncPipControls();
@@ -323,6 +406,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(clockTick);
         ui.removeCallbacks(previewTick);
         UpgradeService.setListener(null);
+        UpgradeService.setStageListener(null);
         ReverseChannel.get().setListener(null);
         super.onStop();
     }
@@ -468,8 +552,8 @@ public class MainActivity extends Activity {
     }
 
     private TextView hint(String s) {
-        TextView t = tv(s, 12, 0xFF8CA4C2, false);
-        t.setLineSpacing(0, 1.25f);
+        TextView t = tv(s, 12, 0xFF94ABC7, false);
+        t.setLineSpacing(0, 1.30f);
         return t;
     }
 
@@ -479,22 +563,22 @@ public class MainActivity extends Activity {
         b.setAllCaps(false);
         b.setTextSize(14);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(10), dp(6), dp(10), dp(6));
-        b.setMinHeight(dp(42));
+        b.setPadding(dp(12), dp(7), dp(12), dp(7));
+        b.setMinHeight(dp(44));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setStateListAnimator(null);
         if (primary) {
-            b.setBackground(btnState(0xFF2575FC, 0xFF1A5BD1, 11, 0xFF63A8FF));
+            b.setBackground(btnState(0xFF2563EB, 0xFF1D4ED8, 12, 0xFF60A5FA));
             b.setTextColor(0xFFFFFFFF);
             b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         } else if (danger) {
-            b.setBackground(btnState(0xFF3A1B20, 0xFF55222A, 11, 0xFF8A3B44));
-            b.setTextColor(0xFFFFB4AE);
-            b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            b.setBackground(btnState(0xFF3A161D, 0xFF541F29, 12, 0xFF9F3A4A));
+            b.setTextColor(0xFFFECACA);
+            b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         } else {
-            b.setBackground(btnState(0xFF162538, 0xFF1F3552, 11, 0xFF2D4564));
-            b.setTextColor(0xFFE0ECFA);
+            b.setBackground(btnState(0xFF15243A, 0xFF1F3554, 12, 0xFF2C4568));
+            b.setTextColor(0xFFE2ECF9);
         }
         if (r != null) b.setOnClickListener(v -> r.run());
         return b;
@@ -502,19 +586,19 @@ public class MainActivity extends Activity {
 
     private Button chipBtn(String text, Runnable r) {
         Button b = makeBtn(text, false, false, r);
-        b.setTextSize(13);
-        b.setMinHeight(dp(34));
-        b.setPadding(dp(8), dp(4), dp(8), dp(4));
+        b.setTextSize(12);
+        b.setMinHeight(dp(36));
+        b.setPadding(dp(10), dp(4), dp(10), dp(4));
         return b;
     }
 
     private CheckBox makeCheck(String text, boolean checked, CompoundButton.OnCheckedChangeListener l) {
         CheckBox c = new CheckBox(this);
         c.setText(text);
-        c.setTextSize(14);
-        c.setTextColor(0xFFE2EEFA);
-        c.setButtonTintList(ColorStateList.valueOf(0xFF4DA3FF));
-        c.setPadding(dp(4), dp(5), dp(4), dp(5));
+        c.setTextSize(13);
+        c.setTextColor(0xFFE6EFFB);
+        c.setButtonTintList(ColorStateList.valueOf(0xFF3B82F6));
+        c.setPadding(dp(4), dp(6), dp(4), dp(6));
         c.setChecked(checked);
         c.setOnCheckedChangeListener(l);
         return c;
@@ -523,12 +607,12 @@ public class MainActivity extends Activity {
     private LinearLayout card(String title) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(rr(0xFF0E1827, 14, 0xFF1D2F47, 1));
-        c.setPadding(dp(12), dp(10), dp(12), dp(10));
+        c.setBackground(rr(0xFF101B2E, 16, 0xFF1E314D, 1));
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
         if (title != null && !title.isEmpty()) {
-            TextView t = tv(title, 15, 0xFFEAF2FF, true);
+            TextView t = tv(title, 14, 0xFFF1F6FF, true);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-            lp.setMargins(0, 0, 0, dp(8));
+            lp.setMargins(0, 0, 0, dp(9));
             c.addView(t, lp);
         }
         return c;
@@ -677,20 +761,22 @@ public class MainActivity extends Activity {
         // ---- Right Pane: 4 Clear Tabs ----
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
-        right.setBackground(rr(0xFF0B1420, 16, 0xFF1C2B40, 1));
-        right.setPadding(dp(10), dp(10), dp(10), dp(10));
+        right.setBackground(rr(0xFF0A1220, 18, 0xFF1C2E47, 1));
+        right.setPadding(dp(12), dp(12), dp(12), dp(12));
         root.addView(right, new LinearLayout.LayoutParams(0, -1, 0.45f));
 
         LinearLayout tabBar = row();
-        String[] tabNames = {"① 联动", "② 壁纸", "③ 刷写", "④ 手机控台"};
+        tabBar.setBackground(rr(0xFF070D18, 13, 0xFF1A2B43, 1));
+        tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        String[] tabNames = {"联动", "外观", "刷写", "控台"};
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             tabButtons[i] = makeBtn(tabNames[i], false, false, () -> switchTab(idx));
             tabButtons[i].setTextSize(13);
-            tabButtons[i].setMinHeight(dp(40));
-            addRow(tabBar, tabButtons[i], i == 3 ? 1.25f : 1f);
+            tabButtons[i].setMinHeight(dp(38));
+            addRow(tabBar, tabButtons[i], 1f);
         }
-        addGap(right, tabBar, 8);
+        addGap(right, tabBar, 10);
 
         panels[0] = buildLiveTab();
         panels[1] = buildVisualTab();
@@ -717,9 +803,10 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             if (tabScrolls[i] != null) tabScrolls[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             boolean active = (i == idx);
-            tabButtons[i].setBackground(rr(active ? 0xFF2575FC : 0xFF132033, 11,
-                    active ? 0xFF63A8FF : 0xFF243852, 1));
-            tabButtons[i].setTextColor(active ? 0xFFFFFFFF : 0xFFA4B9D4);
+            tabButtons[i].setBackground(active
+                    ? rr(0xFF2563EB, 10, 0xFF60A5FA, 1)
+                    : rr(0x00000000, 10, 0x00000000, 0));
+            tabButtons[i].setTextColor(active ? 0xFFFFFFFF : 0xFF8FA7C6);
             tabButtons[i].setTypeface(Typeface.create("sans-serif-medium", active ? Typeface.BOLD : Typeface.NORMAL));
         }
         if (idx == 2) {
@@ -1281,7 +1368,7 @@ public class MainActivity extends Activity {
         return box;
     }
 
-    // ---------------- Tab 2: 刷写仪表 ----------------
+    // ---------------- Tab 2: 刷写仪表（重做版） ----------------
     private View buildFlashTab() {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
@@ -1289,57 +1376,101 @@ public class MainActivity extends Activity {
         flashDirtyBanner = new LinearLayout(this);
         flashDirtyBanner.setOrientation(LinearLayout.HORIZONTAL);
         flashDirtyBanner.setGravity(Gravity.CENTER_VERTICAL);
-        flashDirtyBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
-        flashDirtyBanner.setBackground(rr(0xFF3A270C, 12, 0xFFB87C24, 1));
-        flashDirtyBanner.addView(tv("⚠ 壁纸/图标/车模有未刷写变更，请重新点击第①步打包！", 12, 0xFFFFD899, true));
+        flashDirtyBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
+        flashDirtyBanner.setBackground(rr(0xFF3A2408, 12, 0xFFF59E0B, 1));
+        flashDirtyBanner.addView(tv("⚠ 外观素材有未刷写变更，请重新点击「打包并体检」", 12, 0xFFFDE68A, true));
         flashDirtyBanner.setVisibility(View.GONE);
-        addGap(l, flashDirtyBanner, 6);
+        addGap(l, flashDirtyBanner, 8);
 
-        // Clean 3-step instruction header
-        LinearLayout guide = new LinearLayout(this);
-        guide.setOrientation(LinearLayout.VERTICAL);
-        guide.setBackground(rr(0xFF102847, 14, 0xFF3378E8, 1));
-        guide.setPadding(dp(12), dp(9), dp(12), dp(9));
-        guide.addView(tv("3 步安全刷写到仪表（仅限学习研究 · 风险自担）", 14, 0xFFFFFFFF, true));
-        TextView gStep = tv("① 选好下方素材策略，点「生成定制升级包并体检」\n② 挂 P 档拉手刹，勾选手动确认\n③ 通过体检后点「开始刷写」（弹出免责声明确认）", 12, 0xFFD6E6FF, false);
-        gStep.setLineSpacing(0, 1.3f);
-        gStep.setPadding(0, dp(3), 0, 0);
-        guide.addView(gStep);
-        addGap(l, guide, 8);
+        // 1. Hero Firmware Baseline Card
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF0E2544, 0xFF0C1E35}));
+        ((GradientDrawable) hero.getBackground()).setCornerRadius(dp(16));
+        ((GradientDrawable) hero.getBackground()).setStroke(dp(1), 0xFF2D5EA3);
+        hero.setPadding(dp(14), dp(12), dp(14), dp(12));
 
-        // Per-asset source selector: lets users keep STOCK wallpaper/icons/car model and only patch lyrics/cast/day-night!
-        LinearLayout cSrc = card("打包素材策略（可选保留原厂，只改歌词/投屏/日夜）");
-        addGap(cSrc, makeAssetSrcRow("壁纸", srcWpBtns, s -> { AssetOptions.setWpSource(this, s); onAssetSourceChanged(); }), 4);
-        addGap(cSrc, makeAssetSrcRow("图标", srcIconBtns, s -> { AssetOptions.setIconSource(this, s); onAssetSourceChanged(); }), 4);
+        LinearLayout heroTop = row();
+        TextView heroTitle = tv("固件刷写中心", 16, 0xFFFFFFFF, true);
+        heroTop.addView(heroTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView pillStable = tv("● v" + AppConfig.BUNDLED_FW_VERSION + " 全功能版", 11, 0xFF86EFAC, true);
+        pillStable.setPadding(dp(9), dp(4), dp(9), dp(4));
+        pillStable.setBackground(rr(0xFF0E2B1E, 10, 0xFF22C55E, 1));
+        heroTop.addView(pillStable);
+        addGap(hero, heroTop, 6);
+
+        tvBaseMode = tv("当前底包：v" + AppConfig.BUNDLED_FW_VERSION + "（基于 v4.0 重编 · 含限速牌 / 大字粗体子页 / 峰值功率修正）",
+                12, 0xFFBFD7F5, false);
+        addGap(hero, tvBaseMode, 4);
+        hero.addView(tv("① 选策略打包体检  →  ② 挂 P 档拉手刹确认  →  ③ 一键刷写并自动监控",
+                11, 0xFF8CB0DA, false));
+        addGap(l, hero, 8);
+
+        // 2. Live 5-Step Progress Stepper + Progress Readout Card
+        LinearLayout cProg = card("刷写进度与阶段监控");
+        LinearLayout stepRow = row();
+        String[] stepNames = {"1 打包", "2 体检", "3 上传", "4 校验", "5 安装"};
+        for (int i = 0; i < 5; i++) {
+            TextView sv = tv(stepNames[i], 10, 0xFF7B93B2, true);
+            sv.setGravity(Gravity.CENTER);
+            sv.setPadding(dp(2), dp(6), dp(2), dp(6));
+            sv.setBackground(rr(0xFF0B1422, 9, 0xFF1E3048, 1));
+            sv.setSingleLine(true);
+            flashStepViews[i] = sv;
+            addRow(stepRow, sv, 1f);
+        }
+        addGap(cProg, stepRow, 8);
+
+        LinearLayout stageMeta = row();
+        tvFlashStage = tv("准备就绪", 13, 0xFF93C5FD, true);
+        stageMeta.addView(tvFlashStage, new LinearLayout.LayoutParams(0, -2, 1f));
+        tvFlashElapsed = tv("耗时 00:00", 11, 0xFF8CA4C2, false);
+        tvFlashElapsed.setTypeface(Typeface.MONOSPACE);
+        stageMeta.addView(tvFlashElapsed);
+        addGap(cProg, stageMeta, 6);
+
+        pbUpgrade = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pbUpgrade.setMax(100);
+        pbUpgrade.setProgressTintList(ColorStateList.valueOf(0xFF3B82F6));
+        pbUpgrade.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF1A2940));
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(-1, dp(8));
+        pbLp.setMargins(0, 0, 0, dp(6));
+        cProg.addView(pbUpgrade, pbLp);
+
+        tvProgress = tv("等待打包，请先点击下方「① 生成升级包并体检」", 12, 0xFFC8DCF4, false);
+        cProg.addView(tvProgress);
+
+        tvFlashMeta = tv("", 11, 0xFF7E98B8, false);
+        tvFlashMeta.setTypeface(Typeface.MONOSPACE);
+        tvFlashMeta.setPadding(0, dp(4), 0, 0);
+        cProg.addView(tvFlashMeta);
+        addGap(l, cProg, 8);
+
+        // 3. Asset Strategy Card
+        LinearLayout cSrc = card("素材策略（可选保留原厂，仅更新功能）");
+        addGap(cSrc, makeAssetSrcRow("壁纸", srcWpBtns, s -> { AssetOptions.setWpSource(this, s); onAssetSourceChanged(); }), 5);
+        addGap(cSrc, makeAssetSrcRow("图标", srcIconBtns, s -> { AssetOptions.setIconSource(this, s); onAssetSourceChanged(); }), 5);
         cSrc.addView(makeAssetSrcRow("车模", srcCarBtns, s -> { AssetOptions.setCarSource(this, s); onAssetSourceChanged(); }));
         refreshAssetSourceChips();
         addGap(l, cSrc, 8);
 
-        // Real Vehicle / Cluster Identity Card
-        LinearLayout cVeh = card("车型与仪表识别（cmd 112 + getprop）");
-        tvVehicleInfo = tv("读取中…", 11, 0xFFB8CCE4, false);
-        addGap(cVeh, tvVehicleInfo, 4);
-        LinearLayout rVeh = row();
-        addRow(rVeh, chipBtn("探测仪表 112 版本", this::probeCluster112), 0.56f);
-        addRow(rVeh, chipBtn("导出车型指纹", () -> switchTab(3)), 0.44f);
-        cVeh.addView(rVeh);
-        addGap(l, cVeh, 8);
-
-        LinearLayout cStep = card(null);
-        tvBaseMode = tv("当前底包：内置 v" + AppConfig.BUNDLED_FW_VERSION + " 完整动态包（硬件日夜/高清投屏/歌词/导航）",
-                12, 0xFF8CA4C2, false);
-        addGap(cStep, tvBaseMode, 6);
-
-        btnBuild = makeBtn("① 生成定制升级包并体检", true, false, this::buildCustomPackage);
+        // 4. Primary Action & Safety Gate Card
+        LinearLayout cAct = card("安全体检与刷写执行");
+        btnBuild = makeBtn("① 生成升级包并体检", true, false, this::buildCustomPackage);
         btnBuild.setMinHeight(dp(44));
-        addGap(cStep, btnBuild, 6);
+        addGap(cAct, btnBuild, 8);
 
         gateContainer = new LinearLayout(this);
         gateContainer.setOrientation(LinearLayout.VERTICAL);
         gateContainer.setVisibility(View.GONE);
-        addGap(cStep, gateContainer, 6);
+        addGap(cAct, gateContainer, 8);
 
-        cbConfirm = makeCheck("② 手动确认：已挂 P 档并拉紧手刹", false, (v, checked) -> {
+        LinearLayout confirmBox = new LinearLayout(this);
+        confirmBox.setOrientation(LinearLayout.VERTICAL);
+        confirmBox.setBackground(rr(0xFF0A1423, 12, 0xFF203452, 1));
+        confirmBox.setPadding(dp(10), dp(6), dp(10), dp(6));
+        cbConfirm = makeCheck("② 手动确认：已挂 P 档、拉紧手刹且供电稳定", false, (v, checked) -> {
             confirmGen++;
             confirmCountdown = 0;
             confirmReady = checked;
@@ -1352,41 +1483,46 @@ public class MainActivity extends Activity {
                 recheckLastPackage();
             }
         });
-        cStep.addView(cbConfirm);
-        tvConfirm = tv("", 12, 0xFF7FC1FF, true);
-        addGap(cStep, tvConfirm, 6);
+        confirmBox.addView(cbConfirm);
+        tvConfirm = tv("", 11, 0xFF60A5FA, true);
+        tvConfirm.setPadding(dp(30), 0, 0, dp(2));
+        confirmBox.addView(tvConfirm);
+        addGap(cAct, confirmBox, 8);
 
         btnFlash = makeBtn("③ 开始刷写到仪表", true, false, () -> confirmAndStartUpgrade(false));
-        btnFlash.setMinHeight(dp(44));
+        btnFlash.setMinHeight(dp(46));
         btnFlash.setEnabled(false);
-        addGap(cStep, btnFlash, 6);
+        addGap(cAct, btnFlash, 6);
 
         btnForceFlash = makeBtn("⚠ 坚持刷入（跳过车型/哈希警告 · 高风险）", false, true, this::showForceFlashDialog);
         btnForceFlash.setMinHeight(dp(40));
         btnForceFlash.setVisibility(View.GONE);
-        addGap(cStep, btnForceFlash, 6);
+        cAct.addView(btnForceFlash);
+        addGap(l, cAct, 8);
 
-        pbUpgrade = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pbUpgrade.setMax(100);
-        pbUpgrade.setProgressTintList(ColorStateList.valueOf(0xFF4DA3FF));
-        addGap(cStep, pbUpgrade, 4);
+        // 5. Vehicle Identity & Diagnostics Card
+        LinearLayout cVeh = card("车型与仪表识别（cmd 112）");
+        tvVehicleInfo = tv("读取中…", 12, 0xFFB8CCE4, false);
+        addGap(cVeh, tvVehicleInfo, 6);
+        LinearLayout rVeh = row();
+        addRow(rVeh, chipBtn("探测仪表 112", this::probeCluster112), 0.52f);
+        addRow(rVeh, chipBtn("导出车型指纹", () -> switchTab(3)), 0.48f);
+        cVeh.addView(rVeh);
+        addGap(l, cVeh, 8);
 
-        tvProgress = tv("准备就绪，请先点击第①步", 12, 0xFFB8CCE4, false);
-        cStep.addView(tvProgress);
-        addGap(l, cStep, 8);
-
-        // Safe Factory Rollback card + FAT32 USB guide
-        LinearLayout cBack = card("原厂安全兜底 & FAT32 U 盘救砖");
+        // 6. Safe Factory Rollback card + FAT32 USB guide
+        LinearLayout cBack = card("原厂安全兜底 & U 盘救砖");
         LinearLayout rBack = row();
-        tvBackupStatus = tv("原厂备份检查中…", 12, 0xFF8CA4C2, false);
+        tvBackupStatus = tv("原厂备份检查中…", 12, 0xFF94ABC7, false);
         addRow(rBack, tvBackupStatus, 0.62f);
         addRow(rBack, makeBtn("恢复原厂", false, true, this::confirmAndStartRollback), 0.38f);
         addGap(cBack, rBack, 6);
-        cBack.addView(chipBtn("📖 查看 FAT32 U 盘官方回滚救砖教程", this::showUsbRollbackDialog));
+        cBack.addView(chipBtn("查看 FAT32 U 盘官方回滚救砖教程", this::showUsbRollbackDialog));
         addGap(l, cBack, 6);
 
         String last = sp.getString(UpgradeService.KEY_LAST_RESULT, "");
         if (!last.isEmpty()) tvProgress.setText("上次结果：" + last);
+        updateFlashStepper(0, false, false);
         refreshBackupStatus();
         refreshVehicleInfoUi();
         refreshDirtyBanners();
@@ -3073,6 +3209,32 @@ public class MainActivity extends Activity {
                         btnForceFlash.setVisibility(report.canForceOverride ? View.VISIBLE : View.GONE);
                     }
                     pbUpgrade.setProgress(0);
+                    if (tvFlashElapsed != null) tvFlashElapsed.setText("耗时 00:00");
+                    if (tvFlashMeta != null) {
+                        String shortSha = zipSha.length() >= 12 ? zipSha.substring(0, 12) : zipSha;
+                        tvFlashMeta.setText(String.format(java.util.Locale.US,
+                                "v%s · %.2f MB · SHA256 %s…",
+                                AppConfig.BUNDLED_FW_VERSION, zip.length() / (1024.0 * 1024.0), shortSha));
+                    }
+                    if (report.ok) {
+                        updateFlashStepper(2, false, false);
+                        if (tvFlashStage != null) {
+                            tvFlashStage.setText("✓ 打包与体检通过 · 等待刷写");
+                            tvFlashStage.setTextColor(0xFF4ADE80);
+                        }
+                    } else if (report.needVehicleConfirm && !confirmed) {
+                        updateFlashStepper(1, false, false);
+                        if (tvFlashStage != null) {
+                            tvFlashStage.setText("步骤 2/5 · 请勾选 P 档确认");
+                            tvFlashStage.setTextColor(0xFFFBBF24);
+                        }
+                    } else {
+                        updateFlashStepper(1, true, false);
+                        if (tvFlashStage != null) {
+                            tvFlashStage.setText("⚠ 体检存在拦截项");
+                            tvFlashStage.setTextColor(0xFFFF7A7A);
+                        }
+                    }
                     tvProgress.setText(report.ok
                             ? "✓ 体检全部通过！请点击第③步开始刷写（将弹窗确认免责）"
                             : (report.canForceOverride
@@ -3085,6 +3247,11 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 ui.post(() -> {
+                    updateFlashStepper(0, true, false);
+                    if (tvFlashStage != null) {
+                        tvFlashStage.setText("✗ 打包失败");
+                        tvFlashStage.setTextColor(0xFFFF7A7A);
+                    }
                     tvProgress.setText("打包失败: " + e.getMessage());
                     toast("打包失败: " + e.getMessage());
                 });
