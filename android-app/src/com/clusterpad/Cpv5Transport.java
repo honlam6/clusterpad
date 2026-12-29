@@ -175,6 +175,25 @@ public final class Cpv5Transport {
         dirty = true;
     }
 
+    private Bitmap pipCopyBitmap;
+
+    public void setPipMapBitmap(Bitmap src) {
+        synchronized (scene) {
+            if (src == null || src.isRecycled()) {
+                scene.pipMapBitmap = null;
+            } else {
+                int w = src.getWidth(), h = src.getHeight();
+                if (pipCopyBitmap == null || pipCopyBitmap.isRecycled()
+                        || pipCopyBitmap.getWidth() != w || pipCopyBitmap.getHeight() != h) {
+                    pipCopyBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+                }
+                new Canvas(pipCopyBitmap).drawBitmap(src, 0, 0, null);
+                scene.pipMapBitmap = pipCopyBitmap;
+            }
+        }
+        dirty = true;
+    }
+
     public void setLayout(ClusterLayoutConfig cfg) {
         if (cfg == null) return;
         this.layout = cfg;
@@ -461,10 +480,10 @@ public final class Cpv5Transport {
                 // Zero-copy JPEG stream directly to TCP 10006 (zero 100KB array copies per frame!)
                 if (streaming) {
                     baos.reset();
-                    bm.compress(Bitmap.CompressFormat.JPEG, 80, baos);
-                    if (baos.size() > 120 * 1024) {
+                    bm.compress(Bitmap.CompressFormat.JPEG, 88, baos);
+                    if (baos.size() > 140 * 1024) {
                         baos.reset();
-                        bm.compress(Bitmap.CompressFormat.JPEG, 68, baos);
+                        bm.compress(Bitmap.CompressFormat.JPEG, 74, baos);
                     }
                     int jpgLen = baos.size();
                     byte[] raw = baos.rawBuf();

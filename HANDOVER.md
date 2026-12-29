@@ -16,7 +16,7 @@
 |---|---|
 | 分支与版本 | `main`（由 PR #1 `feat/host-rendered-cluster` 合并）：**v5.0**（`versionCode=51`，`versionName="5.0"`，内置 `BUNDLED_FW_VERSION="5.0"`） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
-| 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`，`.text` 仅 `3772 B`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，3 秒看门狗自动还原原厂、方向盘连按三下切原厂、FOTA 升级时自动停播退回原厂 |
+| 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `176 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
 | 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 高对比度车载 LCD 昼/夜双配色 + **12 个独立可调控件** + **30 层车模按 `AssetSpec` 像素级对齐** + 256×256 高清专辑封面 + 车模/壁纸免重刷实时热换 |
 | 保留能力 | 完整保留全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/进度条/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |

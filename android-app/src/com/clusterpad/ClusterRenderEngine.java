@@ -79,9 +79,10 @@ public final class ClusterRenderEngine {
         WidgetRect rStat = layout.get(ClusterWidgetId.STATUS_BAR);
         if (rStat != null && rStat.visible) drawStatusBar(c, st, sig, pal, rStat);
 
-        // 4. Car Stage (3D luminous perspective road + ClusterPad car model + 13-ch doors/lights)
+        // 4. Car Stage (automatically yields to live PiP screen cast when active)
         WidgetRect rCar = layout.get(ClusterWidgetId.CAR_STAGE);
-        if (rCar != null && rCar.visible) drawCarStage(c, st, sig, pal, rCar);
+        boolean pipActive = (st.pipMapBitmap != null && !st.pipMapBitmap.isRecycled());
+        if (rCar != null && rCar.visible && !pipActive) drawCarStage(c, st, sig, pal, rCar);
 
         // 5. Speed & Power
         WidgetRect rSpd = layout.get(ClusterWidgetId.SPEED_CLUSTER);

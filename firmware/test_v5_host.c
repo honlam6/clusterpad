@@ -300,7 +300,7 @@ static void test_disconnect_and_fota_restore(void) {
     printf("PASS: test_disconnect_and_fota_restore\n");
 }
 
-static void test_steering_wheel_triple_press_toggle(void) {
+static void test_steering_wheel_info_card_cycle(void) {
     reset_all();
     uint8_t ctrl[4] = { 1, 0, 0, 0 };
     uint8_t fake_jpg[16] = { 0xFF, 0xD8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD9 };
@@ -310,19 +310,15 @@ static void test_steering_wheel_triple_press_toggle(void) {
 
     uint8_t cur[112];
     memset(cur, 0, sizeof(cur));
-    /* Initial subpage 0 */
-    cur[0x40] = (0U << 1);
-    cp5_subpage_hook(NULL, cur, NULL);
+    cur[0x40] = (0U << 1); cp5_subpage_hook(NULL, cur, NULL);
+    cur[0x40] = (1U << 1); cp5_subpage_hook(NULL, cur, NULL);
+    cur[0x40] = (2U << 1); cp5_subpage_hook(NULL, cur, NULL);
 
-    /* 3 subpage presses within 1200ms -> forces OEM restore */
-    g_tick_ms += 300; cur[0x40] = (1U << 1); cp5_subpage_hook(NULL, cur, NULL);
-    g_tick_ms += 300; cur[0x40] = (2U << 1); cp5_subpage_hook(NULL, cur, NULL);
-    g_tick_ms += 300; cur[0x40] = (0U << 1); cp5_subpage_hook(NULL, cur, NULL);
-    assert(cp5_is_user_oem_override() == 1);
-    cp5_watchdog_tick();
-    assert(cp5_is_video_active() == 0);
-    assert(g_oem_subpage_calls == 4);
-    printf("PASS: test_steering_wheel_triple_press_toggle\n");
+    /* Steering wheel only increments subpage_seq for ClusterPad info cards and never hijacks display */
+    assert(cp5_is_user_oem_override() == 0);
+    assert(cp5_is_video_active() == 1);
+    assert(g_oem_subpage_calls == 3);
+    printf("PASS: test_steering_wheel_info_card_cycle\n");
 }
 
 int main(void) {
@@ -331,7 +327,7 @@ int main(void) {
     test_hw_jpeg_decode_and_vbuf_swap();
     test_watchdog_3s_auto_restore();
     test_disconnect_and_fota_restore();
-    test_steering_wheel_triple_press_toggle();
+    test_steering_wheel_info_card_cycle();
     printf("ALL 6 V5 FIRMWARE HOST TESTS PASSED\n");
     return 0;
 }

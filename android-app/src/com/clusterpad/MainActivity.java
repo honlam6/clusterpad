@@ -892,27 +892,11 @@ public class MainActivity extends Activity {
         permBanner.addView(btnGrant, new LinearLayout.LayoutParams(-2, dp(34)));
         addGap(l, permBanner, 8);
 
-        // 2. Cockpit Layout Style Presets (3 clean presets)
-        LinearLayout cStyle = card("座舱风格（一点即切）");
-        String[] shortTitles = {"极简全景", "全能融合", "歌词剧场"};
-        String[] shortSubs = {"不挡胎压·默认", "封面+地图同屏", "超大居中歌词"};
-        LinearLayout rPreset = row();
-        for (int i = 0; i < 3; i++) {
-            final String pid = UiStyle.PRESET_IDS[i];
-            final String titleLabel = shortTitles[i];
-            Button b = makeBtn(shortTitles[i] + "\n" + shortSubs[i], false, false, () -> {
-                UiStyle.applyLayoutPreset(this, pid);
-                syncStyleControls();
-                setStatus("已切换风格：" + titleLabel);
-            });
-            b.setTextSize(12);
-            b.setMinHeight(dp(50));
-            b.setLineSpacing(0, 1.15f);
-            presetButtons[i] = b;
-            addRow(rPreset, b, 1f);
-        }
-        cStyle.addView(rPreset);
-        addGap(l, cStyle, 8);
+        // 2. v5.0 Quick Guide Card (replaces obsolete v4.x AWTK layout presets)
+        LinearLayout cGuide = card("ClusterPad v5.0 快速上手");
+        cGuide.addView(tv("① 首次使用：去「刷写」页点「打包并体检 v5.0」刷入一次即可。\n② 自动接管：仪表重启后保持本 App 运行，默认直进 v5 画面。\n③ 随心定制：左侧预览下方一键换 4 套风格/昼夜/调布局，壁纸车模秒生效。",
+                13, 0xFFCDE0F8, false));
+        addGap(l, cGuide, 8);
 
         // 3. Universal App / Screen Casting & Nav Card (v3.7)
         LinearLayout cNav = card("车机 App / 画面投屏到仪表");
@@ -982,6 +966,7 @@ public class MainActivity extends Activity {
         btnCastEngine = chipBtn("引擎：" + StreamingController.engineLabel(StreamingController.castEngine(this)),
                 this::showCastEnginePicker);
         addRow(rEngine, btnCastEngine, 0.64f);
+        rEngine.setVisibility(View.GONE);
         addRow(rEngine, chipBtn("🧪 探测投屏", () -> {
             toast("正在探测高德离屏/虚拟副屏/截图速度…");
             io.execute(() -> {

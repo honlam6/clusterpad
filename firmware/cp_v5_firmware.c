@@ -442,18 +442,6 @@ int cp5_subpage_hook(void *prev, const void *cur, void *win) {
         } else if (idx != g_cp5.last_subpage_idx) {
             g_cp5.last_subpage_idx = idx;
             g_cp5.subpage_seq++;
-            uint32_t now = HW_TICK_MS();
-            if (g_cp5.press_count < 3U) {
-                g_cp5.press_times[g_cp5.press_count++] = now;
-            } else {
-                g_cp5.press_times[0] = g_cp5.press_times[1];
-                g_cp5.press_times[1] = g_cp5.press_times[2];
-                g_cp5.press_times[2] = now;
-            }
-            if (g_cp5.press_count == 3U && (now - g_cp5.press_times[0]) <= CP5_TRIPLE_WIN_MS) {
-                g_cp5.user_oem_override ^= 1U;
-                g_cp5.press_count = 0U;
-            }
         }
     }
     return HW_OEM_SUBPAGE(prev, cur, win);

@@ -906,6 +906,7 @@ public final class StreamingController {
         activeEngine = "";
         session++;
         invalidateKeyframe();
+        Cpv5Transport.get().setPipMapBitmap(null);
         if (wasRunning) {
             try {
                 if (ctx != null) {
@@ -1039,19 +1040,20 @@ public final class StreamingController {
             dropped++;
             return;
         }
+        boolean v5Active = Cpv5Transport.get().isVidConnected() || Cpv5Transport.get().isCtrlConnected();
         ReverseChannel rev = ReverseChannel.get();
-        if (!rev.supportsV3()) {
+        if (!v5Active && !rev.supportsV3()) {
             sendLegacyRawFrame(src, base, srcW, srcH, rowStride, pixelStride, swapRB);
             return;
         }
 
-        final int outW = rev.supportsHdStream() ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
-        final int outH = rev.supportsHdStream() ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
+        final int outW = (v5Active || rev.supportsHdStream()) ? VideoEncoderV3.HD_W : VideoEncoderV3.PIP_W;
+        final int outH = (v5Active || rev.supportsHdStream()) ? VideoEncoderV3.HD_H : VideoEncoderV3.PIP_H;
         final int outPx = outW * outH;
         final int dispW = optPip ? optPipW : 1280;
         final int dispH = optPip ? optPipH : 480;
         final boolean cover = !flatten && !SCALE_CONTAIN.equals(optScaleMode);
-        final boolean ackEnabled = rev.supportsVideoAck();
+        final boolean ackEnabled = !v5Active && rev.supportsVideoAck();
 
         int payloadLen = -1;
         int fmt = VideoEncoderV3.FMT_TILE;
@@ -1063,6 +1065,16 @@ public final class StreamingController {
             resampleBoxRgb565(src, base, srcW, srcH, rowStride, pixelStride,
                     rx, ry, rw, rh, dispW, dispH, cover, flatten, swapRB,
                     currRgb565, outW, outH);
+
+            if (v5Active) {
+                workShortBuf.clear();
+                workShortBuf.put(currRgb565);
+                workBuf.clear();
+                workBmp.copyPixelsFromBuffer(workBuf);
+                Cpv5Transport.get().setPipMapBitmap(workBmp);
+                sent++;
+                return;
+            }
 
             boolean timeKeyDue = (lastKeyAt == 0) || (nowMs - lastKeyAt >= 3000L);
             boolean ackStale = ackEnabled && lastKeyAt > 0 && lastAckAt < lastKeyAt && (nowMs - lastKeyAt >= 1200L);
