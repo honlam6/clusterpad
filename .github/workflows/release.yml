@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang python3-capstone python3-pil
+          sudo apt-get install -y -qq clang gcc-arm-none-eabi python3-capstone python3-pil
 
       - name: Run C firmware host tests (ASan + UBSan + TSan)
         run: |
@@ -45,12 +45,20 @@ jobs:
           clang -O1 -g -Wall -Wextra -fsanitize=thread -fno-omit-frame-pointer -pthread \
             firmware/test_firmware_host.c -o build/test_bin/test_tsan
           ./build/test_bin/test_tsan
+          gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Ifirmware \
+            firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o build/test_bin/test_v5_asan
+          ./build/test_bin/test_v5_asan
+          gcc -DHOST_TEST -O1 -g -Wall -Wextra -Werror -fsanitize=thread -Ifirmware \
+            firmware/test_v5_host.c firmware/cp_v5_firmware.c -lpthread -o build/test_bin/test_v5_tsan
+          ./build/test_bin/test_v5_tsan
 
       - name: Rebuild all firmware variants from source & verify hooks
         run: |
           set -euo pipefail
           python3 firmware/build_dynamic.py --mode=all
           python3 analysis/verify_stub.py
+          python3 firmware/build_v5.py
+          python3 analysis/verify_stub.py --v5
 
       - name: Run pure-Java & Android module JVM tests
         run: |
@@ -108,16 +116,19 @@ jobs:
           fi
           mkdir -p dist
           cp android-app/ClusterPad.apk "dist/ClusterPad-${TAG}-full.apk"
+          [ -f firmware/cluster_ICsystem_v5.zip ] && cp firmware/cluster_ICsystem_v5.zip "dist/firmware-v5-${TAG}.zip"
           cp firmware/cluster_ICsystem_final.zip "dist/firmware-full-${TAG}.zip"
           cp firmware/cluster_ICsystem_recovery.zip "dist/firmware-recovery-${TAG}.zip"
           cp firmware/cluster_ICsystem_assets.zip "dist/firmware-assets-${TAG}.zip"
           [ -f firmware/udisk_packages/udisk_rollback_V1.13.zip ] && cp firmware/udisk_packages/udisk_rollback_V1.13.zip "dist/udisk_rollback_V1.13.zip"
           if [ -d firmware/udisk_packages/custom/update ]; then
-            cp firmware/cluster_ICsystem_final.zip firmware/udisk_packages/custom/update/instrument.zip
+            SRC_ZIP="firmware/cluster_ICsystem_v5.zip"
+            [ -f "$SRC_ZIP" ] || SRC_ZIP="firmware/cluster_ICsystem_final.zip"
+            cp "$SRC_ZIP" firmware/udisk_packages/custom/update/instrument.zip
             CPVER="cp${TAG#v}"; CPVER="${CPVER//./}"
             printf 'SW:V1.13-%s\n' "$CPVER" > firmware/udisk_packages/custom/update/instrument_versions.txt
             python3 -c "import json,pathlib; p=pathlib.Path('firmware/udisk_packages/custom/update/update_config.txt'); d=json.loads(p.read_text()); d['ecus'][0]['targetVersion']='V1.13-$CPVER'; p.write_text(json.dumps(d,indent=2)+'\n')"
-            MD5="$(md5sum firmware/cluster_ICsystem_final.zip | awk '{print toupper($1)}')"
+            MD5="$(md5sum "$SRC_ZIP" | awk '{print toupper($1)}')"
             printf '%s\n' "$MD5" > firmware/udisk_packages/custom/update/md5.txt
             printf '%s  instrument.zip\n' "$MD5" > firmware/udisk_packages/custom/update/instrument.zip.md5
             (cd firmware/udisk_packages/custom && zip -qr "../../../dist/udisk_custom-${TAG}.zip" update)
