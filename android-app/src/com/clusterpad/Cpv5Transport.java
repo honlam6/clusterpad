@@ -264,6 +264,9 @@ public final class Cpv5Transport {
         } catch (Throwable ignored) {}
     }
 
+    private final byte[] telP10 = new byte[112];
+    private final byte[] telP11 = new byte[56];
+
     private void onTelemetry(byte[] pl) {
         fwVersion = Cpv5Protocol.rdLe32(pl, 0);
         clusterDecodedFrames = Cpv5Protocol.rdLe32(pl, 16);
@@ -271,12 +274,10 @@ public final class Cpv5Transport {
         clusterVideoActive = (pl[24] & 0xFF) != 0;
         int subSeq = Cpv5Protocol.rdLe32(pl, 28);
         int dayNight = pl[32] & 0xFF;
-        byte[] p10 = new byte[112];
-        byte[] p11 = new byte[56];
-        System.arraycopy(pl, 36, p10, 0, 112);
-        System.arraycopy(pl, 36 + 112, p11, 0, 56);
+        System.arraycopy(pl, 36, telP10, 0, 112);
+        System.arraycopy(pl, 36 + 112, telP11, 0, 56);
 
-        VehicleSignals sig = VehicleSignals.parse(p10, p11, dayNight, subSeq);
+        VehicleSignals sig = VehicleSignals.parse(telP10, telP11, dayNight, subSeq);
         tripComputer.update(sig, System.currentTimeMillis());
 
         if (lastSubpageSeq >= 0 && subSeq != lastSubpageSeq) {
@@ -293,32 +294,40 @@ public final class Cpv5Transport {
     }
 
     private void vidAcceptLoop() {
-        try {
-            ServerSocket ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(Cpv5Protocol.VID_PORT));
-            vidServer = ss;
-            while (running.get()) {
-                Socket s = ss.accept();
-                s.setTcpNoDelay(true);
-                s.setSendBufferSize(256 * 1024);
-                vidSock = s;
-                vidOut = s.getOutputStream();
-                vidConnected = true;
-                dirty = true;
-                AppLog.log(appCtx, "CPV5", "Cluster connected on TCP 10006 HW-JPEG stream");
-                // Block until disconnect (read EOF)
-                try {
-                    InputStream in = s.getInputStream();
-                    byte[] tmp = new byte[64];
-                    while (running.get() && in.read(tmp) >= 0) { /* drain */ }
-                } catch (Throwable ignored) {}
-                vidConnected = false;
-                vidOut = null;
-                closeQuiet(s);
+        while (running.get()) {
+            ServerSocket ss = null;
+            try {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(Cpv5Protocol.VID_PORT));
+                vidServer = ss;
+                while (running.get()) {
+                    Socket s = ss.accept();
+                    s.setTcpNoDelay(true);
+                    s.setSendBufferSize(256 * 1024);
+                    vidSock = s;
+                    vidOut = s.getOutputStream();
+                    vidConnected = true;
+                    dirty = true;
+                    AppLog.log(appCtx, "CPV5", "Cluster connected on TCP 10006 HW-JPEG stream");
+                    try {
+                        InputStream in = s.getInputStream();
+                        byte[] tmp = new byte[64];
+                        while (running.get() && in.read(tmp) >= 0) { /* drain */ }
+                    } catch (Throwable ignored) {}
+                    vidConnected = false;
+                    vidOut = null;
+                    closeQuiet(s);
+                }
+            } catch (Throwable t) {
+                if (running.get()) {
+                    AppLog.log(appCtx, "CPV5", "Vid server retry in 1.5s: " + t.getMessage());
+                    try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                }
+            } finally {
+                closeQuiet(ss);
+                if (vidServer == ss) vidServer = null;
             }
-        } catch (Throwable t) {
-            if (running.get()) AppLog.log(appCtx, "CPV5", "Vid server stopped: " + t.getMessage());
         }
     }
 
@@ -353,19 +362,38 @@ public final class Cpv5Transport {
             scene.trafficLightActive = false;
         }
 
-        // Lyrics from NavNotificationService
+        // Lyrics, song metadata, album art & progress from NavNotificationService
         String[] lyr = NavNotificationService.lastLyricLines();
         if (lyr != null && lyr.length >= 3) {
             scene.lyricPrev = lyr[0] != null ? lyr[0] : "";
             scene.lyricCurr = lyr[1] != null ? lyr[1] : "";
             scene.lyricNext = lyr[2] != null ? lyr[2] : "";
         }
+        String sTitle = NavNotificationService.lastSongTitle();
+        String sArtist = NavNotificationService.lastSongArtist();
+        scene.songTitle = sTitle != null ? sTitle : "";
+        scene.songArtist = sArtist != null ? sArtist : "";
+        scene.albumArt = NavNotificationService.lastAlbumArtBitmap();
+        scene.lyricProgressPermille = NavNotificationService.lastLyricPermille();
+        int ps = NavNotificationService.lastLyricPosSec();
+        int ds = NavNotificationService.lastLyricDurSec();
+        if (ds > 0) {
+            scene.lyricTimeElapsed = String.format(java.util.Locale.US, "%02d:%02d", ps / 60, ps % 60);
+            scene.lyricTimeTotal = String.format(java.util.Locale.US, "%02d:%02d", ds / 60, ds % 60);
+        }
         scene.clusterConnected = ctrlConnected && vidConnected;
+    }
+
+    private static final class DirectBaos extends ByteArrayOutputStream {
+        DirectBaos(int cap) { super(cap); }
+        byte[] rawBuf() { return buf; }
     }
 
     private void renderLoop() {
         try { Thread.currentThread().setPriority(Thread.MIN_PRIORITY + 1); } catch (Throwable ignored) {}
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(96 * 1024);
+        DirectBaos baos = new DirectBaos(128 * 1024);
+        byte[] txHdr = new byte[Cpv5Protocol.HDR_BYTES];
+        Canvas reusableCanvas = new Canvas();
         long lastRenderMs = 0L;
         long lastUiNotifyMs = 0L;
         long fpsWindowStart = System.currentTimeMillis();
@@ -376,12 +404,12 @@ public final class Cpv5Transport {
                 long now = System.currentTimeMillis();
                 OutputStream vos = vidOut;
                 boolean streaming = (vos != null && displayEnabled);
-                long minInterval = streaming ? 55L : 120L;   // ~18fps when streaming, <=8fps when editing offline
+                long minInterval = streaming ? 50L : 120L;   // ~20fps when streaming, <=8fps when editing offline
                 long idleRefresh = streaming ? 800L : 2000L; // keepalive/clock refresh
                 long elapsed = now - lastRenderMs;
                 boolean needRender = (dirty && elapsed >= minInterval) || elapsed >= idleRefresh;
                 if (!needRender) {
-                    Thread.sleep(streaming ? 16 : 40);
+                    Thread.sleep(streaming ? 12 : 40);
                     continue;
                 }
                 dirty = false;
@@ -393,9 +421,9 @@ public final class Cpv5Transport {
                     Thread.sleep(50);
                     continue;
                 }
-                Canvas canvas = new Canvas(bm);
+                reusableCanvas.setBitmap(bm);
                 synchronized (scene) {
-                    engine.render(canvas, scene, layout);
+                    engine.render(reusableCanvas, scene, layout);
                 }
                 // Publish completed frame to UI thread atomically
                 Bitmap prevFront = frameBitmap;
@@ -409,21 +437,22 @@ public final class Cpv5Transport {
                     if (fl != null) fl.onFrameRendered();
                 }
 
-                // Only compress JPEG when actively streaming to cluster (zero idle CPU burn!)
+                // Zero-copy JPEG stream directly to TCP 10006 (zero 100KB array copies per frame!)
                 if (streaming) {
                     baos.reset();
-                    bm.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                    bm.compress(Bitmap.CompressFormat.JPEG, 80, baos);
                     if (baos.size() > 120 * 1024) {
                         baos.reset();
-                        bm.compress(Bitmap.CompressFormat.JPEG, 66, baos);
+                        bm.compress(Bitmap.CompressFormat.JPEG, 68, baos);
                     }
-                    byte[] jpg = baos.toByteArray();
-                    lastJpeg = jpg;
-                    if (jpg.length <= Cpv5Protocol.MAX_PAYLOAD) {
-                        byte[] frame = Cpv5Protocol.encodeFrame(Cpv5Protocol.MSG_FRAME_JPEG, 0,
-                                seqGen.getAndIncrement(), jpg, jpg.length);
+                    int jpgLen = baos.size();
+                    byte[] raw = baos.rawBuf();
+                    if (jpgLen > 0 && jpgLen <= Cpv5Protocol.MAX_PAYLOAD) {
+                        Cpv5Protocol.encodeHeaderInto(txHdr, Cpv5Protocol.MSG_FRAME_JPEG, 0,
+                                seqGen.getAndIncrement(), raw, jpgLen);
                         synchronized (vos) {
-                            vos.write(frame);
+                            vos.write(txHdr, 0, Cpv5Protocol.HDR_BYTES);
+                            vos.write(raw, 0, jpgLen);
                             vos.flush();
                         }
                         fpsCount++;

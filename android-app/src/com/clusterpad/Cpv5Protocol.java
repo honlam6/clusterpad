@@ -93,6 +93,18 @@ public final class Cpv5Protocol {
         return out;
     }
 
+    /** Zero-allocation header encoder for hot-path JPEG streaming. */
+    public static void encodeHeaderInto(byte[] hdr20, int type, int flags, int seq, byte[] payload, int plen) {
+        if (plen < 0 || plen > MAX_PAYLOAD) throw new IllegalArgumentException("Payload out of range: " + plen);
+        wrLe32(hdr20, 0, MAGIC);
+        hdr20[4] = (byte) PROTO_VER;
+        hdr20[5] = (byte) (type & 0xFF);
+        wrLe16(hdr20, 6, flags);
+        wrLe32(hdr20, 8, seq);
+        wrLe32(hdr20, 12, plen);
+        wrLe32(hdr20, 16, plen > 0 ? crc32(payload, 0, plen) : 0);
+    }
+
     public static Header decodeHeader(byte[] hdr) {
         if (hdr == null || hdr.length < HDR_BYTES) return null;
         if (rdLe32(hdr, 0) != MAGIC) return null;

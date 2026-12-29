@@ -38,6 +38,16 @@ public final class ClusterRenderEngine {
     private final Typeface tfBold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
     private final Typeface tfNormal = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL);
 
+    // Static 1280x480 backdrop cache (rebuilt only when theme, mood color, style, or wallpaper changes)
+    private Bitmap bgCache;
+    private Canvas bgCanvas;
+    private boolean bgCacheValid = false;
+    private boolean bgCacheNight = true;
+    private int bgCacheMood = 0;
+    private boolean bgCacheVinyl = false;
+    private Bitmap bgCacheWallpaper = null;
+    private int bgCacheWpAlpha = -1;
+
     public ClusterRenderEngine() {
         pFill.setStyle(Paint.Style.FILL);
         pStroke.setStyle(Paint.Style.STROKE);
@@ -121,33 +131,38 @@ public final class ClusterRenderEngine {
 
     private void drawCinemaBackdrop(Canvas c, ClusterSceneState st, VehicleSignals sig,
                                     ClusterPalette pal, ClusterLayoutConfig layout) {
-        int top = pal.isNight ? 0xFF03060D : 0xFFE2EAF4;
-        int mid = pal.isNight ? 0xFF070E1C : 0xFFEEF3FA;
-        int bot = pal.isNight ? 0xFF03070F : 0xFFDAE4F0;
-        pFill.setShader(new LinearGradient(0, 0, 0, H, new int[] { top, mid, bot },
-                new float[] { 0f, 0.48f, 1f }, Shader.TileMode.CLAMP));
-        c.drawRect(0, 0, W, H, pFill);
-        pFill.setShader(null);
-
         int moodCol = sig.powerKw < -1f ? pal.regen
                 : (sig.driveMode == 3 ? pal.warn : (layout.isVinylStage() ? 0xFF8B5CF6 : pal.accent));
-        float gx = layout.isVinylStage() ? 240f : W * 0.5f;
-        float gy = layout.isVinylStage() ? 210f : H * 0.58f;
-        pFill.setShader(new RadialGradient(gx, gy, 520f,
-                ClusterPalette.withAlpha(moodCol, pal.isNight ? 0.22f : 0.12f),
-                0x00000000, Shader.TileMode.CLAMP));
-        c.drawRect(0, 0, W, H, pFill);
-        pFill.setShader(null);
-
+        boolean vinyl = layout.isVinylStage();
         WidgetRect bgR = layout.get(ClusterWidgetId.BG_PIP_LAYER);
-        if (bgR != null && bgR.visible && st.wallpaperBitmap != null && !st.wallpaperBitmap.isRecycled()) {
-            pFill.setAlpha(Math.round(bgR.alpha * 255));
-            srcR.set(0, 0, st.wallpaperBitmap.getWidth(), st.wallpaperBitmap.getHeight());
-            rf.set(bgR.x, bgR.y, bgR.x + bgR.w, bgR.y + bgR.h);
-            c.drawBitmap(st.wallpaperBitmap, srcR, rf, pFill);
-            pFill.setAlpha(255);
-            pFill.setColor(pal.isNight ? 0x6603060D : 0x55FFFFFF);
-            c.drawRect(0, 0, W, H, pFill);
+        Bitmap wp = (bgR != null && bgR.visible && st.wallpaperBitmap != null && !st.wallpaperBitmap.isRecycled())
+                ? st.wallpaperBitmap : null;
+        int wpAlpha = (bgR != null && wp != null) ? Math.round(bgR.alpha * 255) : -1;
+
+        boolean needRebuild = !bgCacheValid || bgCache == null || bgCache.isRecycled()
+                || bgCacheNight != pal.isNight || bgCacheMood != moodCol
+                || bgCacheVinyl != vinyl || bgCacheWallpaper != wp || bgCacheWpAlpha != wpAlpha;
+
+        if (needRebuild) {
+            try {
+                if (bgCache == null || bgCache.isRecycled()) {
+                    bgCache = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+                    bgCanvas = new Canvas(bgCache);
+                }
+                renderBackdropInto(bgCanvas, pal, moodCol, vinyl, bgR, wp, wpAlpha);
+                bgCacheNight = pal.isNight;
+                bgCacheMood = moodCol;
+                bgCacheVinyl = vinyl;
+                bgCacheWallpaper = wp;
+                bgCacheWpAlpha = wpAlpha;
+                bgCacheValid = true;
+            } catch (Throwable ignored) {
+                bgCacheValid = false;
+                renderBackdropInto(c, pal, moodCol, vinyl, bgR, wp, wpAlpha);
+            }
+        }
+        if (bgCacheValid && bgCache != null && !bgCache.isRecycled()) {
+            c.drawBitmap(bgCache, 0, 0, null);
         }
 
         if (bgR != null && bgR.visible && st.pipMapBitmap != null && !st.pipMapBitmap.isRecycled()) {
@@ -161,7 +176,40 @@ public final class ClusterRenderEngine {
                 c.clipPath(path);
                 c.drawBitmap(st.pipMapBitmap, srcR, rf, null);
                 c.restore();
+                pStroke.setShader(null);
+                pStroke.setStrokeWidth(2f);
+                pStroke.setColor(ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.55f : 0.40f));
+                c.drawRoundRect(rf, 20f, 20f, pStroke);
             }
+        }
+    }
+
+    private void renderBackdropInto(Canvas c, ClusterPalette pal, int moodCol, boolean vinyl,
+                                    WidgetRect bgR, Bitmap wp, int wpAlpha) {
+        int top = pal.isNight ? 0xFF03060D : 0xFFE2EAF4;
+        int mid = pal.isNight ? 0xFF070E1C : 0xFFEEF3FA;
+        int bot = pal.isNight ? 0xFF03070F : 0xFFDAE4F0;
+        pFill.setShader(new LinearGradient(0, 0, 0, H, new int[] { top, mid, bot },
+                new float[] { 0f, 0.48f, 1f }, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, W, H, pFill);
+        pFill.setShader(null);
+
+        float gx = vinyl ? 240f : W * 0.5f;
+        float gy = vinyl ? 210f : H * 0.58f;
+        pFill.setShader(new RadialGradient(gx, gy, 540f,
+                ClusterPalette.withAlpha(moodCol, pal.isNight ? 0.24f : 0.13f),
+                0x00000000, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, W, H, pFill);
+        pFill.setShader(null);
+
+        if (wp != null && bgR != null) {
+            pFill.setAlpha(wpAlpha);
+            srcR.set(0, 0, wp.getWidth(), wp.getHeight());
+            rf.set(bgR.x, bgR.y, bgR.x + bgR.w, bgR.y + bgR.h);
+            c.drawBitmap(wp, srcR, rf, pFill);
+            pFill.setAlpha(255);
+            pFill.setColor(pal.isNight ? 0x6603060D : 0x55FFFFFF);
+            c.drawRect(0, 0, W, H, pFill);
         }
 
         drawHairlineH(c, 80, W - 80, 50, pal.isNight);
@@ -404,10 +452,23 @@ public final class ClusterRenderEngine {
         c.drawArc(rf, zAng, vAng - zAng, false, pStroke);
 
         double tipRad = Math.toRadians(vAng);
-        pStroke.setStrokeWidth(3f);
+        float nx1 = cx + (float) Math.cos(tipRad) * (R - 26f);
+        float ny1 = cy + (float) Math.sin(tipRad) * (R - 26f);
+        float nx2 = cx + (float) Math.cos(tipRad) * (R - 3f);
+        float ny2 = cy + (float) Math.sin(tipRad) * (R - 3f);
+        pStroke.setStrokeWidth(7.5f);
+        pStroke.setColor(ClusterPalette.withAlpha(swCol, pal.isNight ? 0.50f : 0.32f));
+        c.drawLine(nx1, ny1, nx2, ny2, pStroke);
+        pStroke.setStrokeWidth(2.8f);
         pStroke.setColor(0xFFFFFFFF);
-        c.drawLine(cx + (float) Math.cos(tipRad) * (R - 25f), cy + (float) Math.sin(tipRad) * (R - 25f),
-                   cx + (float) Math.cos(tipRad) * (R - 4f),  cy + (float) Math.sin(tipRad) * (R - 4f), pStroke);
+        c.drawLine(nx1, ny1, nx2, ny2, pStroke);
+        pFill.setColor(0xFFFFFFFF);
+        c.drawCircle(nx2, ny2, 2.2f, pFill);
+
+        // Subtle inner optical ring
+        pStroke.setStrokeWidth(1f);
+        pStroke.setColor(pal.isNight ? 0x20FFFFFF : 0x180F172A);
+        c.drawCircle(cx, cy, R - 44f, pStroke);
 
         // Center readout
         pText.setTypeface(tfBold);

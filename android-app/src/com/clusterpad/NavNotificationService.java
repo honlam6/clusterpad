@@ -584,14 +584,20 @@ public class NavNotificationService extends NotificationListenerService {
                 showLyrics(prev2, prev, cur, next, next2);
             }
         }
-        if (ReverseChannel.get().supportsNativeSubpages() && (now - lastProgSentAt >= 1000L)) {
+        if (now - lastProgSentAt >= 1000L) {
             lastProgSentAt = now;
             long posMs = Math.max(0L, posBase + (long) ((now - wallBase) * speed));
             long durMs = Math.max(0L, curDuration);
             int pm = durMs > 0 ? (int) Math.min(1000L, (posMs * 1000L) / durMs) : 0;
             int ps = (int) Math.min(65535L, posMs / 1000L);
             int ds = (int) Math.min(65535L, durMs / 1000L);
-            Protocol.fromPrefs(this).send(Protocol.lyricProgress(pm, ps, ds));
+            lastLyricPermille = pm;
+            lastLyricPosSec = ps;
+            lastLyricDurSec = ds;
+            Cpv5Transport.get().markDirty();
+            if (ReverseChannel.get().supportsNativeSubpages()) {
+                Protocol.fromPrefs(this).send(Protocol.lyricProgress(pm, ps, ds));
+            }
         }
         runMarquee(now);
     }
@@ -1089,6 +1095,7 @@ public class NavNotificationService extends NotificationListenerService {
     private static volatile android.graphics.Bitmap lastAlbumThumb = null;
     private static volatile byte[] lastAlbumWrappedJpeg = null;
     private static volatile String lastSongTitle = "", lastSongArtist = "";
+    private static volatile int lastLyricPermille = 0, lastLyricPosSec = 0, lastLyricDurSec = 0;
     private final Map<String, byte[]> memArtCache = Collections.synchronizedMap(
             new LinkedHashMap<String, byte[]>(24, 0.75f, true) {
                 @Override protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
@@ -1099,6 +1106,9 @@ public class NavNotificationService extends NotificationListenerService {
     public static android.graphics.Bitmap lastAlbumArtBitmap() { return lastAlbumThumb; }
     public static String lastSongTitle() { return lastSongTitle; }
     public static String lastSongArtist() { return lastSongArtist; }
+    public static int lastLyricPermille() { return lastLyricPermille; }
+    public static int lastLyricPosSec() { return lastLyricPosSec; }
+    public static int lastLyricDurSec() { return lastLyricDurSec; }
 
     /** Truncate long song titles/artists to a clean fixed display width with ellipsis so centered layouts stay tidy. */
     public static String truncateDisplay(String s, double maxUnits) {
@@ -1305,6 +1315,7 @@ public class NavNotificationService extends NotificationListenerService {
                     memArtCache.put(fKey, wrapped);
                     if (myGen == artGen.get() && fKey.equals(curKey)) {
                         lastAlbumThumb = sq;
+                        Cpv5Transport.get().markDirty();
                         deliverAlbumJpeg(wrapped, fSong);
                     } else {
                         sq.recycle();
