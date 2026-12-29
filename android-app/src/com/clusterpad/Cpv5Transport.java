@@ -78,16 +78,24 @@ public final class Cpv5Transport {
     public ClusterLayoutConfig getLayout() { return layout; }
     public ClusterSceneState getScene() { return scene; }
 
+    private volatile long lastPreviewReqMs = 0L;
+    private volatile long lastJpegAtMs = 0L;
+
     public byte[] getLastJpeg() {
+        long now = System.currentTimeMillis();
+        lastPreviewReqMs = now;
         byte[] cur = lastJpeg;
-        if (cur != null && cur.length > 0 && vidConnected) return cur;
+        if (cur != null && cur.length > 0 && vidConnected && (now - lastJpegAtMs) < 1500L) {
+            return cur;
+        }
         Bitmap bm = frameBitmap;
         if (bm != null && !bm.isRecycled()) {
             try {
-                ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
-                bm.compress(Bitmap.CompressFormat.JPEG, 78, baos);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(96 * 1024);
+                bm.compress(Bitmap.CompressFormat.JPEG, 82, baos);
                 byte[] jpg = baos.toByteArray();
                 lastJpeg = jpg;
+                lastJpegAtMs = now;
                 return jpg;
             } catch (Throwable ignored) {}
         }
@@ -175,31 +183,49 @@ public final class Cpv5Transport {
         dirty = true;
     }
 
-    private Bitmap pipCopyBitmap;
-    private Canvas pipCopyCanvas;
+    private final Object pipWriteLock = new Object();
+    private Bitmap pipFrontBitmap, pipBackBitmap;
+    private Canvas pipFrontCanvas, pipBackCanvas;
 
     public void setPipMapBitmap(Bitmap src) {
         setPipMapBitmap(src, false, true);
     }
 
     public void setPipMapBitmap(Bitmap src, boolean fullScreen, boolean coverScale) {
-        synchronized (scene) {
-            if (src == null || src.isRecycled()) {
+        if (src == null || src.isRecycled()) {
+            synchronized (scene) {
                 scene.pipMapBitmap = null;
                 scene.pipFullScreen = false;
-            } else {
-                int w = src.getWidth(), h = src.getHeight();
-                if (w > 0 && h > 0) {
-                    if (pipCopyBitmap == null || pipCopyBitmap.isRecycled()
-                            || pipCopyBitmap.getWidth() != w || pipCopyBitmap.getHeight() != h) {
-                        pipCopyBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                        pipCopyCanvas = new Canvas(pipCopyBitmap);
-                    }
-                    pipCopyCanvas.drawBitmap(src, 0f, 0f, null);
-                    scene.pipMapBitmap = pipCopyBitmap;
-                    scene.pipFullScreen = fullScreen;
-                    scene.pipCoverScale = coverScale;
-                }
+            }
+            dirty = true;
+            return;
+        }
+        int w = src.getWidth(), h = src.getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        // Copy into back buffer OUTSIDE synchronized(scene) — zero render-thread contention!
+        synchronized (pipWriteLock) {
+            Bitmap back = pipBackBitmap;
+            Canvas backC = pipBackCanvas;
+            if (back == null || back.isRecycled() || back.getWidth() != w || back.getHeight() != h) {
+                back = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                backC = new Canvas(back);
+                pipBackBitmap = back;
+                pipBackCanvas = backC;
+            }
+            backC.drawBitmap(src, 0f, 0f, null);
+
+            // O(1) pointer swap under scene lock (~50ns)
+            synchronized (scene) {
+                Bitmap oldFront = pipFrontBitmap;
+                Canvas oldFrontC = pipFrontCanvas;
+                pipFrontBitmap = back;
+                pipFrontCanvas = backC;
+                pipBackBitmap = oldFront;
+                pipBackCanvas = oldFrontC;
+                scene.pipMapBitmap = pipFrontBitmap;
+                scene.pipFullScreen = fullScreen;
+                scene.pipCoverScale = coverScale;
             }
         }
         dirty = true;
@@ -441,8 +467,8 @@ public final class Cpv5Transport {
     }
 
     private void renderLoop() {
-        try { Thread.currentThread().setPriority(Thread.MIN_PRIORITY + 1); } catch (Throwable ignored) {}
-        DirectBaos baos = new DirectBaos(128 * 1024);
+        try { Thread.currentThread().setPriority(Thread.NORM_PRIORITY + 1); } catch (Throwable ignored) {}
+        DirectBaos baos = new DirectBaos(192 * 1024);
         byte[] txHdr = new byte[Cpv5Protocol.HDR_BYTES];
         Canvas reusableCanvas = new Canvas();
         long lastRenderMs = 0L;
@@ -456,12 +482,12 @@ public final class Cpv5Transport {
                 OutputStream vos = vidOut;
                 boolean streaming = (vos != null && displayEnabled);
                 boolean casting = (scene.pipMapBitmap != null);
-                long minInterval = streaming ? (casting ? 36L : 50L) : 120L;
+                long minInterval = streaming ? (casting ? 33L : 45L) : 100L;
                 long idleRefresh = streaming ? 800L : 2000L; // keepalive/clock refresh
                 long elapsed = now - lastRenderMs;
                 boolean needRender = (dirty && elapsed >= minInterval) || elapsed >= idleRefresh;
                 if (!needRender) {
-                    Thread.sleep(streaming ? 8 : 40);
+                    Thread.sleep(streaming ? 6 : 35);
                     continue;
                 }
                 dirty = false;
@@ -482,24 +508,29 @@ public final class Cpv5Transport {
                 frameBitmap = bm;
                 backBitmap = prevFront;
 
-                // Throttle UI preview redraw to <=8fps so head unit touch UI stays silky smooth
-                if (now - lastUiNotifyMs >= 125L) {
+                // Smooth ~15fps head-unit preview redraw without starving touch input
+                if (now - lastUiNotifyMs >= 66L) {
                     lastUiNotifyMs = now;
                     FrameListener fl = listener;
                     if (fl != null) fl.onFrameRendered();
                 }
 
-                // Zero-copy JPEG stream directly to TCP 10006 (zero 100KB array copies per frame!)
+                // Single-pass Q86 zero-copy JPEG stream directly to TCP 10006 (256KB hardware ceiling;
+                // only re-encode if an extreme frame exceeds 245KB so normal/map frames never drop to Q74!)
                 if (streaming) {
                     baos.reset();
-                    bm.compress(Bitmap.CompressFormat.JPEG, 88, baos);
-                    if (baos.size() > 140 * 1024) {
+                    bm.compress(Bitmap.CompressFormat.JPEG, 86, baos);
+                    if (baos.size() > 245 * 1024) {
                         baos.reset();
                         bm.compress(Bitmap.CompressFormat.JPEG, 74, baos);
                     }
                     int jpgLen = baos.size();
                     byte[] raw = baos.rawBuf();
                     if (jpgLen > 0 && jpgLen <= Cpv5Protocol.MAX_PAYLOAD) {
+                        if (now - lastPreviewReqMs < 5000L) {
+                            lastJpeg = java.util.Arrays.copyOf(raw, jpgLen);
+                            lastJpegAtMs = now;
+                        }
                         Cpv5Protocol.encodeHeaderInto(txHdr, Cpv5Protocol.MSG_FRAME_JPEG, 0,
                                 seqGen.getAndIncrement(), raw, jpgLen);
                         synchronized (vos) {

@@ -1706,8 +1706,8 @@ public class MainActivity extends Activity {
         LinearLayout rFps = row();
         TextView tvFps = tv("目标帧率 " + StreamingController.fps(this) + "fps", 13, 0xFFDCE9F8, false);
         SeekBar sbFps = new SeekBar(this);
-        sbFps.setMax(23); // 2..25 fps
-        sbFps.setProgress(Math.max(0, StreamingController.fps(this) - 2));
+        sbFps.setMax(28); // 2..30 fps
+        sbFps.setProgress(Math.max(0, Math.min(28, StreamingController.fps(this) - 2)));
         sbFps.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) { tvFps.setText("目标帧率 " + (p + 2) + "fps"); }
             @Override public void onStartTrackingTouch(SeekBar s) {}

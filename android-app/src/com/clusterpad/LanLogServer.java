@@ -1368,7 +1368,7 @@ public final class LanLogServer {
                 + "function showTab(i,el){curTab=i;document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('act',idx===i));document.querySelectorAll('.tab').forEach(b=>b.classList.remove('act'));el.classList.add('act');if(i===1)refreshAssets();if(i===2)loadLogs();}"
                 + "async function api(p,body){const r=await fetch(p+(p.includes('?')?'&':'?')+'t='+TOK,body!==undefined?{method:'POST',body:typeof body==='string'?body:JSON.stringify(body)}:{});return r.json();}"
                 + "async function refreshState(){try{ST=await api('/api/state');renderState();}catch(e){}}"
-                + "setInterval(()=>{if(curTab===0){const img=document.getElementById('v5Prev');if(img)img.src='/api/v5/preview.jpg?t='+TOK+'&_='+Date.now();}},1200);"
+                + "(function pollPrev(){if(curTab===0){const img=document.getElementById('v5Prev');if(img){const n=new Image();n.onload=()=>{img.src=n.src;setTimeout(pollPrev,250);};n.onerror=()=>setTimeout(pollPrev,800);n.src='/api/v5/preview.jpg?t='+TOK+'&_='+Date.now();return;}}setTimeout(pollPrev,500);})();"
                 + "function setOn(id,on){const e=document.getElementById(id);if(e)e.classList.toggle('on',!!on);}"
                 + "function setPri(id,on){const e=document.getElementById(id);if(e)e.classList.toggle('pri',!!on);}"
                 + "function renderState(){"

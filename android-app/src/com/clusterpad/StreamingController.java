@@ -343,7 +343,7 @@ public final class StreamingController {
     }
 
     public static void setFps(Context ctx, int fps) {
-        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 25)).apply();
+        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 30)).apply();
         reloadOptions(ctx);
     }
 
