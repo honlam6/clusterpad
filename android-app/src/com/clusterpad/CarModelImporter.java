@@ -54,20 +54,29 @@ public final class CarModelImporter {
         if (l != null) l.onLog(msg);
     }
 
+    /** Legacy signature kept for source compatibility; the base firmware file is no longer needed. */
     public static Result importFrom(File baseFirmware, File source, File targetDir, Log log) {
+        return importFrom(source, targetDir, log);
+    }
+
+    /**
+     * v6.2: validates all 30 layers purely against the AssetSpec dimension table — no local
+     * 20MB base firmware package required.
+     */
+    public static Result importFrom(File source, File targetDir, Log log) {
         Result r = new Result();
         File tempRoot = null;
         try {
-            if (baseFirmware == null || !baseFirmware.isFile()) throw new IOException("内置固件未就绪");
             if (source == null || !source.exists()) throw new IOException("源路径无效");
             if (targetDir == null) throw new IOException("目标目录无效");
 
-            FirmwarePacker fp = new FirmwarePacker(baseFirmware);
+            Map<String, int[]> dimsByFile = AssetSpec.nomcarDimensions();
             Map<String, int[]> expected = new HashMap<>();
             for (String name : FirmwarePacker.NOMCAR_NAMES) {
-                byte[] stock = fp.getAssetBytes(FirmwarePacker.IMG_PREFIX + name);
-                if (stock == null) throw new IOException("基础固件缺少图层: " + name);
-                int[] dims = FirmwarePacker.pngSize(stock);
+                int[] dims = dimsByFile.get(name);
+                if (dims == null || dims[0] <= 0 || dims[1] <= 0) {
+                    throw new IOException("车模尺寸表缺少图层: " + name);
+                }
                 expected.put(stem(name), dims);
             }
 
@@ -115,10 +124,10 @@ public final class CarModelImporter {
                 if (sf == null) throw new IOException("缺少 " + name);
                 String fmt = ImagePipeline.detectFormat(sf);
                 if (fmt == null) throw new IOException(name + " 格式不支持（支持 PNG/JPG/WebP/GIF/BMP）");
-                int[] got = ImagePipeline.imageSize(sf);
+                int[] got = imageDims(sf);
                 boolean dimsDiffer = got[0] != want[0] || got[1] != want[1];
                 byte[] outPng;
-                String fastErr = dimsDiffer ? "尺寸不同" : ImagePipeline.validateRgbaPng(sf, want[0], want[1]);
+                String fastErr = dimsDiffer ? "尺寸不同" : checkLayerFast(sf, want[0], want[1]);
                 if (fastErr == null) {
                     // Verify pixels actually decode cleanly (catches malformed deflate/IDAT)
                     Bitmap probe = ImagePipeline.decodeCanonical(sf);
@@ -175,6 +184,38 @@ public final class CarModelImporter {
             return r;
         } finally {
             if (tempRoot != null) deleteTree(tempRoot);
+        }
+    }
+
+    /** Pure-PNG dimension reader (falls back to Android BitmapFactory for JPEG/WebP/GIF/BMP). */
+    static int[] imageDims(File f) throws IOException {
+        if ("PNG".equals(ImagePipeline.detectFormat(f))) {
+            byte[] data = readFile(f, MAX_ENTRY_BYTES);
+            PngCodec.Info info = PngCodec.inspect(data);
+            if (!info.ok()) throw new IOException(f.getName() + " PNG 损坏: " + info.error);
+            return new int[]{ info.width, info.height };
+        }
+        return ImagePipeline.imageSize(f);
+    }
+
+    /**
+     * Pure host-testable fast-path layer validation: 8-bit RGBA PNG with exact canvas size.
+     * Returns null when valid, otherwise a human-readable reason.
+     */
+    public static String checkLayerFast(File sf, int wantW, int wantH) {
+        if (sf == null || !sf.isFile()) return "文件不存在";
+        if (!"PNG".equals(ImagePipeline.detectFormat(sf))) return "非 PNG（需规范化）";
+        try {
+            byte[] data = readFile(sf, MAX_ENTRY_BYTES);
+            PngCodec.Info info = PngCodec.inspect(data);
+            if (!info.ok()) return info.error;
+            if (!info.isRgba8()) return "不是 8-bit RGBA PNG (" + info + ")";
+            if (info.width != wantW || info.height != wantH) {
+                return "尺寸 " + info.width + "x" + info.height + "，应为 " + wantW + "x" + wantH;
+            }
+            return null;
+        } catch (Exception e) {
+            return e.getMessage();
         }
     }
 

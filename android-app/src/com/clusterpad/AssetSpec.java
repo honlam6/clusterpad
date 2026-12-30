@@ -3,7 +3,7 @@ package com.clusterpad;
 /**
  * Single source of truth inside Android app for exact E260S asset dimensions,
  * OEM widget coordinates, and v3.9 car-light alignment shifts.
- * Matches ASSETS_SPEC.md, base_stock_update.bin, and firmware/build_dynamic.py.
+ * Matches ASSETS_SPEC.md, firmware/build_dynamic.py and the bundled nomcar_default assets.
  */
 public final class AssetSpec {
     private AssetSpec() {}
@@ -49,6 +49,41 @@ public final class AssetSpec {
             {"NomCarLowBeam", "106×75", "(151,155)", "(151,155)", "(0,0)"},
             {"NomCarAmbient", "78×20", "(165,265)", "(165,265)", "(0,0)"},
     };
+
+    private static final java.util.LinkedHashMap<String, int[]> NOMCAR_DIMS = new java.util.LinkedHashMap<>();
+
+    static {
+        for (String[] r : NOMCAR_LAYERS) {
+            int[] wh = parseWxH(r[1]);
+            if (wh == null) continue;
+            String name = r[0];
+            int slash = name.indexOf('/');
+            if (slash > 0) {
+                String first = name.substring(0, slash);
+                String second = name.substring(slash + 1);
+                NOMCAR_DIMS.put(first + ".png", wh);
+                String base = first.length() >= second.length()
+                        ? first.substring(0, first.length() - second.length()) : first;
+                NOMCAR_DIMS.put(base + second + ".png", wh);
+            } else {
+                NOMCAR_DIMS.put(name.endsWith(".png") ? name : name + ".png", wh);
+            }
+        }
+    }
+
+    private static int[] parseWxH(String s) {
+        try {
+            String[] p = s.split("[×x]");
+            return new int[]{ Integer.parseInt(p[0].trim()), Integer.parseInt(p[1].trim()) };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Exact 30-layer NomCar canvas dimensions keyed by PNG file name (single source of truth). */
+    public static java.util.Map<String, int[]> nomcarDimensions() {
+        return java.util.Collections.unmodifiableMap(NOMCAR_DIMS);
+    }
 
     public static String readableReport() {
         StringBuilder sb = new StringBuilder();

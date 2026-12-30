@@ -47,6 +47,10 @@ rm -rf build && mkdir -p build/classes build/dex
 javac -source 1.8 -target 1.8 -encoding UTF-8 -classpath "$AJ" -d build/classes src/com/clusterpad/*.java
 "$BT/d8" --lib "$AJ" --output build/dex $(find build/classes -name '*.class' | sort) 2>/dev/null
 (cd build/dex && zip -q ../base.apk classes.dex)
+# WP7 optional native JPEG encoder (libcp_jpeg.so) — prebuilt per-ABI shared libraries
+if [ -d lib ]; then
+  zip -q -r build/base.apk lib
+fi
 "$BT/zipalign" -f 4 build/base.apk build/aligned.apk
 
 if [ "$BUILD_MODE" = "release" ]; then

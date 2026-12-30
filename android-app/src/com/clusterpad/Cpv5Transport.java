@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.os.SystemClock;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -11,21 +12,31 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Dual-port CPV5 transport & adaptive 15-30 fps render loop for ClusterPad v5.0.
- *  - TCP 10004: receives TELEMETRY_RAW (112B pkt10 + 56B pkt11), detects legacy v4.x firmware,
- *               sends DISPLAY_CTRL & KEEPALIVE.
- *  - TCP 10006: renders 1280x480 Canvas via ClusterRenderEngine -> Baseline JPEG -> cluster HW decoder.
- *  - Shares the exact rendered Bitmap with ClusterPreviewView and latest JPEG with LanLogServer.
+ * Dual-port CPV5 transport & event-driven render loop for ClusterPad v6.0.
+ *  - TCP 10004: TELEMETRY_RAW (112B pkt10 + 56B pkt11), legacy v4 detection, DISPLAY_CTRL & KEEPALIVE.
+ *  - TCP 10006: 1280x480 Canvas -> Baseline JPEG (Q92, native 4:2:2/4:4:4 when libcp_jpeg.so is present)
+ *               -> cluster HW decoder.
+ *  - Triple-buffered display snapshot (render / display / spare) with a short display lock so UI
+ *    preview and phone HTTP never tear.
+ *  - Event-driven renderSignal wait/notify (no 6ms busy loop) + 64-bit SceneFingerprint skipping
+ *    re-render & re-encode on unchanged frames, with a 1s cached-JPEG keepalive for the 3s watchdog.
  */
 public final class Cpv5Transport {
     public static final String KEY_V5_LAYOUT_JSON = "v5_layout_json";
     public static final String KEY_V5_DISPLAY_ON  = "v5_display_enabled";
+    public static final String KEY_JPEG_CHROMA    = "v6_jpeg_chroma";
+    public static final String KEY_JPEG_NATIVE    = "v6_jpeg_native";
+
+    public enum ConnState { WAITING, PARTIAL_CTRL, STREAMING, OEM_PAUSED, LEGACY_V4, FLASHING }
 
     private static final Cpv5Transport INSTANCE = new Cpv5Transport();
     public static Cpv5Transport get() { return INSTANCE; }
@@ -36,13 +47,15 @@ public final class Cpv5Transport {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger seqGen = new AtomicInteger(1);
-    private final ClusterRenderEngine engine = new ClusterRenderEngine();
+    private final ClusterRenderEngine engine = new ClusterRenderEngine(AndroidClusterBackend.INSTANCE);
     private final TripComputer tripComputer = new TripComputer();
     private final CarModelAssetLoader assetLoader = new CarModelAssetLoader();
     private final ClusterSceneState scene = new ClusterSceneState();
+    private final Object displayLock = new Object();
+    private final Object renderSignal = new Object();
 
     private volatile Context appCtx;
-    private volatile ClusterLayoutConfig layout = ClusterLayoutConfig.forPreset(ClusterLayoutConfig.PRESET_STARLIGHT_MINIMAL);
+    private volatile ClusterLayoutConfig layout = ClusterLayoutConfig.forPreset(ClusterLayoutConfig.PRESET_HORIZON_PRO);
     private volatile boolean displayEnabled = true;
     private volatile boolean ctrlConnected = false;
     private volatile boolean vidConnected = false;
@@ -53,14 +66,33 @@ public final class Cpv5Transport {
     private volatile boolean clusterVideoActive = false;
     private volatile int lastSubpageSeq = -1;
     private volatile boolean dirty = true;
+    private volatile boolean forceRender = true;
+    private volatile long lastRenderMs = 0L;
+    private volatile long lastSentMs = 0L;
+    private volatile long lastJpegAtMs = 0L;
+    private volatile long lastPreviewReqMs = 0L;
+    private volatile long lastFingerprint = 0L;
+    private volatile boolean hasRendered = false;
+    private volatile int pipVersion = 0;
+    private volatile ConnState lastNotifiedState = null;
+    private volatile long idleStartMs = 0L;
+    private volatile boolean nativeJpegDisabled = false;
+    private volatile boolean lastSentNative = false;
+    private volatile int errFramesAtNativeSend = 0;
 
     private volatile ServerSocket ctrlServer, vidServer;
     private volatile Socket ctrlSock, vidSock;
     private volatile OutputStream ctrlOut, vidOut;
-    private volatile Bitmap frameBitmap;
-    private Bitmap backBitmap;
-    private volatile byte[] lastJpeg = new byte[0];
+    private volatile Bitmap displayBitmap;
+    private Bitmap renderBitmap, spareBitmap;
+    private volatile byte[] lastJpegBuf = new byte[0];
+    private volatile int lastJpegLen = 0;
     private volatile FrameListener listener;
+    private final ExecutorService ctrlTx = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "CPV5-CtrlTx");
+        t.setDaemon(true);
+        return t;
+    });
 
     private Thread ctrlThread, vidThread, renderThread;
 
@@ -77,64 +109,145 @@ public final class Cpv5Transport {
     public boolean isClusterVideoActive() { return clusterVideoActive; }
     public ClusterLayoutConfig getLayout() { return layout; }
     public ClusterSceneState getScene() { return scene; }
+    public boolean isNativeJpegActive() { return NativeJpeg.available() && !nativeJpegDisabled && isJpegNativeEnabled(); }
 
-    private volatile long lastPreviewReqMs = 0L;
-    private volatile long lastJpegAtMs = 0L;
+    private boolean isJpegNativeEnabled() {
+        Context ctx = appCtx;
+        if (ctx == null) return true;
+        return ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE).getBoolean(KEY_JPEG_NATIVE, true);
+    }
+
+    public int getJpegChromaMode() {
+        Context ctx = appCtx;
+        if (ctx == null) return NativeJpeg.CHROMA_422;
+        return ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE).getInt(KEY_JPEG_CHROMA, NativeJpeg.CHROMA_422);
+    }
+
+    public void setJpegNativeEnabled(boolean on) {
+        Context ctx = appCtx;
+        if (ctx == null) return;
+        ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_JPEG_NATIVE, on).apply();
+        nativeJpegDisabled = false;
+        markDirty();
+    }
+
+    public void setJpegChromaMode(int mode) {
+        Context ctx = appCtx;
+        if (ctx == null) return;
+        ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_JPEG_CHROMA, mode == NativeJpeg.CHROMA_444 ? NativeJpeg.CHROMA_444 : NativeJpeg.CHROMA_422).apply();
+        nativeJpegDisabled = false;
+        markDirty();
+    }
+
+    public ConnState getConnState() {
+        try {
+            if (UpgradeService.isRunning()) return ConnState.FLASHING;
+        } catch (Throwable ignored) {}
+        if (legacyV4Detected) return ConnState.LEGACY_V4;
+        if (!ctrlConnected && !vidConnected) return ConnState.WAITING;
+        if (ctrlConnected && vidConnected) {
+            if (!displayEnabled) return ConnState.OEM_PAUSED;
+            if (clusterVideoActive) return ConnState.STREAMING;
+        }
+        return ConnState.PARTIAL_CTRL;
+    }
+
+    public String connStateLabel() {
+        switch (getConnState()) {
+            case STREAMING: return "v5.0 在线";
+            case OEM_PAUSED: return "已切回原厂";
+            case LEGACY_V4: return "旧版 v4 固件";
+            case FLASHING: return "刷写中";
+            case PARTIAL_CTRL: return "通道连接中";
+            default: return "等待仪表连接";
+        }
+    }
 
     public byte[] getLastJpeg() {
-        long now = System.currentTimeMillis();
+        long now = SystemClock.elapsedRealtime();
         lastPreviewReqMs = now;
-        byte[] cur = lastJpeg;
-        if (cur != null && cur.length > 0 && vidConnected && (now - lastJpegAtMs) < 1500L) {
-            return cur;
+        int len = lastJpegLen;
+        byte[] buf = lastJpegBuf;
+        if (len > 0 && buf.length >= len && vidConnected && (now - lastJpegAtMs) < 1500L) {
+            return Arrays.copyOf(buf, len);
         }
-        Bitmap bm = frameBitmap;
+        Bitmap bm;
+        synchronized (displayLock) { bm = displayBitmap; }
         if (bm != null && !bm.isRecycled()) {
             try {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream(96 * 1024);
                 bm.compress(Bitmap.CompressFormat.JPEG, 82, baos);
                 byte[] jpg = baos.toByteArray();
-                lastJpeg = jpg;
+                lastJpegBuf = jpg;
+                lastJpegLen = jpg.length;
                 lastJpegAtMs = now;
                 return jpg;
             } catch (Throwable ignored) {}
         }
-        return cur != null ? cur : new byte[0];
+        return len > 0 && buf.length >= len ? Arrays.copyOf(buf, len) : new byte[0];
     }
 
-    public Bitmap getFrameBitmap() { return frameBitmap; }
+    public Bitmap getFrameBitmap() {
+        synchronized (displayLock) { return displayBitmap; }
+    }
+
+    /** Thread-safe UI preview draw (holds the display lock only for the duration of the blit). */
+    public void drawDisplay(Canvas c) {
+        if (c == null) return;
+        synchronized (displayLock) {
+            Bitmap bm = displayBitmap;
+            if (bm != null && !bm.isRecycled()) c.drawBitmap(bm, 0f, 0f, null);
+        }
+    }
 
     public String statusSummary() {
-        if (legacyV4Detected) return "检测到旧版 v4.x 固件 · 请在「刷写仪表」刷入 v5.0";
-        if (ctrlConnected && vidConnected) {
-            if (!displayEnabled) return "v5.0 已连接 · 当前显示原厂界面（点击可切回）";
-            String base = clusterVideoActive
-                    ? ("v5.0 仪表已接管 · " + scene.liveFps + "fps · 已解码 " + clusterDecodedFrames + " 帧")
-                    : ("v5.0 已连双通道 · 正在推送首帧 (" + clusterDecodedFrames + ")");
-            if (clusterErrFrames > 0) base += " · 异常 " + clusterErrFrames;
-            return base;
+        switch (getConnState()) {
+            case LEGACY_V4:
+                return "检测到旧版 v4.x 固件 · 请在「刷写仪表」刷入 v5.0";
+            case FLASHING:
+                return "正在刷写固件 · 仪表推流已暂停";
+            case OEM_PAUSED:
+                return "v5.0 已连接 · 当前显示原厂界面（点击可切回）";
+            case STREAMING: {
+                String base = "v5.0 仪表已接管 · " + scene.liveFps + "fps · 已解码 " + clusterDecodedFrames + " 帧";
+                if (clusterErrFrames > 0) base += " · 异常 " + clusterErrFrames;
+                return base;
+            }
+            case PARTIAL_CTRL:
+                if (ctrlConnected && vidConnected) return "v5.0 已连双通道 · 正在推送首帧 (" + clusterDecodedFrames + ")";
+                if (ctrlConnected) return "v5.0 控制通道已连(10004) · 等待画面通道(10006)…";
+                return "v5.0 画面通道已连(10006) · 等待遥测通道(10004)…";
+            default:
+                return "v5.0 等待仪表连入 (刷完重启后保持本 App 运行)";
         }
-        if (ctrlConnected) return "v5.0 控制通道已连(10004) · 等待画面通道(10006)…";
-        if (vidConnected) return "v5.0 画面通道已连(10006) · 等待遥测通道(10004)…";
-        return "v5.0 等待仪表连入 (刷完重启后保持本 App 运行)";
     }
 
     public synchronized void start(Context ctx) {
         if (ctx != null) appCtx = ctx.getApplicationContext();
         if (appCtx != null) {
+            AndroidFonts.init(appCtx);
+            ClusterStateStore.get().init(appCtx);
             SharedPreferences sp = appCtx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
             String saved = sp.getString(KEY_V5_LAYOUT_JSON, "");
             if (!saved.isEmpty()) layout = ClusterLayoutConfig.fromJson(saved);
+            else layout = ClusterLayoutConfig.forPreset(ClusterStateStore.get().activeStyleId());
             displayEnabled = sp.getBoolean(KEY_V5_DISPLAY_ON, true);
             applyThemeModeLocked(sp.getString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO));
         }
         if (!running.compareAndSet(false, true)) return;
-        if (frameBitmap == null || frameBitmap.isRecycled()) {
-            frameBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
+        if (renderBitmap == null || renderBitmap.isRecycled()) {
+            renderBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
         }
-        if (backBitmap == null || backBitmap.isRecycled()) {
-            backBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
+        if (displayBitmap == null || displayBitmap.isRecycled()) {
+            displayBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
         }
+        if (spareBitmap == null || spareBitmap.isRecycled()) {
+            spareBitmap = Bitmap.createBitmap(ClusterRenderEngine.W, ClusterRenderEngine.H, Bitmap.Config.ARGB_8888);
+        }
+        forceRender = true;
+        dirty = true;
         ctrlThread = new Thread(this::ctrlAcceptLoop, "CPV5-Ctrl");
         vidThread = new Thread(this::vidAcceptLoop, "CPV5-Vid");
         renderThread = new Thread(this::renderLoop, "CPV5-Render");
@@ -144,26 +257,53 @@ public final class Cpv5Transport {
         ctrlThread.start();
         vidThread.start();
         renderThread.start();
-        AppLog.log(appCtx, "CPV5", "Transport started (TCP 10004 ctrl/telemetry + TCP 10006 HW-JPEG)");
+        AppLog.log(appCtx, "CPV5", "Transport v6 started (TCP 10004 ctrl/telemetry + TCP 10006 HW-JPEG, nativeJpeg="
+                + NativeJpeg.available() + ")");
     }
 
     public synchronized void stop() {
         running.set(false);
+        signalRender();
         closeQuiet(ctrlSock); closeQuiet(vidSock);
         closeQuiet(ctrlServer); closeQuiet(vidServer);
         ctrlSock = null; vidSock = null;
         ctrlOut = null; vidOut = null;
         ctrlConnected = false; vidConnected = false;
+        clearPip();
+        updateConnState();
     }
 
-    public void markDirty() { dirty = true; }
+    public void markDirty() {
+        dirty = true;
+        signalRender();
+    }
+
+    /**
+     * v6.1 wake/boot recovery: forces a brand-new first frame (clears cached JPEG + fingerprint),
+     * re-asserts the display control state and wakes the render loop immediately.
+     */
+    public void forceRefresh() {
+        hasRendered = false;
+        forceRender = true;
+        dirty = true;
+        lastJpegLen = 0;
+        lastFingerprint = 0L;
+        sendDisplayCtrlAsync(displayEnabled);
+        signalRender();
+    }
+
+    private void signalRender() {
+        synchronized (renderSignal) {
+            renderSignal.notifyAll();
+        }
+    }
 
     public void setThemeMode(String mode) {
         synchronized (scene) {
             applyThemeModeLocked(mode);
         }
         assetLoader.invalidate();
-        dirty = true;
+        markDirty();
     }
 
     private void applyThemeModeLocked(String mode) {
@@ -180,9 +320,11 @@ public final class Cpv5Transport {
 
     public void invalidateAssets() {
         assetLoader.invalidate();
-        dirty = true;
+        engine.invalidateBackdrop();
+        markDirty();
     }
 
+    // ------------------------------------------------------------ PiP double buffer
     private final Object pipWriteLock = new Object();
     private Bitmap pipFrontBitmap, pipBackBitmap;
     private Canvas pipFrontCanvas, pipBackCanvas;
@@ -193,17 +335,11 @@ public final class Cpv5Transport {
 
     public void setPipMapBitmap(Bitmap src, boolean fullScreen, boolean coverScale) {
         if (src == null || src.isRecycled()) {
-            synchronized (scene) {
-                scene.pipMapBitmap = null;
-                scene.pipFullScreen = false;
-            }
-            dirty = true;
+            clearPip();
             return;
         }
         int w = src.getWidth(), h = src.getHeight();
         if (w <= 0 || h <= 0) return;
-
-        // Copy into back buffer OUTSIDE synchronized(scene) — zero render-thread contention!
         synchronized (pipWriteLock) {
             Bitmap back = pipBackBitmap;
             Canvas backC = pipBackCanvas;
@@ -214,8 +350,6 @@ public final class Cpv5Transport {
                 pipBackCanvas = backC;
             }
             backC.drawBitmap(src, 0f, 0f, null);
-
-            // O(1) pointer swap under scene lock (~50ns)
             synchronized (scene) {
                 Bitmap oldFront = pipFrontBitmap;
                 Canvas oldFrontC = pipFrontCanvas;
@@ -223,26 +357,43 @@ public final class Cpv5Transport {
                 pipFrontCanvas = backC;
                 pipBackBitmap = oldFront;
                 pipBackCanvas = oldFrontC;
-                scene.pipMapBitmap = pipFrontBitmap;
-                scene.pipFullScreen = fullScreen;
+                scene.pipMapBitmap = AndroidClusterBackend.wrap(pipFrontBitmap);
                 scene.pipCoverScale = coverScale;
+                pipVersion++;
             }
         }
-        dirty = true;
+        signalRender();
+    }
+
+    public void clearPip() {
+        synchronized (pipWriteLock) {
+            synchronized (scene) {
+                scene.pipMapBitmap = null;
+                pipVersion++;
+            }
+            if (pipFrontBitmap != null && !pipFrontBitmap.isRecycled()) pipFrontBitmap.recycle();
+            if (pipBackBitmap != null && !pipBackBitmap.isRecycled()) pipBackBitmap.recycle();
+            pipFrontBitmap = null;
+            pipBackBitmap = null;
+            pipFrontCanvas = null;
+            pipBackCanvas = null;
+        }
+        signalRender();
     }
 
     public void setLayout(ClusterLayoutConfig cfg) {
         if (cfg == null) return;
         this.layout = cfg;
-        this.dirty = true;
         if (appCtx != null) {
             appCtx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
                     .edit().putString(KEY_V5_LAYOUT_JSON, cfg.toJson()).apply();
         }
+        markDirty();
     }
 
     public void setPreset(String presetId) {
-        setLayout(ClusterLayoutConfig.forPreset(presetId));
+        String canon = ClusterStyleRegistry.canonicalId(presetId);
+        setLayout(ClusterLayoutConfig.forPreset(canon));
     }
 
     public void setDisplayEnabled(boolean enable) {
@@ -252,27 +403,29 @@ public final class Cpv5Transport {
                     .edit().putBoolean(KEY_V5_DISPLAY_ON, enable).apply();
         }
         sendDisplayCtrlAsync(enable);
-        dirty = true;
+        markDirty();
+        updateConnState();
     }
 
     public void setEditMode(boolean edit, ClusterWidgetId selected) {
-        scene.editMode = edit;
-        scene.selectedWidget = selected;
-        dirty = true;
-    }
-
-    public void setPipFrame(Bitmap bm) {
-        scene.pipMapBitmap = bm;
-        dirty = true;
+        synchronized (scene) {
+            scene.editMode = edit;
+            scene.selectedWidget = selected;
+        }
+        markDirty();
     }
 
     public void cycleInfoCardPage() {
-        scene.infoCardPage = (scene.infoCardPage + 1) % 3;
-        dirty = true;
+        synchronized (scene) {
+            scene.infoCardPage = (scene.infoCardPage + 1) % 4;
+            scene.subpageFlashPage = scene.infoCardPage;
+            scene.subpageFlashUntilMs = SystemClock.elapsedRealtime() + 1500L;
+        }
+        markDirty();
     }
 
     private void sendDisplayCtrlAsync(final boolean enable) {
-        new Thread(() -> {
+        ctrlTx.execute(() -> {
             OutputStream os = ctrlOut;
             if (os == null) return;
             try {
@@ -280,9 +433,18 @@ public final class Cpv5Transport {
                 byte[] f = Cpv5Protocol.encodeFrame(Cpv5Protocol.MSG_DISP_CTRL, 0, seqGen.getAndIncrement(), pl, pl.length);
                 synchronized (os) { os.write(f); os.flush(); }
             } catch (Throwable ignored) {}
-        }, "CPV5-CtrlTx").start();
+        });
     }
 
+    private void updateConnState() {
+        ConnState cur = getConnState();
+        if (cur != lastNotifiedState) {
+            lastNotifiedState = cur;
+            try { ClusterStateStore.get().notifyChanged("conn"); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ------------------------------------------------------------ TCP 10004 control + telemetry
     private void ctrlAcceptLoop() {
         while (running.get()) {
             ServerSocket ss = null;
@@ -299,11 +461,13 @@ public final class Cpv5Transport {
                     ctrlOut = s.getOutputStream();
                     ctrlConnected = true;
                     legacyV4Detected = false;
+                    updateConnState();
                     AppLog.log(appCtx, "CPV5", "Cluster connected on TCP 10004 from " + s.getRemoteSocketAddress());
                     sendDisplayCtrlAsync(displayEnabled);
                     handleCtrlClient(s);
                     ctrlConnected = false;
                     ctrlOut = null;
+                    updateConnState();
                     closeQuiet(s);
                 }
             } catch (Throwable t) {
@@ -327,6 +491,7 @@ public final class Cpv5Transport {
                 if (!readExact(in, hdr, Cpv5Protocol.HDR_BYTES)) break;
                 if (Cpv5Protocol.isLegacyV4Header(hdr)) {
                     legacyV4Detected = true;
+                    updateConnState();
                     AppLog.log(appCtx, "CPV5", "Detected legacy v4.x firmware on TCP 10004 — prompt user to flash v5.0");
                     break;
                 }
@@ -347,29 +512,86 @@ public final class Cpv5Transport {
     private void onTelemetry(byte[] pl) {
         fwVersion = Cpv5Protocol.rdLe32(pl, 0);
         clusterDecodedFrames = Cpv5Protocol.rdLe32(pl, 16);
+        int prevErr = clusterErrFrames;
         clusterErrFrames = Cpv5Protocol.rdLe32(pl, 20);
+        boolean prevActive = clusterVideoActive;
         clusterVideoActive = (pl[24] & 0xFF) != 0;
         int subSeq = Cpv5Protocol.rdLe32(pl, 28);
         int dayNight = pl[32] & 0xFF;
         System.arraycopy(pl, 36, telP10, 0, 112);
         System.arraycopy(pl, 36 + 112, telP11, 0, 56);
 
-        VehicleSignals sig = VehicleSignals.parse(telP10, telP11, dayNight, subSeq);
-        tripComputer.update(sig, System.currentTimeMillis());
+        // Auto-disable native JPEG if the hardware decoder rejects a native-encoded frame
+        if (lastSentNative && clusterErrFrames > errFramesAtNativeSend && !nativeJpegDisabled) {
+            nativeJpegDisabled = true;
+            AppLog.log(appCtx, "CPV5", "Native JPEG frame rejected by cluster decoder (err " + prevErr + "->"
+                    + clusterErrFrames + "), falling back to Bitmap.compress");
+            lastSentNative = false;
+        }
 
+        VehicleSignals sig = VehicleSignals.parse(telP10, telP11, dayNight, subSeq);
+        long now = System.currentTimeMillis();
+        tripComputer.update(sig, now);
+        TripHistoryStore.onV5Snapshot(sig, tripComputer.snapshot(), now);
+
+        if (sig.speedKmh == 0) {
+            if (idleStartMs == 0L) idleStartMs = now;
+        } else {
+            idleStartMs = 0L;
+        }
+
+        boolean newPage = false;
         if (lastSubpageSeq >= 0 && subSeq != lastSubpageSeq) {
-            scene.infoCardPage = (scene.infoCardPage + 1) % 3;
+            newPage = true;
         }
         lastSubpageSeq = subSeq;
 
         synchronized (scene) {
+            if (newPage) {
+                scene.infoCardPage = (scene.infoCardPage + 1) % 4;
+                scene.subpageFlashPage = scene.infoCardPage;
+                scene.subpageFlashUntilMs = SystemClock.elapsedRealtime() + 1500L;
+            }
             scene.signals = sig;
             scene.trip = tripComputer.snapshot();
             scene.clusterConnected = ctrlConnected && vidConnected;
         }
-        dirty = true;
+        if (prevActive != clusterVideoActive) updateConnState();
+        signalRender(); // wake render loop; fingerprint decides whether to redraw
     }
 
+    /** Archives the current v5 trip and resets the integrator (head-unit button / phone action). */
+    public void resetAndArchiveTrip(Context ctx) {
+        TripComputer.Snapshot snap = tripComputer.snapshot();
+        if (ctx != null && snap != null && snap.tripKm >= 0.1f) {
+            TripHistoryStore.archiveV5Snapshot(ctx, snap);
+        }
+        tripComputer.reset();
+        idleStartMs = 0L;
+        synchronized (scene) {
+            scene.trip = tripComputer.snapshot();
+        }
+        markDirty();
+    }
+
+    /** Called by the bridge watchdog: auto-archive when parked/idle for >5 minutes. */
+    public void maybeArchiveTripOnIdle(Context ctx) {
+        long idle = idleStartMs;
+        if (ctx == null || idle <= 0L) return;
+        if (System.currentTimeMillis() - idle < 300_000L) return;
+        TripComputer.Snapshot snap = tripComputer.snapshot();
+        if (snap == null || snap.tripKm < 0.1f) return;
+        TripHistoryStore.archiveV5Snapshot(ctx, snap);
+        tripComputer.reset();
+        idleStartMs = System.currentTimeMillis();
+        synchronized (scene) {
+            scene.trip = tripComputer.snapshot();
+        }
+        markDirty();
+        AppLog.log(ctx, "TRIP", "驻车超 5 分钟，已自动归档行程并清零");
+    }
+
+    // ------------------------------------------------------------ TCP 10006 video stream
     private void vidAcceptLoop() {
         while (running.get()) {
             ServerSocket ss = null;
@@ -385,7 +607,8 @@ public final class Cpv5Transport {
                     vidSock = s;
                     vidOut = s.getOutputStream();
                     vidConnected = true;
-                    dirty = true;
+                    updateConnState();
+                    markDirty();
                     AppLog.log(appCtx, "CPV5", "Cluster connected on TCP 10006 HW-JPEG stream");
                     try {
                         InputStream in = s.getInputStream();
@@ -394,6 +617,7 @@ public final class Cpv5Transport {
                     } catch (Throwable ignored) {}
                     vidConnected = false;
                     vidOut = null;
+                    updateConnState();
                     closeQuiet(s);
                 }
             } catch (Throwable t) {
@@ -412,19 +636,29 @@ public final class Cpv5Transport {
 
     private void syncAppSourcesIntoScene() {
         Context ctx = appCtx;
-        if (ctx != null) assetLoader.reloadIfNeeded(ctx, scene);
+        if (ctx != null) {
+            assetLoader.reloadIfNeeded(ctx, scene);
+            ClusterStateStore.get().applyToScene(ctx, scene);
+        }
 
-        // NavController live state
+        // NavController live state (all 8 turn codes)
         String[] nav = NavController.lastNavState();
         boolean navVis = NavController.isCardVisible();
         scene.navActive = navVis && nav != null && nav.length >= 5 && (!nav[1].isEmpty() || !nav[2].isEmpty());
         if (scene.navActive) {
             String ic = nav[0] != null ? nav[0] : "";
-            scene.navTurnCode = ic.contains("Left") ? 1 : (ic.contains("Right") ? 2 : 0);
+            scene.navTurnCode = turnCodeForIcon(ic);
             scene.navTurnDist = nav[1] != null ? nav[1] : "";
             scene.navNextRoad = nav[2] != null ? nav[2] : "";
             scene.navRemain = nav[3] != null ? nav[3] : "";
             scene.navEta = nav[4] != null ? nav[4] : "";
+        } else {
+            // Clear stale guidance so idle nav card never shows the previous route.
+            scene.navTurnCode = 0;
+            scene.navTurnDist = "";
+            scene.navNextRoad = "";
+            scene.navRemain = "";
+            scene.navEta = "";
         }
 
         // Traffic light & speed limit from DynInfo
@@ -450,7 +684,7 @@ public final class Cpv5Transport {
         String sArtist = NavNotificationService.lastSongArtist();
         scene.songTitle = sTitle != null ? sTitle : "";
         scene.songArtist = sArtist != null ? sArtist : "";
-        scene.albumArt = NavNotificationService.lastAlbumArtBitmap();
+        scene.albumArt = AndroidClusterBackend.wrap(NavNotificationService.lastAlbumArtBitmap());
         scene.lyricProgressPermille = NavNotificationService.lastLyricPermille();
         int ps = NavNotificationService.lastLyricPosSec();
         int ds = NavNotificationService.lastLyricDurSec();
@@ -459,6 +693,29 @@ public final class Cpv5Transport {
             scene.lyricTimeTotal = String.format(java.util.Locale.US, "%02d:%02d", ds / 60, ds % 60);
         }
         scene.clusterConnected = ctrlConnected && vidConnected;
+        scene.animMs = SystemClock.elapsedRealtime();
+        scene.outsideTempText = "";
+    }
+
+    /** Maps NavController icon resource names to the 8-code nav glyph set. */
+    public static int turnCodeForIcon(String icon) {
+        if (icon == null) return 0;
+        if (icon.contains("SlightLeft")) return 3;
+        if (icon.contains("SlightRight")) return 4;
+        if (icon.contains("Uturn")) return 5;
+        if (icon.contains("Roundabout")) return 6;
+        if (icon.contains("Arrive")) return 7;
+        if (icon.contains("Left")) return 1;
+        if (icon.contains("Right")) return 2;
+        return 0;
+    }
+
+    private boolean isAnimating(long nowMs) {
+        ClusterStyle style = ClusterStyleRegistry.get(layout.getPresetId());
+        boolean vinylPlaying = ClusterLayoutConfig.PRESET_VINYL_STAGE.equals(style.id())
+                && scene.songTitle != null && !scene.songTitle.isEmpty();
+        boolean flash = scene.subpageFlashUntilMs > 0 && nowMs < scene.subpageFlashUntilMs;
+        return vinylPlaying || flash;
     }
 
     private static final class DirectBaos extends ByteArrayOutputStream {
@@ -466,81 +723,112 @@ public final class Cpv5Transport {
         byte[] rawBuf() { return buf; }
     }
 
+    private final byte[] nativeOut = new byte[280 * 1024];
+    private byte[] encodedRaw;
+    private int encodedLen;
+    private boolean encodedNative;
+
     private void renderLoop() {
         try { Thread.currentThread().setPriority(Thread.NORM_PRIORITY + 1); } catch (Throwable ignored) {}
         DirectBaos baos = new DirectBaos(192 * 1024);
         byte[] txHdr = new byte[Cpv5Protocol.HDR_BYTES];
         Canvas reusableCanvas = new Canvas();
-        long lastRenderMs = 0L;
+        AndroidClusterCanvas androidCanvas = new AndroidClusterCanvas(reusableCanvas);
         long lastUiNotifyMs = 0L;
-        long fpsWindowStart = System.currentTimeMillis();
+        long fpsWindowStart = SystemClock.elapsedRealtime();
         int fpsCount = 0;
 
         while (running.get()) {
             try {
-                long now = System.currentTimeMillis();
+                long now = SystemClock.elapsedRealtime();
                 OutputStream vos = vidOut;
                 boolean streaming = (vos != null && displayEnabled);
-                boolean casting = (scene.pipMapBitmap != null);
-                long minInterval = streaming ? (casting ? 33L : 45L) : 100L;
-                long idleRefresh = streaming ? 800L : 2000L; // keepalive/clock refresh
-                long elapsed = now - lastRenderMs;
-                boolean needRender = (dirty && elapsed >= minInterval) || elapsed >= idleRefresh;
-                if (!needRender) {
-                    Thread.sleep(streaming ? 6 : 35);
+                boolean casting = scene.hasPip();
+                boolean animating = isAnimating(now);
+                long minInterval = animating ? 66L : (streaming ? (casting ? 33L : 45L) : 100L);
+                long sinceRender = now - lastRenderMs;
+                boolean due = dirty || animating || (streaming && sinceRender >= 400L) || sinceRender >= 1500L;
+                if (!due) {
+                    long nextDue = streaming ? (400L - sinceRender) : (1500L - sinceRender);
+                    long wait = Math.max(20L, Math.min(streaming ? 200L : 400L, nextDue));
+                    synchronized (renderSignal) {
+                        renderSignal.wait(wait);
+                    }
+                    long t = SystemClock.elapsedRealtime();
+                    if (streaming && lastJpegLen > 0 && t - lastSentMs >= 1000L) {
+                        sendCachedJpeg(vos, txHdr, t);
+                    }
+                    continue;
+                }
+                if (sinceRender < minInterval) {
+                    long wait = Math.max(5L, minInterval - sinceRender);
+                    synchronized (renderSignal) {
+                        renderSignal.wait(wait);
+                    }
                     continue;
                 }
                 dirty = false;
-                lastRenderMs = now;
                 syncAppSourcesIntoScene();
-
-                Bitmap bm = backBitmap;
+                long fp = SceneFingerprint.compute(scene, layout, pipVersion);
+                boolean changed = fp != lastFingerprint || !hasRendered || forceRender;
+                if (!changed && !animating) {
+                    lastRenderMs = now;
+                    if (streaming && lastJpegLen > 0 && now - lastSentMs >= 1000L) {
+                        sendCachedJpeg(vos, txHdr, now);
+                    }
+                    continue;
+                }
+                Bitmap bm = renderBitmap;
                 if (bm == null || bm.isRecycled()) {
                     Thread.sleep(50);
                     continue;
                 }
                 reusableCanvas.setBitmap(bm);
                 synchronized (scene) {
-                    engine.render(reusableCanvas, scene, layout);
+                    engine.render(androidCanvas, scene, layout);
                 }
-                // Publish completed frame to UI thread atomically
-                Bitmap prevFront = frameBitmap;
-                frameBitmap = bm;
-                backBitmap = prevFront;
+                reusableCanvas.setBitmap(null);
 
-                // Smooth ~15fps head-unit preview redraw without starving touch input
+                // Publish completed frame atomically; old display becomes next render target
+                synchronized (displayLock) {
+                    Bitmap oldDisplay = displayBitmap;
+                    displayBitmap = bm;
+                    renderBitmap = oldDisplay;
+                }
+
                 if (now - lastUiNotifyMs >= 66L) {
                     lastUiNotifyMs = now;
                     FrameListener fl = listener;
                     if (fl != null) fl.onFrameRendered();
                 }
 
-                // Single-pass Q86 zero-copy JPEG stream directly to TCP 10006 (256KB hardware ceiling;
-                // only re-encode if an extreme frame exceeds 245KB so normal/map frames never drop to Q74!)
                 if (streaming) {
-                    baos.reset();
-                    bm.compress(Bitmap.CompressFormat.JPEG, 86, baos);
-                    if (baos.size() > 245 * 1024) {
-                        baos.reset();
-                        bm.compress(Bitmap.CompressFormat.JPEG, 74, baos);
-                    }
-                    int jpgLen = baos.size();
-                    byte[] raw = baos.rawBuf();
-                    if (jpgLen > 0 && jpgLen <= Cpv5Protocol.MAX_PAYLOAD) {
-                        if (now - lastPreviewReqMs < 5000L) {
-                            lastJpeg = java.util.Arrays.copyOf(raw, jpgLen);
-                            lastJpegAtMs = now;
+                    if (encodeFrame(bm, baos, casting)) {
+                        long sentAt = SystemClock.elapsedRealtime();
+                        boolean ok = sendEncoded(vos, txHdr, encodedRaw, encodedLen, sentAt);
+                        if (ok) {
+                            byte[] lb = lastJpegBuf;
+                            if (lb.length < encodedLen) {
+                                lb = new byte[Math.max(encodedLen, 280 * 1024)];
+                                lastJpegBuf = lb;
+                            }
+                            System.arraycopy(encodedRaw, 0, lb, 0, encodedLen);
+                            lastJpegLen = encodedLen;
+                            lastJpegAtMs = sentAt;
+                            if (encodedNative) {
+                                lastSentNative = true;
+                                errFramesAtNativeSend = clusterErrFrames;
+                            }
+                            lastSentMs = sentAt;
+                            fpsCount++;
                         }
-                        Cpv5Protocol.encodeHeaderInto(txHdr, Cpv5Protocol.MSG_FRAME_JPEG, 0,
-                                seqGen.getAndIncrement(), raw, jpgLen);
-                        synchronized (vos) {
-                            vos.write(txHdr, 0, Cpv5Protocol.HDR_BYTES);
-                            vos.write(raw, 0, jpgLen);
-                            vos.flush();
-                        }
-                        fpsCount++;
                     }
                 }
+
+                lastFingerprint = fp;
+                forceRender = false;
+                hasRendered = true;
+                lastRenderMs = now;
 
                 if (now - fpsWindowStart >= 1000L) {
                     scene.liveFps = fpsCount;
@@ -551,6 +839,74 @@ public final class Cpv5Transport {
                 try { Thread.sleep(100); } catch (InterruptedException ignored) {}
             }
         }
+    }
+
+    private boolean sendEncoded(OutputStream vos, byte[] txHdr, byte[] raw, int len, long now) {
+        if (vos == null || len <= 0 || len > Cpv5Protocol.MAX_PAYLOAD) return false;
+        try {
+            Cpv5Protocol.encodeHeaderInto(txHdr, Cpv5Protocol.MSG_FRAME_JPEG, 0, seqGen.getAndIncrement(), raw, len);
+            synchronized (vos) {
+                vos.write(txHdr, 0, Cpv5Protocol.HDR_BYTES);
+                vos.write(raw, 0, len);
+                vos.flush();
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void sendCachedJpeg(OutputStream vos, byte[] txHdr, long now) {
+        int len = lastJpegLen;
+        byte[] jpg = lastJpegBuf;
+        if (len <= 0 || jpg.length < len) return;
+        if (sendEncoded(vos, txHdr, jpg, len, now)) lastSentMs = now;
+    }
+
+    /**
+     * Adaptive JPEG policy:
+     *  - pure instrument frames: Q92, fallback Q86 -> Q78 only if > 245KB;
+     *  - casting/map frames: try Q90/Q86/Q82/Q78, targeting <= 235KB (never a cliff to Q74);
+     *  - uses WP7 native 4:2:2/4:4:4 encoder when available, else Bitmap.compress 4:2:0.
+     */
+    private boolean encodeFrame(Bitmap bm, DirectBaos baos, boolean casting) {
+        int[] qualities = casting ? new int[]{ 90, 86, 82, 78, 74 } : new int[]{ 92, 86, 78 };
+        int targetKb = casting ? 235 : 245;
+        boolean useNative = NativeJpeg.available() && !nativeJpegDisabled && isJpegNativeEnabled();
+        if (useNative) {
+            int chroma = getJpegChromaMode();
+            int bestLen = -1;
+            for (int q : qualities) {
+                int n = NativeJpeg.encode(bm, q, chroma, nativeOut);
+                if (n <= 0) { bestLen = -1; break; }
+                bestLen = n;
+                if (n <= targetKb * 1024 || q == qualities[qualities.length - 1]) {
+                    encodedRaw = nativeOut;
+                    encodedLen = n;
+                    encodedNative = true;
+                    return n <= Cpv5Protocol.MAX_PAYLOAD;
+                }
+            }
+            if (bestLen > 0 && bestLen <= Cpv5Protocol.MAX_PAYLOAD) {
+                encodedRaw = nativeOut;
+                encodedLen = bestLen;
+                encodedNative = true;
+                return true;
+            }
+        }
+        int chosenLen = 0;
+        for (int q : qualities) {
+            baos.reset();
+            bm.compress(Bitmap.CompressFormat.JPEG, q, baos);
+            int n = baos.size();
+            chosenLen = n;
+            if (n <= targetKb * 1024 || q == qualities[qualities.length - 1]) break;
+        }
+        if (chosenLen <= 0 || chosenLen > Cpv5Protocol.MAX_PAYLOAD) return false;
+        encodedRaw = baos.rawBuf();
+        encodedLen = chosenLen;
+        encodedNative = false;
+        return true;
     }
 
     private static boolean readExact(InputStream in, byte[] buf, int len) throws Exception {

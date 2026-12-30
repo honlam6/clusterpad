@@ -28,6 +28,8 @@ public class TestPureModules {
         testVehicleSignalsDecodeAll();
         testTripComputerPowerOffsetAndPeakGuard();
         testClusterLayoutConfig();
+        testV6StylesAndOptics();
+        testDriveModeAsciiAndChargingGuard();
         System.out.println("ALL PURE MODULE TESTS OK");
     }
 
@@ -280,13 +282,57 @@ public class TestPureModules {
         System.out.println("TripComputer OK (peak=" + sn.peakPowerKw + "kW, net=" + sn.netKwh + "kWh, regen=" + sn.regenKwh + "kWh)");
     }
 
+    private static void testDriveModeAsciiAndChargingGuard() {
+        byte[] p10 = new byte[112];
+        byte[] p11 = new byte[56];
+        ClusterPalette pal = ClusterPalette.NIGHT;
+        // Real E260S telemetry carries the drive mode as an ASCII byte at pkt10+0x38[31:24].
+        char[] ascii = { 'N', 'E', 'e', 'S' };
+        String[] labels = { "STD", "ECO", "ECO+", "SPORT" };
+        int[] colors = { pal.accent, pal.regen, 0xFF10B981, pal.warn };
+        for (int i = 0; i < 4; i++) {
+            putLe32(p10, 0x38, ascii[i] << 24);
+            VehicleSignals s = VehicleSignals.parse(p10, p11, 1, 0);
+            check(s.driveMode == i, "ASCII drive mode " + ascii[i] + " -> " + s.driveMode);
+            check(labels[i].equals(s.driveModeLabel()), "label " + labels[i] + " got " + s.driveModeLabel());
+            check(s.driveModeColor(pal) == colors[i], "color " + labels[i]);
+        }
+        // Legacy numeric simulation values remain accepted
+        for (int i = 0; i < 4; i++) {
+            putLe32(p10, 0x38, i << 24);
+            check(VehicleSignals.parse(p10, p11, 1, 0).driveMode == i, "numeric drive mode " + i);
+        }
+        // Unknown byte falls back to STD
+        putLe32(p10, 0x38, 'X' << 24);
+        check(VehicleSignals.parse(p10, p11, 1, 0).driveMode == 0, "unknown mode -> STD");
+
+        // Charging guard: CHRG_STATUS alone must not report charging; needs CHRG_LINE or power < -0.5kW
+        putLe32(p10, 0x08, 0);
+        putLe32(p10, 0x0C, 0);
+        putLe32(p10, 0x44, 0);
+        putLe32(p10, 0x20, 1020 | (400 << 16)); // 0.0 kW
+        // Set LAMP_CHRG_STATUS (bit12) in w08
+        putLe32(p10, 0x08, 1 << 12);
+        VehicleSignals sChrg = VehicleSignals.parse(p10, p11, 1, 0);
+        check(!sChrg.charging, "CHRG_STATUS alone must not report charging (parked false positive guard)");
+        // Plug in cable (LAMP_CHRG_LINE bit11) -> charging
+        putLe32(p10, 0x08, (1 << 12) | (1 << 11));
+        check(VehicleSignals.parse(p10, p11, 1, 0).charging, "CHRG_STATUS + CHRG_LINE -> charging");
+        // Negative power (< -0.5 kW) with CHRG_STATUS -> charging
+        putLe32(p10, 0x08, 1 << 12);
+        putLe32(p10, 0x20, 980 | (400 << 16)); // -4.0 kW
+        check(VehicleSignals.parse(p10, p11, 1, 0).charging, "CHRG_STATUS + negative power -> charging");
+        // chrgFlag == 3 always charging
+        putLe32(p10, 0x08, 0);
+        putLe32(p10, 0x20, 1020 | (400 << 16));
+        putLe32(p10, 0x44, 3 << 8);
+        check(VehicleSignals.parse(p10, p11, 1, 0).charging, "chrgFlag==3 -> charging");
+        System.out.println("DriveMode ASCII + charging guard OK");
+    }
+
     private static void testClusterLayoutConfig() {
-        String[] presets = {
-                ClusterLayoutConfig.PRESET_HORIZON_PRO,
-                ClusterLayoutConfig.PRESET_TAYCAN_CHRONO,
-                ClusterLayoutConfig.PRESET_AURORA_WING,
-                ClusterLayoutConfig.PRESET_VINYL_STAGE
-        };
+        String[] presets = ClusterLayoutConfig.ALL_PRESETS;
+        check(presets.length == 8, "8 presets");
         for (String p : presets) {
             ClusterLayoutConfig cfg = ClusterLayoutConfig.forPreset(p);
             check(cfg.getPresetId().equals(p), "preset id " + p);
@@ -298,13 +344,15 @@ public class TestPureModules {
                 check(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1280 && r.y + r.h <= 480,
                         p + " out of bounds: " + id + " " + r.x + "," + r.y + "," + r.w + "," + r.h);
             }
-            // Verify zero overlap between foreground widgets
+            // Verify zero overlap between visible foreground widgets
             for (int i = 0; i < ids.length; i++) {
                 if (ids[i] == ClusterWidgetId.BG_PIP_LAYER) continue;
                 WidgetRect a = cfg.get(ids[i]);
+                if (!a.visible) continue;
                 for (int j = i + 1; j < ids.length; j++) {
                     if (ids[j] == ClusterWidgetId.BG_PIP_LAYER) continue;
                     WidgetRect b = cfg.get(ids[j]);
+                    if (!b.visible) continue;
                     boolean ov = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
                     check(!ov, p + " overlap between " + ids[i] + " and " + ids[j]);
                 }
@@ -319,14 +367,66 @@ public class TestPureModules {
                 check(a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.visible == b.visible, "rt rect " + id);
             }
         }
+        // Legacy alias compatibility
+        check(ClusterLayoutConfig.forPreset("starlight").getPresetId().equals("horizon_pro"), "alias starlight");
+        check(ClusterLayoutConfig.forPreset("dual_arc").getPresetId().equals("taycan_chrono"), "alias dual_arc");
+        check(ClusterLayoutConfig.forPreset("aero_dual_arc").getPresetId().equals("taycan_chrono"), "alias aero_dual_arc");
+        check(ClusterStyleRegistry.size() == 8, "registry 8 styles");
+        check(ClusterStyleRegistry.get("dual_arc").id().equals("taycan_chrono"), "registry alias dual_arc");
+        check(ClusterStyleRegistry.get("starlight").id().equals("horizon_pro"), "registry alias starlight");
         // Corrupted JSON & out-of-bounds clamping
         ClusterLayoutConfig bad = ClusterLayoutConfig.fromJson("{not valid json!!");
         check(bad.get(ClusterWidgetId.SPEED_CLUSTER) != null, "corrupt json fallback");
         WidgetRect clamped = new WidgetRect(-200, -50, 5000, 900, 9.9f, -1f, true).clamped(ClusterWidgetId.SPEED_CLUSTER);
         check(clamped.x >= 0 && clamped.y >= 0 && clamped.x + clamped.w <= 1280 && clamped.y + clamped.h <= 480, "clamped bounds");
         check(clamped.scale >= 0.6f && clamped.scale <= 1.6f && clamped.alpha >= 0.15f && clamped.alpha <= 1.0f, "clamped scale/alpha");
-        System.out.println("ClusterLayoutConfig OK (2 presets, 12 widgets, 0 overlaps)");
+        System.out.println("ClusterLayoutConfig OK (8 presets, 12 widgets, 0 overlaps)");
+    }
+
+    private static void testV6StylesAndOptics() {
+        // Style registry metadata
+        for (ClusterStyle st : ClusterStyleRegistry.all()) {
+            check(st.displayName() != null && !st.displayName().isEmpty(), "style name " + st.id());
+            check(st.defaultLayout().getPresetId().equals(st.id()), "style layout " + st.id());
+            check(st.palette(true) != null && st.palette(false) != null, "palette " + st.id());
+            float[] safe = st.pipSafeRect(st.defaultLayout());
+            check(safe != null && safe.length == 4 && safe[2] > 100 && safe[3] > 100, "pip safe " + st.id());
+        }
+        // Typography minimums
+        check(ClusterTypography.labelSize(11f, 1f) >= 15f, "min label 15px");
+        check(ClusterTypography.primarySize(20f, 1f) >= 28f, "min primary 28px");
+        check(ClusterTypography.navMainSize(16f, 1f) >= 20f, "min nav main 20px");
+        check(ClusterTypography.speedSize(new WidgetRect(0, 0, 300, 150), 0.7f) >= 72f, "min speed 72px");
+        // Wallpaper optics: luminance + blur preserve dimensions and alpha
+        int w = 64, h = 32;
+        int[] dark = new int[w * h];
+        int[] bright = new int[w * h];
+        for (int i = 0; i < w * h; i++) {
+            dark[i] = 0xFF0A0A0A;
+            bright[i] = 0xFFF0F0F0;
+        }
+        float lDark = WallpaperOptics.averageLuminance(dark, w, h);
+        float lBright = WallpaperOptics.averageLuminance(bright, w, h);
+        check(lDark < 0.1f && lBright > 0.9f, "luminance sample " + lDark + " " + lBright);
+        int[] noisy = new int[w * h];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) noisy[y * w + x] = (x % 2 == 0) ? 0xFFFFFFFF : 0xFF000000;
+        int[] blurred = WallpaperOptics.stackBlur(noisy, w, h, 4);
+        check(blurred.length == w * h, "blur size");
+        int center = blurred[(h / 2) * w + (w / 2)];
+        int c = center & 0xFF;
+        check(c > 30 && c < 225, "blur smooths checkerboard: " + c);
+        check(((blurred[0] >>> 24) & 0xFF) == 0xFF, "blur preserves alpha");
+        // Scene fingerprint: changes with visual state, stable otherwise
+        ClusterSceneState a = new ClusterSceneState();
+        ClusterSceneState b = new ClusterSceneState();
+        ClusterLayoutConfig cfg = ClusterLayoutConfig.forPreset("horizon_pro");
+        long f1 = SceneFingerprint.compute(a, cfg, 0);
+        long f2 = SceneFingerprint.compute(b, cfg, 0);
+        check(f1 == f2, "fingerprint stable");
+        b.signals = RenderPreviewHost.buildSignals(true);
+        long f3 = SceneFingerprint.compute(b, cfg, 0);
+        check(f3 != f1, "fingerprint changes with signals");
+        long f4 = SceneFingerprint.compute(b, cfg, 1);
+        check(f4 != f3, "fingerprint changes with pip version");
     }
 }
-
-

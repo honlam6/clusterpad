@@ -11,16 +11,23 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "5.0";
-    public static final int APP_VERSION_CODE = 51;
+    public static final String APP_VERSION = "6.2";
+    public static final int APP_VERSION_CODE = 62;
     public static final String BUNDLED_FW_VERSION = "5.0";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
     public static final String DEFAULT_GITHUB_REPO = "honlam6/clusterpad";
+    // Domestic Gitee mirror of the same repo (preferred update channel inside China).
+    public static final String DEFAULT_GITEE_REPO = "honlam6/clusterpad";
     public static final String DEFAULT_MIRRORS = "https://ghfast.top/,https://gh-proxy.com/";
-    // Optional anonymous usage counter endpoint (GET ?id=<random uuid>&v=<ver>&c=<code>).
-    // Empty = disabled (nothing is sent).
-    public static final String USAGE_STATS_URL = "https://clusterpad-stats.honlam627.workers.dev/ping";
+    // Optional anonymous usage counter endpoints (GET ?id=<uuid>&v=<ver>&c=<code>&s=<style>&fw=<fw>&cast=<0|1>).
+    // Tried in order; put a custom domain first when available (workers.dev is unreliable in CN networks).
+    // Empty array = disabled (nothing is sent).
+    public static final String[] USAGE_STATS_URLS = {
+            "https://clusterpad-stats.honlam627.workers.dev/ping"
+    };
+    /** Backward-compatible alias for the primary endpoint. */
+    public static final String USAGE_STATS_URL = USAGE_STATS_URLS[0];
     // Cloudflare Worker update proxy (GET <base>/update/latest, assets via <base>/update/download/<name>).
     public static final String UPDATE_WORKER_URL = "https://clusterpad-stats.honlam627.workers.dev";
 
@@ -72,6 +79,19 @@ public final class AppConfig {
 
     public static String githubRepo(Context ctx) {
         return DEFAULT_GITHUB_REPO;
+    }
+
+    public static String giteeRepo(Context ctx) {
+        if (ctx == null) return DEFAULT_GITEE_REPO;
+        String raw = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
+                .getString("update_gitee_repo", DEFAULT_GITEE_REPO);
+        if (raw == null) return DEFAULT_GITEE_REPO;
+        String s = raw.trim();
+        if (s.startsWith("https://gitee.com/")) s = s.substring("https://gitee.com/".length());
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        while (s.startsWith("/")) s = s.substring(1);
+        if (s.endsWith(".git")) s = s.substring(0, s.length() - 4);
+        return s.contains("/") ? s : DEFAULT_GITEE_REPO;
     }
 
     public static String normalizeRepo(String raw) {

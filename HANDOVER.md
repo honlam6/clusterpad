@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v5.0 / 硬解显示引擎固件 v5.0，已合入 `main`）
+# ClusterPad 交接文档（App v6.2 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,7 +6,7 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-29（**v5.0 宿主端全帧渲染 + 硬件 JPEG 解码架构已实车验证并合入 `main`**）
+> 最后更新：2026-12-30（**v6.2 极致瘦身：APK 40.7MB → 0.63MB，剥离内置固件包，v5.0 刷写包与原厂回滚包改为 Gitee 优先云端按需下载 + 本地 /otadata 复用，强制 SHA-256 + SafetyGuard 体检；单测与 APK 构建通过，实车回归待车辆在线**）
 
 ---
 
@@ -14,11 +14,13 @@
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | `main`（由 PR #1 `feat/host-rendered-cluster` 合并）：**v5.0**（`versionCode=51`，`versionName="5.0"`，内置 `BUNDLED_FW_VERSION="5.0"`） |
+| 分支与版本 | **v6.2**（`versionCode=62`，`versionName="6.2"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
-| 视觉风格与定制 | 4 套 100% 原创无边框旗舰风格（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`）+ 高对比度车载 LCD 昼/夜双配色 + **11 个可调控件 + 全屏背景层** + **30 层车模按 `AssetSpec` 像素级对齐** + 256×256 高清专辑封面 + 车模/壁纸免重刷实时热换 |
+| 视觉风格与定制 | **8 套单源渲染风格**（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`、`Cyber Track 赛道竞速`、`Minimalist Zen 极简禅意`、`Aero HUD 战机平显`、`Retro Pixel 复古电玩`）+ 昼/夜双配色 + **5 层壁纸光学合成**（Cover 裁剪/景深虚化/自动亮度压暗/渐晕护眼带/自适应毛玻璃卡片，可调压暗/虚化/卡片浓度/日夜共用）+ **11 个可调控件 + 全屏背景层** + 30 层车模 + 8 种导航转向图标 + 四轮胎压温度 + 4 页副卡 + 方向盘翻页 1.5s 页码高亮 + 壁纸/车模/风格免重刷实时热换 |
+| 投屏与性能 | 自适应画中画/自由画中画/全屏沉浸三形态（按框选比例自适应窗口，零二次 Cover 裁剪）；`copyPixelsFromBuffer` 零逐像素循环 + Skia 单次裁剪缩放；事件驱动渲染循环 + 64-bit 场景指纹跳过静态重绘 + 1s 缓存 JPEG 保活；每帧零 Shader 分配；停止投屏释放 15~30MB 位图；手机控台 4 线程池 |
+| WP7 原生 JPEG（可选） | `android-app/native/` 零依赖 C 编码器（SOF0 Baseline，4:2:2 / 4:4:4，Annex-K Huffman，分离式 DCT），预编 `android-app/lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`；`NativeJpeg.java` 接入 `Cpv5Transport`，仪表解码报错自动回退 `Bitmap.compress` Q92 4:2:0；手机控台可切换原生/422/444 |
 | 保留能力 | 完整保留全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/进度条/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
@@ -32,6 +34,40 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0j v6.2 APK 极致瘦身 + 固件云端按需下载（2026-12-30）
+- **APK 瘦身（40.7MB → 655,333 B ≈ 0.63MB）**：从 `android-app/assets/` 删除 `base_assets_update.bin`(15MB)、`base_full_update.bin`(15MB)、`base_stock_update.bin`(20MB)、`base_v5_update.bin`(20MB) 与已废弃的 `assets/preview/`(1.9MB)；仅保留 `firmware_manifest.properties`、`mcuapp.bin`、`nomcar_default/`(30 层)、`fonts/` 与 `lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`。移除 `FirmwarePacker.packV5FromAssets`、`MainActivity` 首次启动复制底包/内置原厂备份逻辑与 v4 底包切换入口。
+- **`CarModelImporter` 去底包化**：新增 `AssetSpec.nomcarDimensions()`（由 30 层 AssetSpec 尺寸表展开为精确文件名→宽高映射，已校验与 `nomcar_default/*.png` 逐张一致）；`importFrom(source, targetDir, log)` 直接按尺寸表校验/规范化，不再读取本地 20MB 底包（保留旧签名重载兼容）；新增纯 Java `checkLayerFast()` 供主机单测。
+- **固件云端按需下载 + 本地 `/otadata` 优先复用（`FirmwareRepository.java` 新增）**：
+  - **v5.0 刷写**：`TabFlashController.packV5AndVerify()` 先检查 `files/fw_cache/cluster_ICsystem_v5.zip` 是否通过 `SafetyGuard` 体检（结构/三重 CRC/代码段哈希/mcuapp/模式 v5/HWID）；未命中则显示下载进度，按 **Gitee Release → Cloudflare Worker → GitHub + 国内镜像** 顺序下载 `cluster_ICsystem_v5.zip`（约 11MB），强制校验 `SHA256SUMS.txt` 中的完整 SHA-256 后原子落盘，再执行 `SafetyGuard.inspect` 全套硬门禁体检，通过后才允许 P 档确认与刷写。
+  - **恢复原厂**：`BackupManager` 新增 `ORIGIN_LOCAL_OTADATA` / `ORIGIN_CLOUD_DOWNLOAD` 来源标识；`ensureStockBackup()` 优先复用已校验备份 → 本地 `/otadata`、`/data/otadata`、`/cache`、`/sdcard` 等原厂 `instrument.zip`/`update.bin`/MD5 命名 OTA 包（含 LocalAdb `cat` 兜底）→ 缓存的 `udisk_rollback_V1.13.zip` → 云端按需下载 `udisk_rollback_V1.13.zip`（同样 SHA-256 + SafetyGuard 校验，解压 `update/instrument.zip` 后建立备份）。恢复原厂确认弹窗会明确提示需要按需下载。
+  - **离线兜底**：Tab ③ 新增「📦 手动选择本地升级包 (.zip / .bin) 刷写」（`.bin` 自动与内置 `mcuapp.bin` 配对成 zip 后走 `SafetyGuard.inspect auto`）；`⚙ 高级` 保留「导入原厂备份 (.zip/.bin)…」（支持平铺原厂 zip、嵌套回滚包与 update.bin）并新增「清理固件缓存」。
+- **CI / Gitee 附件补齐**：`.github/workflows/release.yml` 在 `dist/` 增加 `cluster_ICsystem_v5.zip` 与 `udisk_rollback_V1.13.zip`，`release-assets` artifact 与 Gitee 上传列表同步包含；`scripts/gitee_release.py` 支持 `EXTRA_FILES` 批量上传固件附件（仍与 APK、`SHA256SUMS.txt` 一起上传）。
+- **测试/构建**：`run_tests.sh` 新增「瘦身资产 + CarModelImporter 无底包 AssetSpec 校验」与「按需固件缓存/回滚包解压/SHA-256/Gitee 附件解析」两组单测，全绿；`build_apk.sh` 产出 **v6.2 / code 62** APK（655,333 字节，含双 ABI `libcp_jpeg.so` 与 30 层内置车模）。**待实车验证**：首次联网按需下载 v5/回滚包、`/otadata` 本车原厂包复用与断网手动本地包兜底。
+
+### 2.0i v6.1 视觉精修、驾驶模式修复与国内更新通道（2026-12-30）
+- **P0 驾驶模式修复**：`analysis/app.asm` `DriveMode_EV`（`0x2018f854..0x2018fa58`）实证 `pkt10+0x38[31:24]` 为 ASCII 字节 `'N'(0x4E)=标准 / 'E'(0x45)=ECO / 'e'(0x65)=ECO+ / 'S'(0x53)=SPORT`；`VehicleSignals.parse` 改为 ASCII 映射并兼容旧数字 0..3，`driveModeLabel()` 输出 `STD/ECO/ECO+/SPORT`，新增 `driveModeColor(pal)`（STD 冰蓝、ECO 翠绿、ECO+ 深翡翠 `#10B981`、SPORT 琥珀/熔岩橙），全部 8 套风格徽章/氛围光/功率条统一接入；`docs/e260s_signal_map.md` 同步真实定义；新增 `'N'/'E'/'e'/'S'` 回归单测。
+- **P0 视觉 QA 精修（V1–V7）**：
+  - V1 `CommonWidgetDrawers.glassBounds`：修复 `setAlpha(...,255)` 误用导致的「卡片顶部半截纯白横杠 + 卡片底色死黑」，全部改为 `withAlpha` 乘算；顶部高光改为 3-stop 对称渐隐（`ShaderCache.linear3`）；合并挡位/红绿灯胶囊仅绘制一次玻璃底板。
+  - V2 顶栏：`TELLTALE_BAR (28,8,976,36)`、`STATUS_BAR (1012,8,196,36)`（右边界 1208），为固定 `x=1246` 右转向箭头留出 38px 安全区；熄灭态转向箭头底色提高至 `0x38FFFFFF`（日间 `0x320F172A`）。
+  - V3 Minimalist Zen：限速圆直径 64px 居上，下方独立横排 `[红点] 红灯 23s` 不再压字；左侧挡位改为宽松 2×2 网格 + 底部模式胶囊。
+  - V4 Aero HUD：`PWR`/`SPD` 标签固定 y=62，刻度带 80..436，彻底消除顶部文字重叠。
+  - V5 Cyber Track：车速倾斜收敛为 -6°；挡位+模式与红绿灯+限速合并为一条居中战术胶囊（移除多余 `GEAR` 占位）；右下导航/歌词高度调整为 74/78（歌词两行不早截断）。
+  - V6 Retro Pixel：`P R N D` 方框间距增至 8px。
+  - V7 壁纸：夜间默认压暗 `wp_dim_night` 45→32、日间 `wp_dim_day` 25→20；`RenderPreviewHost` 壁纸示例改为程序生成的彩色日落/极光/山脉/湖面测试图，直观验证 5 层光学合成。
+- **体验补齐**：新增 `BootAndWakeReceiver`（静态注册 `BOOT_COMPLETED/QUICKBOOT_POWERON/MY_PACKAGE_REPLACED/USER_UNLOCKED`），`ClusterBridgeService` 动态注册 `ACTION_SCREEN_ON / ACTION_USER_PRESENT / CONNECTIVITY_CHANGE`：开机/唤醒/联网后自动拉起服务、`Cpv5Transport.forceRefresh()` 刷新首帧、重检高德/psmap AIDL 绑定并触发统计重试；导航待机时 `navCard` 仅在存在道路/限速时显示柔和「巡航中 · …」胶囊，否则保持透明（`Cpv5Transport` 无导航时清空陈旧引导字段）；充电判定改为 `chrgFlag==3` 或（`LAMP_CHRG_STATUS` 且（`LAMP_CHRG_LINE` 或功率 `< -0.5kW`）），消除驻车误报。
+- **Gitee 国内更新通道**：`AppConfig.DEFAULT_GITEE_REPO="honlam6/clusterpad"` 与 `giteeRepo(ctx)`；`UpdateChecker.checkLatest()` 升级为 **Gitee Releases API → Cloudflare Worker → GitHub API+国内镜像** 三级链，新增纯 Java 正则解析 `parseReleaseJsonPure`（Gitee/Worker/GitHub 通用，含 JSON 转义还原，可主机单测），下载仍强制校验 `SHA256SUMS.txt` 与签名；`.github/workflows/release.yml` 新增 `sync-gitee` job（仅在 `refs/tags/v*` 且配置 `secrets.GITEE_TOKEN` 时执行：分类中文 Release Notes → 强制推送 main 与 tag 到 Gitee → 创建 Gitee Release 并上传 `ClusterPad_<tag>_release.apk` 与 `SHA256SUMS.txt`），配套脚本 `scripts/gen_release_notes.py`、`scripts/gitee_release.py`。
+- **构建/验证**：`bash android-app/tests/run_tests.sh` 全绿（含 DriveMode ASCII、充电防误报、Gitee/Worker Release JSON 解析、8 风格渲染与布局零重叠）；`docs/previews/v6/*.png` 17 张已重新生成；`cd android-app && bash build_apk.sh` 成功产出 **v6.1 / code 61** APK。**未完成**：v6.1（及 v6.0）尚未装车实测（车辆离线），Gitee 同步需在 GitHub 仓库配置 `secrets.GITEE_TOKEN` 并推送 `v6.1` tag 后自动执行。
+
+### 2.0h v6.0 全方位重构（2026-12-30）
+- **WP1 状态中心/壁纸/统计**：新增 `ClusterStateStore`（单一状态源 + 监听器）、`WallpaperManager`（统一保存/清除/一键恢复默认 + 光学参数，严格日夜槽位隔离 `common.png` 共用，不再回退旧版 `custom_wallpapers/Bg_*.png`，不再误标 dirty / 旧热推）；`CarModelAssetLoader` 重写为 `ClusterImage` 句柄；`UsageStats` 仅在 HTTP 2xx 后写 `KEY_LAST_DAY`，失败按 30s→2m→10m→30m 退避，主备多地址，新增 `s/fw/cast` 维度；`AppConfig.USAGE_STATS_URLS`；`ClusterBridgeService` v5/legacy 分流 watchdog（含行程 5 分钟驻车自动归档、统计重试）；`worker/schema.sql` 增加 `installs.style/fw` 与 `daily_pings`，`worker/src/index.js` 增强 `/ping` `/stats` `/health`。
+- **WP2 单源渲染与性能**：`ClusterRenderEngine` 重写为纯 Java 编排器（5 层壁纸光学管线缓存背景 + `ClusterStyle` 装饰/控件分发 + 自适应/自由/全屏 PiP + 安全横幅自动避让车速 + 编辑浮层）；新增 `ClusterCanvas/ClusterPaint/ClusterShader/ClusterPath/ClusterImage/ClusterBackend/ShaderCache/RenderCtx/ClusterTypography/ClusterStyle/ClusterStyleRegistry/CommonWidgetDrawers/CarStageDrawer/MediaDrawer/DialDrawer` 与 `AndroidClusterCanvas/AndroidClusterBackend/AndroidFonts`（JVM AWT 后端在 tests/，预览图与真机 100% 同源）；`Cpv5Transport` 改为锁保护双缓冲快照 + 事件驱动 wait/notify + `SceneFingerprint` 静态跳过 + 1s 缓存保活、JPEG Q92（超限回退 Q86→Q78，投屏帧 90→86→82→78）、`ConnState` 枚举；`StreamingController` 去掉 7000 万次/秒逐像素循环（`copyPixelsFromBuffer` + `Canvas.drawBitmap` 单次裁剪缩放）、裁剪采集上限提升至 1920×1080、停止投屏释放大位图、新增 `pipStyle`（0 自适应/1 自由/2 全屏）；`RegionOverlayService` 全屏物理坐标（rawX/rawY + 0,0 定位 + 边框内缩 + 物理坐标/映射尺寸标签 + 锁当前仪表窗比例 + 保存时强制 `SCALE_CONTAIN` 不再二次裁剪）；`NavController` 增加环岛图标映射。
+- **WP3 8 套风格**：精修 Horizon Pro / Taycan Chrono / Aurora Wing（羽翼严格 y=54..148 不重叠）/ Vinyl Stage（真双栏 + 18°/s 旋转黑胶 + 唱臂落针/抬起），新增 Cyber Track（顶部 40 段梯形光带 + 斜体车速 + 2×2 胎压温度热力方阵）、Minimalist Zen（右侧 62% 大领航/投屏舞台）、Aero HUD（左右垂直标尺 + 战术网格 + SPORT 琥珀色）、Retro Pixel（矢量 7 段数码管 + 20 段 LED + 合成波网格）；`ClusterLayoutConfig` 8 套默认布局 + 全历史别名（starlight/dual_arc/aero_dual_arc 等）；`RenderPreviewHost` 重写为调用真实引擎输出 16 张昼/夜预览 + 布局零重叠校验；`android-app/assets/fonts/ClusterPadDigits.ttf`（Barlow Semi Condensed 子集 15KB，OFL）。
+- **WP4 车机 UI**：新增 `UiTokens/UiComponents/TabLiveController/TabVisualController/TabFlashController/TabConsoleController`，`MainActivity` 瘦身为壳容器；删除死控件（歌词位置/原生第5块/底部日期/画中画宽高XY/图标列等），重连歌词字号+专辑封面+实时行程归档+统计测试+壁纸光学微调；`ClusterPreviewView` 延迟加载旧版位图并用 `drawDisplay()` 线程安全绘制；`ClusterFlash` 保留全部 SafetyGuard 门禁与免责弹窗。
+- **WP5 手机控台**：`LanLogServer` 固定 4 线程池；`buildStateJson` 补齐 `v5Online/v5Fps/v5Preset/v5DisplayOn/v5Styles/v5Layout/wpSettings/stats` 等全部 v5 字段；新增 `reset_wp_all/reset_car_default/cycle_subpage/display_toggle/stats_test/set_jpeg_chroma/set_jpeg_native` 等动作；壁纸上传改走 `WallpaperManager`；新增 `MobileConsoleHtml` 毛玻璃 SPA（底部固定导航、8 风格网格、实时预览、带安全区辅助线裁切、压暗/虚化/卡片浓度滑块、诊断/OTA/日志）。
+- **WP6 测试**：`run_tests.sh` 扩展为：WP7 原生 JPEG 主机测试（4:2:2/4:4:4 可被 PIL/ffmpeg 解码）+ 纯 Java 测试（8 布局零重叠/别名/字体最小值/壁纸亮度与模糊/指纹）+ 8 风格 AWT 渲染冒烟 + 安全/协议/壁纸槽位/统计 URL 与退避/8 转向码测试 + `node --check worker`。
+- **WP7 原生 JPEG**：`android-app/native/cp_jpeg_core.c`（freestanding，无 libc/libm 依赖）+ `cp_jpeg_jni.c` + `include/jni_md.h` + `cp_aeabi.c`（armv7 除法助手）；`scripts/build_native_jpeg.sh`（NDK 优先，缺失时用 clang 交叉编译 + Android build-tools lld 链接，两 ABI 均 0 未定义符号）；`build_apk.sh` 自动打包 `lib/`；`Cpv5Transport` 原生编码失败或仪表 `err_frames` 增长时自动禁用并回退 `Bitmap.compress`。
+- **构建/验证**：`bash android-app/tests/run_tests.sh` 全部通过；`cd android-app && bash build_apk.sh` 成功产出 v6.0 / code 60 APK（含 `lib/arm64-v8a/libcp_jpeg.so`、`lib/armeabi-v7a/libcp_jpeg.so`）。**未完成**：v6.0 尚未安装到实车（构建时车辆已离线），WP7 4:2:2/4:4:4 在 AMT630HV100 MFC 硬解兼容性、实车回归清单（第 9 节）待下次上车验证；`worker/schema.sql` 的 ALTER 迁移与 `npx wrangler deploy` 需维护者执行一次。
 
 ### 2.0g v5.0 宿主端全帧渲染 + 硬件 JPEG 解码架构（2026-12-29，实车验证通过并合入 `main`）
 - **实车联调根因修复与全面精修**：
@@ -255,7 +291,9 @@
 - **配置与状态**：`AppConfig.java`（版本/更新源/免责声明/回滚教程）、`AssetOptions.java`（素材来源与 dirty 版本）、`ThemeState.java`（日夜/自动模式迁移）。
 - **车型/安全/刷写**：`VehicleIdentity.java`、`SafetyGuard.java`、`VehicleState.java`、`BackupManager.java`、`FirmwarePacker.java`、`FirmwareUpdater.java`、`UpgradeService.java`、`OtaExtractor.java`。
 - **更新**：`UpdateChecker.java`、`ApkFileProvider.java`。
-- **控台与UI**：`MainActivity.java`（4 页签总控）、`LanLogServer.java`（HTTP 18080 手机控台）、`ClusterPreviewView.java`（可拖拽/缩放画中画预览）、`RegionOverlayService.java`（v3.10 悬浮桌面透明框选器）、`WallpaperCropDialog.java`、`QrCode.java`。
+- **控台与UI**：`MainActivity.java`（壳容器）、`UiTokens.java`、`UiComponents.java`、`TabLiveController.java`、`TabVisualController.java`、`TabFlashController.java`、`TabConsoleController.java`、`LanLogServer.java`（HTTP 18080 手机控台）、`MobileConsoleHtml.java`（毛玻璃 SPA）、`ClusterPreviewView.java`（v5 实时预览 + 编辑布局）、`RegionOverlayService.java`（物理坐标悬浮框选器）、`WallpaperCropDialog.java`、`QrCode.java`。
+- **v6 状态与渲染**：`ClusterStateStore.java`、`WallpaperManager.java`、`WallpaperOptics.java`、`ClusterRenderEngine.java`、`ClusterStyle.java`、`ClusterStyleRegistry.java`、`Style*.java`（8 套）、`CommonWidgetDrawers.java`、`CarStageDrawer.java`、`MediaDrawer.java`、`DialDrawer.java`、`ClusterCanvas.java`、`ClusterPaint.java`、`ClusterShader.java`、`ClusterPath.java`、`ClusterImage.java`、`ClusterBackend.java`、`AndroidClusterCanvas.java`、`AndroidClusterBackend.java`、`AndroidFonts.java`、`ClusterTypography.java`、`ShaderCache.java`、`SceneFingerprint.java`、`NativeJpeg.java`。
+- **WP7 原生模块**：`android-app/native/`（`cp_jpeg_core.c/.h`、`cp_jpeg_jni.c`、`cp_aeabi.c`、`include/jni_md.h`、`include/stdio.h`、`test_cp_jpeg.c`）、`scripts/build_native_jpeg.sh`、`android-app/lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`、`android-app/assets/fonts/ClusterPadDigits.ttf`。
 - **投屏与实时壁纸**：`StreamingController.java`、`AmapMapSurfaceClient.java`、`VirtualDisplayCast.java`、`LiveWallpaperPusher.java`、`VideoEncoderV3.java`、`UdpVideoSender.java`、`ScreenFrameConverter.java`、`ScreencapRaw.java`、`LocalAdb.java`。
 - **联动与素材**：`ClusterBridgeService.java`、`Protocol.java`、`ReverseChannel.java`、`PsmapAidlBridge.java`、`AmapJsonAidlBridge.java`、`NavController.java`、`NavAccessibilityService.java`、`NavNotificationService.java`、`LyricProviders.java`、`LrcCache.java`、`ImagePipeline.java`、`CarModelImporter.java`、`PngCodec.java`、`PixelOps.java`、`AssetSpec.java`。
 
@@ -276,7 +314,12 @@
 
 ---
 
-## 5. 已知限制与待实车验证（v5.0 现状）
+## 5. 已知限制与待实车验证（v6.0 现状）
+0. **v6.2/v6.1/v6.0 实车回归待执行**：升级在车辆离线后完成最终构建，APK v6.2 尚未装车验证；请按 Spec 第 9 节逐项验收，并重点确认驾驶模式随车机切换（标准/ECO/ECO+/SPORT）、壁纸清晰度与卡片可读性、开机/休眠唤醒首帧恢复。**WP7 原生 4:2:2/4:4:4 JPEG** 已通过主机解码验证（PIL/ffmpeg 识别 yuvj422p/yuvj444p），但 AMT630HV100 MFC 是否接受 4:2:2/4:4:4 尚未实测；`Cpv5Transport` 会在 `err_frames` 增长时自动禁用原生并回退 `Bitmap.compress` Q92 4:2:0，手机控台「诊断」页可实时切换原生开关与 4:2:2/4:4:4。
+0a. **瘦身版按需固件下载**：APK 不再内置 15~20MB 固件包。首次刷写 v5.0 或首次恢复原厂需要联网（Gitee/Worker/GitHub 可下载 Release 附件），或通过「手动选择本地升级包」/「导入原厂备份」离线兜底；Gitee Release 必须上传 `cluster_ICsystem_v5.zip` 与 `udisk_rollback_V1.13.zip` 及 `SHA256SUMS.txt`（v6.2 CI 已自动上传）。下载强制校验 `SHA256SUMS.txt` 完整 SHA-256，缺失校验清单会拒绝下载。
+0b. **Gitee 更新通道**：GitHub 仓库需配置 `secrets.GITEE_TOKEN`（Gitee 私人令牌）并推送 `v*` tag 才会自动同步代码/Tag/Release；App 端三级更新链（Gitee → Worker → GitHub+镜像）已就绪，Gitee 仓库需先公开或允许匿名读取 Releases。
+0b2. **Cloudflare D1**：需在本地执行 `cd worker && npx wrangler d1 execute clusterpad-stats --remote --file=./schema.sql`（一次性 ALTER 迁移）与 `npx wrangler deploy`；`*.workers.dev` 国内连通性仍不稳定，建议绑定自定义域名。
+0c. **字体子集**：`ClusterPadDigits.ttf` 仅含数字/拉丁/常用符号，中文回退系统字体；如需其他字符可用 `pyftsubset` 重新子集。
 1. **上传壁纸实时热推（`sub 26`，仅 v4 旧固件兼容路径）**：已验证 v3.9 仪表 ACK 通道正常（`status=5, rtt=327ms`）。v5.0 架构下壁纸/车模/风格均由车机宿主端实时渲染，**无需热推或重刷**；该路径仅保留给旧版 v4 固件。
 2. **悬浮桌面框选 + 局部高清 `MediaProjection`**：在 Tab ① 点 **「📐 去桌面框选」** → 回到 LingOS 分屏地图框选左侧地图 → 点 **「✓ 保存并投屏」**，实测 `MediaProjection` 捕获 `1280×720` 局部裁剪后的 `fps`、`enc+tx ms` 与清晰度。
 3. **高德离屏 & `psmap` 服务探测**：在先手动打开高德地图（使 `isMapRunning=1`）后再测 `高德离屏(后台)`；同时点一次 **「🧪 探测投屏」** 查看新增的 `com.sgmw.psmap` 服务列表，确认内置导航是否暴露离屏 Surface。
@@ -311,8 +354,11 @@ python3 firmware/build_dynamic.py --mode=all
 python3 firmware/build_v5.py
 python3 analysis/verify_stub.py
 
-# Android JVM 单测（含纯 Java + 安全/FOTA/协议/排版/采样/v3.8 工具）
+# Android JVM 单测（含 WP7 原生 JPEG 主机测试 + 纯 Java/渲染/安全/FOTA/协议/排版/采样/v6/v6.1 测试）
 bash android-app/tests/run_tests.sh
+
+# WP7 原生 libcp_jpeg.so 交叉编译（NDK 优先，否则 freestanding clang + lld）
+bash scripts/build_native_jpeg.sh
 
 # 构建车机端调试/签名 APK
 cd android-app && bash build_apk.sh

@@ -44,9 +44,10 @@ public class ClusterPreviewView extends View {
     private final DashPathEffect dashSmall = new DashPathEffect(new float[]{6, 4}, 0);
     private Shader bgGradDay, bgGradNight, bottomGradNight, bottomGradDay, nightBandGrad;
 
-    private final Bitmap bgDayDef, bgNightDef, carDef, iconEcoDef, iconStdDef, iconSptDef;
-    private final Bitmap navCardNight, navCardDay, laneNight, laneDay;
-    private final Bitmap albumDefault, albumFrameNight, albumFrameDay;
+    private Bitmap bgDayDef, bgNightDef, carDef, iconEcoDef, iconStdDef, iconSptDef;
+    private Bitmap navCardNight, navCardDay, laneNight, laneDay;
+    private Bitmap albumDefault, albumFrameNight, albumFrameDay;
+    private boolean legacyAssetsLoaded = false;
     private final Map<String, Bitmap> navIcons = new HashMap<>();
     private final Map<String, Bitmap> modeBadges = new HashMap<>();
 
@@ -106,6 +107,15 @@ public class ClusterPreviewView extends View {
 
     public ClusterPreviewView(Context ctx) {
         super(ctx);
+        // v6.0: v5 live rendering is the default — legacy v3/v4 preview bitmaps are loaded lazily
+        // only if someone switches to legacy preview mode (saves ~15MB at cold start).
+        setLayerType(LAYER_TYPE_SOFTWARE, null);
+    }
+
+    private void ensureLegacyAssets() {
+        if (legacyAssetsLoaded) return;
+        legacyAssetsLoaded = true;
+        Context ctx = getContext();
         bgDayDef = load(ctx, "preview/bg_day.png");
         bgNightDef = load(ctx, "preview/bg_night.png");
         carDef = load(ctx, "preview/car_base.png");
@@ -126,7 +136,6 @@ public class ClusterPreviewView extends View {
             modeBadges.put(m + "1", load(ctx, "preview/mode_" + m + "1.png"));
             modeBadges.put(m + "2", load(ctx, "preview/mode_" + m + "2.png"));
         }
-        setLayerType(LAYER_TYPE_SOFTWARE, null);
     }
 
     private static Bitmap load(Context ctx, String path) {
@@ -349,15 +358,14 @@ public class ClusterPreviewView extends View {
         canvas.clipRect(0, 0, W, H);
 
         if (v5LiveMode) {
-            Bitmap v5Bm = Cpv5Transport.get().getFrameBitmap();
-            if (v5Bm != null && !v5Bm.isRecycled()) {
-                p.setFilterBitmap(true);
-                p.setAntiAlias(true);
-                canvas.drawBitmap(v5Bm, 0f, 0f, p);
-                canvas.restore();
-                return;
-            }
+            p.reset();
+            p.setFilterBitmap(true);
+            p.setAntiAlias(true);
+            Cpv5Transport.get().drawDisplay(canvas);
+            canvas.restore();
+            return;
         }
+        ensureLegacyAssets();
 
         ThemeState.Profile prof = ThemeState.forName(theme);
 

@@ -77,10 +77,10 @@ Verified in `0x20195814..0x201965A0`:
 - `+0x20` (`u32`): `bits [14:0]` = Power raw (`0.1 kW` with `+102.0 kW` offset → `(raw - 1020) * 0.1 kW`), `bit 15` = Power invalid flag, `bits [31:16]` = Battery Voltage (`V`)
 - `+0x24` (`u32`): `bits [15:0]` = Battery Current (`raw - 1000` A), `bits [31:16]` = Remaining Range (`km`)
 - `+0x28` (`u32`): `bits [15:0]` = Charging Remaining Minutes, `bits [23:16]` = `SOC` (`0..100%`)
-- `+0x38` (`u32`): `bits [31:24]` = Drive Mode (`0=Std`, `1=ECO`, `2=ECO+`, `3=Sport`)
+- `+0x38` (`u32`): `bits [31:24]` = Drive Mode ASCII byte (verified in `DriveMode_EV` @ `0x2018f854`): `'N'=0x4E` 标准 Std, `'E'=0x45` 经济 ECO, `'e'=0x65` 经济+ ECO+, `'S'=0x53` 运动 Sport（旧数字仿真值 0..3 仍兼容）
 - `+0x3C` (`u32`): `bits [7:0]` = Gear ASCII (`'P'=0x50`, `'R'=0x52`, `'N'=0x4E`, `'D'=0x44`)
 - `+0x40` (`u32`): `bits [4:1]` = `subpage_idx`, `bits [13:6]` = `subpage_total` (EV=3)
-- `+0x44` (`u32`): `bits [15:8]` = Charging screen flag (`3` = charging active)
+- `+0x44` (`u32`): `bits [15:8]` = Charging screen flag (`3` = charging active；v6.1 起需同时满足插枪 `LAMP_CHRG_LINE` 或功率 `< -0.5kW` 才判定充电态，避免驻车误报)
 
 ### 4-Wheel TPMS (`+0x48` & `+0x4C`, verified in `0x20193C64..0x20194C00`)
 - `+0x48` (`u32`):

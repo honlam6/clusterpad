@@ -10,21 +10,27 @@
 [![Platform](https://img.shields.io/badge/Cluster-AMT630HV100%20%7C%20FreeRTOS%20%2B%20AWTK-0e9f6e?style=flat-square)](#-系统架构)
 [![HeadUnit](https://img.shields.io/badge/HeadUnit-Android%209%20%7C%20Zero--Root%20FOTA-6366f1?style=flat-square)](#-快速上手)
 
-*为 1280×480 全液晶仪表打造：v5.0 宿主端全帧渲染 + 仪表硬件 MFC JPEG 解码 · 4 套原创旗舰风格 · 11 个可调控件自由拖放（+ 全屏背景层）· 30 层车模灯位像素对齐 · 全量警示灯/胎压透传 · 车模壁纸免重刷秒生效*
+*为 1280×480 全液晶仪表打造：v6.2 极致瘦身（APK ≈ 0.63MB）宿主端单源渲染 + 仪表硬件 MFC JPEG 解码 · 8 套原创旗舰风格 · 5 层壁纸光学合成 · 11 个可调控件自由拖放 · 30 层车模灯位像素对齐 · 全量警示灯/胎压温度 · WP7 原生 4:2:2/4:4:4 JPEG 编码 · 车模壁纸免重刷秒生效*
 
 </div>
 
 ---
 
-## 🖼️ v5.0 实机效果与 4 套原创旗舰风格（1280×480）
+## 🖼️ v6.0 单源渲染效果与 8 套原创旗舰风格（1280×480）
 
-| **Horizon Pro · 星际视界（夜景）** | **Horizon Pro · 星际视界（昼景）** |
+> 预览图与真机渲染 **100% 同源**（`ClusterRenderEngine` + `ClusterStyle` 通过 AWT/Android 双后端共用同一套绘制代码）。
+
+| **Horizon Pro · 星际视界（夜 / 昼）** | **Taycan Chrono · 泰坎双环（夜 / 昼）** |
 | :---: | :---: |
-| ![Horizon Pro Night](./docs/previews/v5/v5_horizon_night.png) | ![Horizon Pro Day](./docs/previews/v5/v5_horizon_day.png) |
-| **Taycan Chrono · 泰坎 60 格双环** | **Aurora Wing · 极光翼境** |
-| ![Taycan Chrono](./docs/previews/v5/v5_taycan_night.png) | ![Aurora Wing](./docs/previews/v5/v5_aurora_night.png) |
-| **Vinyl Stage · 黑胶剧场（256×256 高清封面）** | **Taycan Chrono · 泰坎双环（昼景）** |
-| ![Vinyl Stage](./docs/previews/v5/v5_vinyl_night.png) | ![Taycan Chrono Day](./docs/previews/v5/v5_taycan_day.png) |
+| ![Horizon Pro Night](./docs/previews/v6/v6_horizon_pro_night.png) | ![Taycan Chrono Night](./docs/previews/v6/v6_taycan_chrono_night.png) |
+| **Aurora Wing · 极光翼境（夜 / 昼）** | **Vinyl Stage · 黑胶剧场（夜 / 昼）** |
+| ![Aurora Wing Night](./docs/previews/v6/v6_aurora_wing_night.png) | ![Vinyl Stage Night](./docs/previews/v6/v6_vinyl_stage_night.png) |
+| **Cyber Track · 赛道竞速（夜 / 昼）** | **Minimalist Zen · 极简禅意（夜 / 昼）** |
+| ![Cyber Track Night](./docs/previews/v6/v6_cyber_track_night.png) | ![Minimalist Zen Night](./docs/previews/v6/v6_minimalist_zen_night.png) |
+| **Aero HUD · 战机平显（夜 / 昼）** | **Retro Pixel · 复古电玩（夜 / 昼）** |
+| ![Aero HUD Night](./docs/previews/v6/v6_aero_hud_night.png) | ![Retro Pixel Night](./docs/previews/v6/v6_retro_pixel_night.png) |
+
+全部 16 张昼/夜预览图见 [`docs/previews/v6/`](./docs/previews/v6/)（含壁纸光学管线示例 `v6_horizon_pro_wallpaper_demo.png`）。
 
 ---
 
@@ -41,17 +47,21 @@
 
 ---
 
-## ✨ 核心功能（App v5.0 / 硬解显示引擎固件 v5.0）
+## ✨ 核心功能（App v6.2 / 硬解显示引擎固件 v5.0）
 
 | 模块 | 能力亮点 |
 | --- | --- |
 | **🚀 v5.0 宿主端全帧渲染 + 硬件 JPEG 解码** | 彻底告别盲调 AWTK 像素坐标！车机 Android `Canvas` 全帧渲染 `1280×480`（含静态背景层缓存与零拷贝 JPEG 推流），仪表 AMT630HV100 仅运行 **`3.7 KB` 极简双钩固件**调用硬件 `mfc_jpegdec` 直推 LCD Layer 0（关闭原厂 Layer 1），零 ROMA/AWTK 改动、默认首帧直进 v5。 |
-| **🎨 4 套原创旗舰风格 + 11 个可调控件自由调布局** | 内置 **星际视界** / **泰坎双环** / **极光翼境** / **黑胶剧场** 4 套无边框风格与高对比度车载 LCD 昼夜双配色；点「✏ 调布局」可直接在 60/40 大预览框里自由拖拽/缩放 11 个控件（全屏背景层固定铺满）。 |
-| **🚗 30 层车模像素级对齐 + 壁纸免重刷秒生效** | 严格按 [`AssetSpec.java`](./android-app/src/com/clusterpad/AssetSpec.java) 坐标贴合四门/尾门/近远光/刹车/倒车/后雾/转向灯；自定义壁纸自动叠加高对比度护眼蒙版，**换壁纸、换车模、换风格均毫秒级生效，一次刷入终身免重刷**。 |
+| **🎨 8 套原创旗舰风格 + 11 个可调控件自由调布局** | 内置 **星际视界 / 泰坎双环 / 极光翼境 / 黑胶剧场 / 赛道竞速 / 极简禅意 / 战机平显 / 复古电玩** 8 套单源渲染风格（含旋转黑胶、7 段数码管、合成波网格、战术平显）与昼夜双配色；点「✏ 调布局」可拖拽/缩放 11 个控件，车机与手机控台动态读取同一风格注册表。 |
+| **🚗 30 层车模 + 5 层壁纸光学管线（免重刷秒生效）** | 严格按 [`AssetSpec.java`](./android-app/src/com/clusterpad/AssetSpec.java) 坐标贴合四门/尾门/近远光/刹车/倒车/后雾/转向灯；自定义壁纸经 **Cover 裁剪 → 景深虚化 → 智能亮度压暗 → 渐晕/护眼带 → 自适应毛玻璃卡片** 5 层合成，支持压暗/虚化/卡片浓度实时微调与一键恢复默认（严格槽位隔离、绝不串图）。 |
 | **🚦 全量原厂车况与 40+ 警示灯解码** | 固件经 TCP `10004` 以 20Hz 透传 `pkt10[112] + pkt11[56]` 原始车况，完整解码 40+ 故障/指示灯、13 路车门/灯具、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 [`docs/e260s_signal_map.md`](./docs/e260s_signal_map.md)）。 |
 | **🧭 高德 / 车机导航 + 红绿灯 + 256×256 高清音乐** | 完整保留高德被动 `JsonProtocolService` AIDL（30407 + 80189，零拉起）、内置 `psmap` AIDL、无障碍碎片合并与规划页过滤；实时歌名、歌手、**256×256 ARGB_8888 高清不蒙雾专辑封面**、歌词三行与 `mm:ss` 播放进度同步。 |
 | **🛡️ 分层安全门禁 + 原厂一键切回** | 车机 App / 手机控台一键切换原厂界面、原厂 FOTA 升级自动让权；保留全部 `SafetyGuard` 硬门禁（车速 `> 0.5 m/s`、炸弹包、UPDF、三重 CRC）与 FAT32 U 盘回滚包。 |
-| **📱 手机扫码控台 & 一键 OTA 提取** | 局域网 18080 端口手机控台支持 `/api/v5/preview.jpg` 实时画面预览、换风格、调布局、裁剪壁纸/上传 30 层车模热生效、OTA 原厂包提取与诊断日志导出。 |
+| **🪶 极致瘦身 + 固件云端按需下载（v6.2）** | APK 从 40.7MB 瘦身至 **约 0.63MB**（不再内置 15~20MB 固件包）；首次刷写 v5.0 / 恢复原厂时按 **Gitee Release → Worker → GitHub 镜像** 按需下载 `cluster_ICsystem_v5.zip` / `udisk_rollback_V1.13.zip`，强制 `SHA256SUMS.txt` 完整 SHA-256 + `SafetyGuard` 全套硬门禁体检；本地缓存 `fw_cache` 与 `/otadata` 原厂包优先复用；保留「手动选择本地升级包 / 导入原厂备份」离线兜底。 |
+| **🔄 国内 Gitee 自动更新通道（v6.1）** | App 更新检查按 **Gitee Releases → Cloudflare Worker → GitHub + 国内镜像** 三级容错，下载强制 SHA-256 与签名校验；CI 在打 tag 后自动生成分类中文更新日志、同步代码/Tag 到 Gitee 并上传 APK 与 `SHA256SUMS.txt`。 |
+| **📱 手机扫码控台 & 一键 OTA 提取** | 局域网 18080 端口手机控台（毛玻璃 SPA）支持 4fps 实时预览、8 套风格网格、原厂/v5 切换、3 种投屏形态、带**仪表安全区辅助线**的壁纸裁切、光学微调滑块、30 层车模、v5 链路诊断与 OTA/日志导出。 |
+| **🧭 驾驶模式 & 开机/唤醒恢复（v6.1）** | 按实车遥测 ASCII 定义正确解码标准/ECO/ECO+/SPORT 驾驶模式并驱动全风格语义配色；开机/休眠唤醒自动刷新首帧并重检导航绑定；导航待机极简「巡航中」显示；充电状态需插枪或负功率确认，杜绝驻车误报。 |
+| **⚡ 极致性能 & WP7 原生 JPEG** | 事件驱动渲染循环 + 场景指纹跳过静态重绘、投屏零逐像素循环（`copyPixelsFromBuffer` + Skia 单次缩放）、每帧零 Shader 分配、停止投屏释放 15~30MB 大位图；可选原生 `libcp_jpeg.so` 支持 4:2:2 / 4:4:4 编码（失败自动回退 Q92 4:2:0）。 |
 
 ---
 

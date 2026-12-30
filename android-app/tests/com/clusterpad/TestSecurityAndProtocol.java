@@ -12,6 +12,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32;
 
@@ -48,6 +50,9 @@ public class TestSecurityAndProtocol {
         testBoxResamplerAndStreamRect();
         testSafetyGuardHwidMismatch();
         testV38Helpers();
+        testV6WallpaperStatsAndNav();
+        testSlimApkAssetsAndCarModel();
+        testOnDemandFirmwareCache();
         System.out.println("ALL SECURITY & PROTOCOL JVM TESTS PASSED!");
     }
 
@@ -542,6 +547,206 @@ public class TestSecurityAndProtocol {
         System.out.println("[PASS] SafetyGuard HWID mismatch layered gate");
     }
 
+    private static void deleteRecursive(File f) {
+        if (f == null) return;
+        if (f.isDirectory()) {
+            File[] cs = f.listFiles();
+            if (cs != null) for (File c : cs) deleteRecursive(c);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    private static void testSlimApkAssetsAndCarModel() throws Exception {
+        File assets = new File("android-app/assets");
+        if (!assets.isDirectory()) assets = new File("assets");
+        check(!new File(assets, "base_v5_update.bin").exists(), "base_v5_update.bin must be removed from APK assets");
+        check(!new File(assets, "base_full_update.bin").exists(), "base_full_update.bin must be removed");
+        check(!new File(assets, "base_stock_update.bin").exists(), "base_stock_update.bin must be removed");
+        check(!new File(assets, "base_assets_update.bin").exists(), "base_assets_update.bin must be removed");
+        check(!new File(assets, "preview").exists(), "assets/preview must be removed");
+        check(new File(assets, "firmware_manifest.properties").isFile(), "firmware_manifest.properties kept");
+        check(new File(assets, "mcuapp.bin").isFile(), "mcuapp.bin kept");
+        check(new File(assets, "nomcar_default/NomCar.png").isFile(), "nomcar_default kept");
+        check(new File(assets, "fonts/ClusterPadDigits.ttf").isFile(), "fonts kept");
+
+        Map<String, int[]> dims = AssetSpec.nomcarDimensions();
+        check(dims.size() == 30, "AssetSpec nomcar dims count=" + dims.size());
+        check(FirmwarePacker.NOMCAR_NAMES.length == 30, "30 NomCar names");
+        for (String name : FirmwarePacker.NOMCAR_NAMES) {
+            int[] wh = dims.get(name);
+            check(wh != null && wh[0] > 0 && wh[1] > 0, "missing dims " + name);
+            File png = new File(assets, "nomcar_default/" + name);
+            check(png.isFile(), "bundled nomcar asset missing " + name);
+            byte[] raw = java.nio.file.Files.readAllBytes(png.toPath());
+            PngCodec.Info info = PngCodec.inspect(raw);
+            check(info.ok() && info.width == wh[0] && info.height == wh[1],
+                    "dims mismatch " + name + " " + info + " vs " + wh[0] + "x" + wh[1]);
+        }
+        File nomCar = new File(assets, "nomcar_default/NomCar.png");
+        check(CarModelImporter.checkLayerFast(nomCar, 109, 108) == null, "valid NomCar layer accepted");
+        check(CarModelImporter.checkLayerFast(nomCar, 110, 108) != null, "wrong dims rejected");
+
+        File srcDir = new File(System.getProperty("java.io.tmpdir"), "cp-nomcar-src-" + System.nanoTime());
+        File dstDir = new File(System.getProperty("java.io.tmpdir"), "cp-nomcar-dst-" + System.nanoTime());
+        check(srcDir.mkdirs() && dstDir.mkdirs(), "temp dirs");
+        java.nio.file.Files.copy(nomCar.toPath(), new File(srcDir, "NomCar.png").toPath());
+        java.nio.file.Files.copy(new File(assets, "nomcar_default/NomCarLowBeam.png").toPath(),
+                new File(srcDir, "NomCarLowBeam.png").toPath());
+        CarModelImporter.Result r = CarModelImporter.importFrom(srcDir, dstDir, null);
+        check(!r.ok, "incomplete car model set rejected");
+        check(r.missing.size() == 28, "missing 28 layers, got " + r.missing.size());
+        check(r.message.contains("缺少 28"), "missing message: " + r.message);
+        check(!r.message.contains("内置固件未就绪"), "must not depend on base firmware: " + r.message);
+        deleteRecursive(srcDir);
+        deleteRecursive(dstDir);
+        System.out.println("[PASS] Slim APK assets + CarModelImporter no-base AssetSpec validation");
+    }
+
+    private static void testOnDemandFirmwareCache() throws Exception {
+        File dir = new File(System.getProperty("java.io.tmpdir"), "cp-fw-test-" + System.nanoTime());
+        check(dir.mkdirs(), "fw temp dir");
+        File inner = new File(dir, "instrument.zip");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new FileOutputStream(inner))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("update.bin"));
+            zos.write(new byte[4096]);
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("mcuapp.bin"));
+            zos.write(new byte[2048]);
+            zos.closeEntry();
+        }
+        File rollback = new File(dir, "udisk_rollback_V1.13.zip");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new FileOutputStream(rollback))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("update/instrument.zip"));
+            zos.write(java.nio.file.Files.readAllBytes(inner.toPath()));
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("update/md5.txt"));
+            zos.write("ABC\n".getBytes());
+            zos.closeEntry();
+        }
+        check(!FirmwareRepository.isRollbackPackage(inner), "flat zip is not rollback package");
+        check(FirmwareRepository.isRollbackPackage(rollback), "rollback package detected");
+        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(rollback)) {
+            check("update/instrument.zip".equals(FirmwareRepository.findInstrumentZipEntry(zf)), "find instrument.zip entry");
+        }
+        File extracted = FirmwareRepository.extractInstrumentZipFromRollback(rollback, dir);
+        check(extracted != null && extracted.isFile(), "extract instrument.zip");
+        check(BackupManager.sha256(extracted).equals(BackupManager.sha256(inner)), "extracted bytes match");
+        String sha = BackupManager.sha256(rollback);
+        check(FirmwareRepository.verifySha256(rollback, sha), "verifySha256 ok");
+        check(FirmwareRepository.verifySha256(rollback, sha.toUpperCase(Locale.US)), "verifySha256 case-insensitive");
+        check(!FirmwareRepository.verifySha256(rollback, "0000000000000000000000000000000000000000000000000000000000000000"),
+                "verifySha256 mismatch");
+        String sums = sha + "  udisk_rollback_V1.13.zip\n"
+                + "1111111111111111111111111111111111111111111111111111111111111111  cluster_ICsystem_v5.zip\n";
+        check(sha.equals(FirmwareRepository.expectedSha(sums, "udisk_rollback_V1.13.zip")), "expectedSha rollback");
+        check(FirmwareRepository.expectedSha(sums, "cluster_ICsystem_v5.zip").startsWith("1111"), "expectedSha v5");
+        check(FirmwareRepository.expectedSha(sums, "missing.zip").isEmpty(), "expectedSha missing");
+
+        SafetyGuard.Report rep = new SafetyGuard.Report();
+        rep.structureOk = true; rep.crcOk = true; rep.boundaryOk = true; rep.modeOk = true;
+        rep.detectedMode = "v5"; rep.pkgHwid = "HV10260P";
+        check(FirmwareRepository.isV5IntegrityOk(rep), "v5 integrity ok");
+        check(!FirmwareRepository.isStockIntegrityOk(rep), "v5 is not stock");
+        rep.detectedMode = "assets-only";
+        check(FirmwareRepository.isStockIntegrityOk(rep), "stock integrity ok");
+        check(!FirmwareRepository.isV5IntegrityOk(rep), "stock is not v5");
+        rep.boundaryOk = false;
+        check(!FirmwareRepository.isStockIntegrityOk(rep), "tampered boundary rejected");
+
+        String gitee = "{\"tag_name\":\"v6.2\",\"assets\":["
+                + "{\"name\":\"ClusterPad_v6.2_release.apk\",\"browser_download_url\":\"https://gitee.com/honlam6/clusterpad/releases/download/v6.2/ClusterPad_v6.2_release.apk\"},"
+                + "{\"name\":\"cluster_ICsystem_v5.zip\",\"browser_download_url\":\"https://gitee.com/honlam6/clusterpad/releases/download/v6.2/cluster_ICsystem_v5.zip\"},"
+                + "{\"name\":\"udisk_rollback_V1.13.zip\",\"browser_download_url\":\"https://gitee.com/honlam6/clusterpad/releases/download/v6.2/udisk_rollback_V1.13.zip\"},"
+                + "{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://gitee.com/honlam6/clusterpad/releases/download/v6.2/SHA256SUMS.txt\"}]}";
+        Map<String, String> urls = UpdateChecker.parseAssetUrls(gitee);
+        check(urls.size() == 4, "parseAssetUrls size " + urls.size());
+        check(urls.get("cluster_ICsystem_v5.zip").endsWith("cluster_ICsystem_v5.zip"), "v5 asset url");
+        check(urls.get("udisk_rollback_V1.13.zip").endsWith("udisk_rollback_V1.13.zip"), "rollback asset url");
+        check(urls.containsKey("SHA256SUMS.txt"), "sums asset url");
+
+        File wf = new File(".github/workflows/release.yml");
+        if (!wf.isFile()) wf = new File("../.github/workflows/release.yml");
+        check(wf.isFile(), "release.yml present");
+        String yml = new String(java.nio.file.Files.readAllBytes(wf.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        check(yml.contains("dist/cluster_ICsystem_v5.zip") && yml.contains("dist/udisk_rollback_V1.13.zip"),
+                "workflow uploads firmware assets");
+        check(yml.contains("EXTRA_FILES"), "workflow passes EXTRA_FILES to Gitee uploader");
+        deleteRecursive(dir);
+        System.out.println("[PASS] On-demand firmware cache / rollback package / Gitee asset verification");
+    }
+
+    private static void testV6WallpaperStatsAndNav() throws Exception {
+        // WallpaperManager strict slot resolution (never cross-slot / legacy fallback)
+        File dir = new File(System.getProperty("java.io.tmpdir"), "cp-wp-test-" + System.nanoTime());
+        check(dir.mkdirs(), "mk wp dir");
+        check(WallpaperManager.resolveWallpaperFile(dir, true, false) == null, "empty dir -> null wallpaper");
+        java.nio.file.Files.write(new File(dir, "night.png").toPath(), new byte[]{1, 2, 3});
+        check(WallpaperManager.resolveWallpaperFile(dir, true, false) != null, "night resolves night.png");
+        check(WallpaperManager.resolveWallpaperFile(dir, false, false) == null, "day must NOT fall back to night.png");
+        check(WallpaperManager.resolveWallpaperFile(dir, false, true) == null, "sync without common.png -> null");
+        java.nio.file.Files.write(new File(dir, "common.png").toPath(), new byte[]{4, 5, 6});
+        check(WallpaperManager.resolveWallpaperFile(dir, false, true) != null, "sync resolves common.png");
+        java.nio.file.Files.write(new File(dir, "day.png").toPath(), new byte[]{7});
+        java.nio.file.Files.write(new File(dir, "day_src").toPath(), new byte[]{8});
+        check(WallpaperManager.deleteSlotFiles(dir, "day") == 2, "deleteSlotFiles removes png + src");
+        check(!new File(dir, "day.png").exists(), "day.png deleted");
+        check(WallpaperManager.deleteAllFiles(dir) == 2, "deleteAllFiles removes remaining night + common");
+        check(WallpaperManager.resolveWallpaperFile(dir, true, false) == null
+                && WallpaperManager.resolveWallpaperFile(dir, false, true) == null, "reset all clean");
+        // Clamp helpers
+        check(WallpaperManager.clampDim(-5) == 0 && WallpaperManager.clampDim(99) == 80, "clampDim");
+        check(WallpaperManager.clampBlur(99) == 16, "clampBlur");
+        check(WallpaperManager.clampCardOpacity(1) == 40 && WallpaperManager.clampCardOpacity(99) == 95, "clampCardOpacity");
+        // UsageStats URL + backoff helpers
+        String url = UsageStats.buildPingUrl("https://x.test/ping", "11111111-2222-4333-8444-555555555555",
+                "6.0", 60, "horizon_pro", "50000", true);
+        check(url.contains("id=11111111-2222-4333-8444-555555555555") && url.contains("&v=6.0") && url.contains("&c=60")
+                && url.contains("&s=horizon_pro") && url.contains("&fw=50000") && url.contains("&cast=1"), "ping url dims: " + url);
+        check(UsageStats.backoffMs(0) == 0 && UsageStats.backoffMs(1) == 30000 && UsageStats.backoffMs(2) == 120000
+                && UsageStats.backoffMs(3) == 600000 && UsageStats.backoffMs(9) == 1800000, "stats backoff schedule");
+        // Nav turn code mapping (8 glyphs)
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_Straight") == 0, "turn straight");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_Left") == 1, "turn left");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_Right") == 2, "turn right");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_SlightLeft") == 3, "turn slight left");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_SlightRight") == 4, "turn slight right");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_Uturn") == 5, "turn uturn");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_Roundabout") == 6, "turn roundabout");
+        check(Cpv5Transport.turnCodeForIcon("NavTurn_Arrive") == 7, "turn arrive");
+        // Render engine smoke test (AWT backend, all 8 styles day/night) — single source of truth
+        for (ClusterStyle st : ClusterStyleRegistry.all()) {
+            for (boolean night : new boolean[]{ true, false }) {
+                ClusterSceneState scene = RenderPreviewHost.buildScene(night, false);
+                java.awt.image.BufferedImage img = RenderPreviewHost.renderStyle(st.id(), night, scene);
+                check(img.getWidth() == 1280 && img.getHeight() == 480, "render size " + st.id());
+                // non-blank: sample some pixels differ
+                int p0 = img.getRGB(10, 10), p1 = img.getRGB(640, 240);
+                check(p0 != 0 || p1 != 0, "render not blank " + st.id());
+            }
+        }
+        // v6.1 Gitee / Worker / GitHub release JSON pure parser (host-testable, no org.json)
+        String giteeJson = "{\"id\":123,\"tag_name\":\"v6.1\",\"name\":\"ClusterPad v6.1\","
+                + "\"body\":\"## 新功能\\n- 驾驶模式修复\\n- Gitee 更新\",\"html_url\":\"https://gitee.com/honlam6/clusterpad/releases/tag/v6.1\","
+                + "\"assets\":[{\"name\":\"ClusterPad_v6.1_release.apk\",\"browser_download_url\":\"https://gitee.com/honlam6/clusterpad/releases/download/v6.1/ClusterPad_v6.1_release.apk\"},"
+                + "{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://gitee.com/honlam6/clusterpad/releases/download/v6.1/SHA256SUMS.txt\"}]}";
+        UpdateChecker.ReleaseInfo g = UpdateChecker.parseReleaseJsonPure(giteeJson, "6.0", "Gitee");
+        check(g != null && "v6.1".equals(g.tag) && "6.1".equals(g.version), "gitee tag/version");
+        check(g.hasUpdate, "gitee v6.1 > 6.0 hasUpdate");
+        check("ClusterPad_v6.1_release.apk".equals(g.apkName) && g.apkUrl.contains("gitee.com"), "gitee apk asset");
+        check(g.sumsUrl.endsWith("SHA256SUMS.txt"), "gitee sums asset");
+        check(g.notes.contains("驾驶模式修复") && g.notes.contains("\n"), "gitee notes unescaped");
+        check(!UpdateChecker.parseReleaseJsonPure(giteeJson, "6.1", "Gitee").hasUpdate, "same version no update");
+        String workerJson = "{\"tag_name\":\"v6.2\",\"name\":\"v6.2\",\"body\":\"notes\",\"html_url\":\"\","
+                + "\"assets\":[{\"name\":\"ClusterPad-v6.2-full.apk\",\"browser_download_url\":\"https://clusterpad-stats.honlam627.workers.dev/update/download/ClusterPad-v6.2-full.apk\"}]}";
+        UpdateChecker.ReleaseInfo w = UpdateChecker.parseReleaseJsonPure(workerJson, "6.1", "Cloudflare Worker");
+        check(w != null && w.hasUpdate && "ClusterPad-v6.2-full.apk".equals(w.apkName), "worker release json parse");
+        check("honlam6/clusterpad".equals(AppConfig.DEFAULT_GITEE_REPO), "gitee repo constant");
+        check(UpdateChecker.parseReleaseJsonPure("not json", "6.0", "x") == null, "invalid json -> null");
+        System.out.println("v6.1 Gitee/Worker release JSON parser OK");
+        System.out.println("v6 wallpaper/stats/nav/render tests OK");
+    }
+
     private static void testV38Helpers() {
         // VehicleIdentity
         VehicleIdentity.MatchResult mrOk = VehicleIdentity.evaluateModelMatch("E260S", "sgmw_e260s", "HV10260P V1.13", "HV10260P");
@@ -652,7 +857,7 @@ public class TestSecurityAndProtocol {
         int[] cropCap = StreamingController.computeProjectionSize(1280, 720, 640, 352, true);
         check(cropCap[0] == 1280 && cropCap[1] == 720, "cropped region keeps native 1280x720 sharpness");
         int[] bigCrop = StreamingController.computeProjectionSize(2325, 1280, 640, 352, true);
-        check(bigCrop[0] <= 1280 && bigCrop[1] <= 720 && bigCrop[0] >= 640, "oversized screen caps cleanly");
+        check(bigCrop[0] <= 1920 && bigCrop[1] <= 1080 && bigCrop[0] >= 640, "oversized screen caps cleanly at up to 1920x1080");
         int[] fitted = StreamingController.pipRectMatchingAspect(368, 108, 544, 300, 1.68f);
         check(fitted[0] >= 0 && fitted[1] >= 0 && fitted[0] + fitted[2] <= 1280 && fitted[1] + fitted[3] <= 480,
                 "pipRectMatchingAspect bounds");
@@ -712,7 +917,7 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("5.0".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 51, "AppConfig v5.0/v5.0");
+        check("6.2".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 62, "AppConfig v6.2/fw v5.0");
         String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);
         check(pingUrl.equals("https://example.com/ping?id=11111111-2222-3333-4444-555555555555&v=4.6&c=47"),
                 "UsageStats ping url: " + pingUrl);

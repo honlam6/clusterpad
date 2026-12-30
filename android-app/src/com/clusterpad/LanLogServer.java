@@ -33,6 +33,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -56,6 +58,11 @@ public final class LanLogServer {
 
     private volatile ServerSocket server;
     private volatile boolean running = false;
+    private final ExecutorService workers = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "clusterpad-lan-req");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile int listenPort = DEFAULT_PORT;
     private volatile String token = "";
     private volatile Context appCtx;
@@ -184,10 +191,12 @@ public final class LanLogServer {
             ServerSocket ss = server;
             if (ss == null || ss.isClosed()) break;
             try {
-                Socket s = ss.accept();
-                Thread worker = new Thread(() -> handleClient(s), "clusterpad-lan-req");
-                worker.setDaemon(true);
-                worker.start();
+                final Socket s = ss.accept();
+                try {
+                    workers.execute(() -> handleClient(s));
+                } catch (Throwable t) {
+                    try { s.close(); } catch (Exception ignored) {}
+                }
             } catch (IOException e) {
                 if (!running) break;
             }
@@ -421,8 +430,12 @@ public final class LanLogServer {
             if ("/api/v5/preset".equals(path) && "POST".equalsIgnoreCase(method)) {
                 byte[] rawBody = contentLen > 0 ? readExact(in, contentLen) : new byte[0];
                 JSONObject req = new JSONObject(new String(rawBody, StandardCharsets.UTF_8));
-                if (req.has("preset")) Cpv5Transport.get().setPreset(req.optString("preset"));
-                if (req.has("display")) Cpv5Transport.get().setDisplayEnabled(req.optBoolean("display", true));
+                if (req.has("preset") || req.has("style")) {
+                    String sid = req.optString("preset", req.optString("style", ""));
+                    if (!ClusterStyleRegistry.exists(sid)) return;
+                    ClusterStateStore.get().setActiveStyle(appCtx, sid);
+                }
+                if (req.has("display")) ClusterStateStore.get().setDisplayEnabled(appCtx, req.optBoolean("display", true));
                 if (req.optBoolean("cycleInfo", false)) Cpv5Transport.get().cycleInfoCardPage();
                 sendJson(out, "200 OK", "{\"ok\":true,\"layout\":" + Cpv5Transport.get().getLayout().toJson() + "}");
                 return;
@@ -448,7 +461,7 @@ public final class LanLogServer {
             SharedPreferences sp = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
             ReverseChannel rev = ReverseChannel.get();
             j.put("appVersion", AppConfig.APP_VERSION);
-            j.put("online", rev.isActive());
+            j.put("online", rev.isActive() || (Cpv5Transport.get().isCtrlConnected() && Cpv5Transport.get().isVidConnected()));
             j.put("fw", rev.firmwareVersionLabel());
             j.put("oemTheme", rev.oemThemeLabel());
             j.put("themeMode", sp.getString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO));
@@ -514,6 +527,55 @@ public final class LanLogServer {
             j.put("otaSizeKb", ota != null ? (ota.length() / 1024L) : 0L);
             File upd = UpdateChecker.latestDownloadedApk(ctx);
             j.put("updateApkReady", upd != null && upd.isFile());
+
+            // ---- v6.0 live v5 renderer state (single source of truth) ----
+            Cpv5Transport v5 = Cpv5Transport.get();
+            ClusterLayoutConfig v5Cfg = v5.getLayout();
+            ClusterSceneState sc = v5.getScene();
+            boolean v5Online = v5.isCtrlConnected() && v5.isVidConnected();
+            j.put("v5Online", v5Online);
+            j.put("v5CtrlConnected", v5.isCtrlConnected());
+            j.put("v5VidConnected", v5.isVidConnected());
+            j.put("v5VideoActive", v5.isClusterVideoActive());
+            j.put("v5State", v5.getConnState().name());
+            j.put("v5StateLabel", v5.connStateLabel());
+            j.put("v5Status", v5.statusSummary());
+            j.put("v5DisplayOn", v5.isDisplayEnabled());
+            j.put("v5Fps", sc.liveFps);
+            j.put("v5Preset", v5Cfg.getPresetId());
+            j.put("v5StyleId", v5Cfg.getPresetId());
+            j.put("v5DecodedFrames", v5.getClusterDecodedFrames());
+            j.put("v5ErrFrames", v5.getClusterErrFrames());
+            j.put("v5NativeJpeg", v5.isNativeJpegActive());
+            j.put("v5JpegChroma", v5.getJpegChromaMode() == 1 ? "4:4:4" : "4:2:2");
+            j.put("v5Layout", new JSONObject(v5Cfg.toJson()));
+            JSONArray styles = new JSONArray();
+            for (ClusterStyle stl : ClusterStyleRegistry.all()) {
+                JSONObject so = new JSONObject();
+                so.put("id", stl.id());
+                so.put("name", stl.displayName());
+                so.put("subtitle", stl.subtitle());
+                so.put("badge", stl.badge());
+                so.put("accentNight", String.format("#%06X", stl.cardAccent(true) & 0xFFFFFF));
+                so.put("accentDay", String.format("#%06X", stl.cardAccent(false) & 0xFFFFFF));
+                styles.put(so);
+            }
+            j.put("v5Styles", styles);
+            j.put("styles", styles);
+            j.put("wpSettings", WallpaperManager.toJson(ctx));
+            j.put("wpSyncDayNight", WallpaperManager.syncDayNight(ctx));
+            j.put("lyricScale", ClusterStateStore.get().lyricScale(ctx));
+            j.put("v5ShowAlbum", ClusterStateStore.get().showAlbum(ctx));
+            j.put("showDate", ClusterStateStore.get().showDate(ctx));
+            j.put("castPipStyle", StreamingController.pipStyle(ctx));
+            j.put("pipHasCustomRegion", StreamingController.hasCustomRegion(ctx));
+            JSONObject stats = new JSONObject();
+            stats.put("enabled", UsageStats.isEnabled(ctx));
+            stats.put("status", UsageStats.statusLabel(ctx));
+            j.put("stats", stats);
+            j.put("liveMetrics", new JSONObject().put("fps", sc.liveFps)
+                    .put("decoded", v5.getClusterDecodedFrames()).put("errors", v5.getClusterErrFrames())
+                    .put("speedKmh", sc.signals.speedKmh).put("socPct", sc.signals.socPct));
         } catch (Throwable ignored) {}
         return j;
     }
@@ -545,19 +607,44 @@ public final class LanLogServer {
             }
             if (j.has("themeMode")) {
                 String m = j.optString("themeMode", ThemeState.THEME_MODE_AUTO);
-                sp.edit().putString(ThemeState.KEY_THEME_MODE, m).apply();
-                Cpv5Transport.get().setThemeMode(m);
-                ThemeState.applyCurrent(sender, ctx);
-                if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) {
-                    ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
-                    List<byte[]> df = new ArrayList<>(3);
-                    df.add(Protocol.setColor(Protocol.ID_DATE, p.date));
-                    df.add(Protocol.setText(Protocol.ID_DATE, ThemeState.todayLabel()));
-                    df.add(Protocol.setVisible(Protocol.ID_DATE, true));
-                    sender.sendAllForce(df);
+                ClusterStateStore.get().setThemeMode(ctx, m);
+                boolean v5On = Cpv5Transport.get().isCtrlConnected() || Cpv5Transport.get().isVidConnected();
+                if (!v5On) {
+                    ThemeState.applyCurrent(sender, ctx);
+                    if (sp.getBoolean(ThemeState.KEY_SYNC_DATE, true)) {
+                        ThemeState.Profile p = ThemeState.forName(ThemeState.effectiveTheme(ctx));
+                        List<byte[]> df = new ArrayList<>(3);
+                        df.add(Protocol.setColor(Protocol.ID_DATE, p.date));
+                        df.add(Protocol.setText(Protocol.ID_DATE, ThemeState.todayLabel()));
+                        df.add(Protocol.setVisible(Protocol.ID_DATE, true));
+                        sender.sendAllForce(df);
+                    }
+                    NavNotificationService.onThemeChanged(ctx);
                 }
-                NavNotificationService.onThemeChanged(ctx);
             }
+            if (j.has("style") || j.has("v5Preset")) {
+                String sid = j.optString("style", j.optString("v5Preset", ""));
+                if (!ClusterStyleRegistry.exists(sid)) return jsonErr("未知仪表风格: " + sid);
+                ClusterStateStore.get().setActiveStyle(ctx, sid);
+            }
+            if (j.has("displayEnabled")) {
+                ClusterStateStore.get().setDisplayEnabled(ctx, j.optBoolean("displayEnabled", true));
+            }
+            if (j.has("wpSettings") || j.has("wpDimNight") || j.has("wpDimDay") || j.has("wpBlur")
+                    || j.has("wpCardOpacity") || j.has("wpSyncDayNight")) {
+                JSONObject wp = j.optJSONObject("wpSettings");
+                if (wp == null) wp = new JSONObject();
+                if (j.has("wpDimNight")) wp.put("dimNight", j.optInt("wpDimNight"));
+                if (j.has("wpDimDay")) wp.put("dimDay", j.optInt("wpDimDay"));
+                if (j.has("wpBlur")) wp.put("blur", j.optInt("wpBlur"));
+                if (j.has("wpCardOpacity")) wp.put("cardOpacity", j.optInt("wpCardOpacity"));
+                if (j.has("wpSyncDayNight")) wp.put("syncDayNight", j.optBoolean("wpSyncDayNight"));
+                WallpaperManager.applyJson(ctx, wp);
+            }
+            if (j.has("lyricScale")) ClusterStateStore.get().setLyricScale(ctx, j.optInt("lyricScale", 100));
+            if (j.has("showAlbum")) ClusterStateStore.get().setShowAlbum(ctx, j.optBoolean("showAlbum", true));
+            if (j.has("showDate")) ClusterStateStore.get().setShowDate(ctx, j.optBoolean("showDate", false));
+            if (j.has("pipStyle")) StreamingController.setPipStyle(ctx, j.optInt("pipStyle", 0));
             if (j.has("syncDate")) {
                 boolean on = j.optBoolean("syncDate", true);
                 sp.edit().putBoolean(ThemeState.KEY_SYNC_DATE, on).apply();
@@ -573,15 +660,10 @@ public final class LanLogServer {
                 }
             }
             if (j.has("btLyrics")) {
-                sp.edit().putBoolean(ThemeState.KEY_BT_LYRICS, j.optBoolean("btLyrics", true)).apply();
-            }
-            if (j.has("showAlbum")) {
-                UiStyle.setShowAlbum(ctx, j.optBoolean("showAlbum", true));
+                ClusterStateStore.get().setBtLyrics(ctx, j.optBoolean("btLyrics", true));
             }
             if (j.has("amapNav")) {
-                boolean on = j.optBoolean("amapNav", true);
-                sp.edit().putBoolean(ThemeState.KEY_AMAP_NAV, on).apply();
-                if (!on) NavController.hideCard(ctx);
+                ClusterStateStore.get().setAmapNav(ctx, j.optBoolean("amapNav", true));
             }
             if (j.has("lyricFont")) {
                 int v = PixelOps.clamp(j.optInt("lyricFont", 32), 18, 44);
@@ -589,8 +671,7 @@ public final class LanLogServer {
                 UiStyle.sendLyricStyleForce(ctx);
             }
             if (j.has("lyricOffsetMs")) {
-                int v = PixelOps.clamp(j.optInt("lyricOffsetMs", 0), -10000, 10000);
-                sp.edit().putInt("lyric_offset_ms", v).apply();
+                ClusterStateStore.get().setLyricOffsetMs(ctx, j.optInt("lyricOffsetMs", 0));
             }
             if (j.has("lyricMode")) {
                 String lm = j.optString("lyricMode", "both");
@@ -674,8 +755,32 @@ public final class LanLogServer {
             } else if ("subpage_jump".equals(act)) {
                 Protocol.fromPrefs(ctx).send(Protocol.subpageJump(j.optInt("pos", 0)));
             } else if ("trip_reset".equals(act)) {
-                TripHistoryStore.archiveCurrent(ctx);
-                Protocol.fromPrefs(ctx).send(Protocol.tripReset());
+                Cpv5Transport v5 = Cpv5Transport.get();
+                if (v5.isCtrlConnected() || v5.isVidConnected()) {
+                    v5.resetAndArchiveTrip(ctx);
+                } else {
+                    TripHistoryStore.archiveCurrent(ctx);
+                    Protocol.fromPrefs(ctx).send(Protocol.tripReset());
+                }
+            } else if ("cycle_subpage".equals(act)) {
+                Cpv5Transport.get().cycleInfoCardPage();
+            } else if ("display_toggle".equals(act)) {
+                boolean next = !Cpv5Transport.get().isDisplayEnabled();
+                ClusterStateStore.get().setDisplayEnabled(ctx, next);
+            } else if ("display_on".equals(act)) {
+                ClusterStateStore.get().setDisplayEnabled(ctx, true);
+            } else if ("display_off".equals(act)) {
+                ClusterStateStore.get().setDisplayEnabled(ctx, false);
+            } else if ("reset_wp_all".equals(act)) {
+                WallpaperManager.resetAll(ctx);
+            } else if ("reset_car_default".equals(act)) {
+                WallpaperManager.resetCarModelDefault(ctx);
+            } else if ("stats_test".equals(act)) {
+                UsageStats.reportNow(ctx);
+            } else if ("set_jpeg_chroma".equals(act)) {
+                Cpv5Transport.get().setJpegChromaMode("444".equals(j.optString("mode", "422")) ? 1 : 0);
+            } else if ("set_jpeg_native".equals(act)) {
+                Cpv5Transport.get().setJpegNativeEnabled(j.optBoolean("on", true));
             } else if ("vhal_probe".equals(act)) {
                 String rep = VhalProbe.runReadOnlyProbe(ctx);
                 JSONObject ok = new JSONObject();
@@ -684,15 +789,9 @@ public final class LanLogServer {
                 ok.put("state", buildStateJson(ctx));
                 return ok.toString();
             } else if ("reset_wp_day".equals(act)) {
-                deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day.png"));
-                deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "day_src"));
-                AssetOptions.markDirty(ctx);
-                LiveWallpaperPusher.pushCurrentThemeAsync(ctx, false);
+                WallpaperManager.deleteSlot(ctx, "day");
             } else if ("reset_wp_night".equals(act)) {
-                deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "night.png"));
-                deleteQuiet(new File(new File(ctx.getFilesDir(), "wallpapers"), "night_src"));
-                AssetOptions.markDirty(ctx);
-                LiveWallpaperPusher.pushCurrentThemeAsync(ctx, false);
+                WallpaperManager.deleteSlot(ctx, "night");
             } else if ("reset_icon_eco".equals(act)) {
                 deleteQuiet(new File(new File(ctx.getFilesDir(), "icons"), "eco.png"));
                 AssetOptions.markDirty(ctx);
@@ -721,8 +820,6 @@ public final class LanLogServer {
         File tmp = null;
         Bitmap src = null, rendered = null;
         try {
-            File wd = new File(ctx.getFilesDir(), "wallpapers");
-            if (!wd.exists()) wd.mkdirs();
             tmp = File.createTempFile("lan_wp_" + slot + "_", ".tmp", ctx.getCacheDir());
             writeFileBytes(tmp, raw);
             if (ImagePipeline.detectFormat(tmp) == null) {
@@ -737,20 +834,13 @@ public final class LanLogServer {
             if (rendered.getWidth() != ImagePipeline.WALLPAPER_W || rendered.getHeight() != ImagePipeline.WALLPAPER_H) {
                 return jsonErr("裁剪输出尺寸异常");
             }
-            byte[] png = ImagePipeline.encodeRgbaPng(rendered);
-            ImagePipeline.atomicWrite(new File(wd, slot + ".png"), png);
-            ImagePipeline.atomicWrite(new File(wd, slot + "_src"), raw);
-            ImagePipeline.saveCropSpec(ctx, slot, spec);
-            AssetOptions.setWpSource(ctx, AssetOptions.SRC_CUSTOM);
-            AssetOptions.markDirty(ctx);
+            WallpaperManager.saveRendered(ctx, slot, rendered, raw, spec, "upload");
             AppLog.log(ctx, "LAN", "手机控台更新" + ("day".equals(slot) ? "白天" : "夜间")
-                    + "壁纸 (1280x480 RGBA PNG, " + (png.length / 1024) + " KB，触发实时热推预览并提醒刷写固定)");
-            LiveWallpaperPusher.pushCurrentThemeAsync(ctx, true);
+                    + "壁纸 (1280x480 RGBA PNG) · v5.0 实时生效");
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
-            ok.put("msg", ("day".equals(slot) ? "白天" : "夜间")
-                    + "壁纸已保存并触发实时热推预览（仅内存生效，满意后请到车机「③ 刷写」固定！）");
+            ok.put("msg", ("day".equals(slot) ? "白天" : "夜间") + "壁纸已保存并实时生效 ✓（无需刷写）");
             ok.put("state", buildStateJson(ctx));
             return ok.toString();
         } catch (Throwable t) {
@@ -799,12 +889,10 @@ public final class LanLogServer {
     private static String handleNomCarUpload(Context ctx, byte[] raw) {
         File tmp = null;
         try {
-            File base = new File(ctx.getFilesDir(), "base_update.bin");
-            if (!base.isFile()) return jsonErr("车机底包未就绪，请先打开 ClusterPad 主界面等待初始化");
             tmp = File.createTempFile("lan_nomcar_", ".zip", ctx.getCacheDir());
             writeFileBytes(tmp, raw);
             File dst = new File(ctx.getFilesDir(), "nomcar");
-            CarModelImporter.Result r = CarModelImporter.importFrom(base, tmp, dst,
+            CarModelImporter.Result r = CarModelImporter.importFrom(tmp, dst,
                     msg -> AppLog.log(ctx, "LAN", msg));
             if (!r.ok) return jsonErr("车模校验未通过: " + r.message);
             AssetOptions.setCarSource(ctx, AssetOptions.SRC_CUSTOM);
@@ -812,7 +900,7 @@ public final class LanLogServer {
             MainActivity.notifyExternalConfigChanged();
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
-            ok.put("msg", "30/30 车模图层已导入 ✓ 需在车机「③ 刷写仪表」重新打包刷写后生效");
+            ok.put("msg", "30/30 车模图层已导入并实时生效 ✓");
             ok.put("state", buildStateJson(ctx));
             return ok.toString();
         } catch (Throwable t) {
@@ -826,6 +914,7 @@ public final class LanLogServer {
         File f = null;
         if ("day".equals(name)) f = new File(new File(ctx.getFilesDir(), "wallpapers"), "day.png");
         else if ("night".equals(name)) f = new File(new File(ctx.getFilesDir(), "wallpapers"), "night.png");
+        else if ("common".equals(name)) f = new File(new File(ctx.getFilesDir(), "wallpapers"), "common.png");
         else if ("eco".equals(name)) f = new File(new File(ctx.getFilesDir(), "icons"), "eco.png");
         else if ("std".equals(name)) f = new File(new File(ctx.getFilesDir(), "icons"), "std.png");
         else if ("spt".equals(name)) f = new File(new File(ctx.getFilesDir(), "icons"), "spt.png");
@@ -947,17 +1036,12 @@ public final class LanLogServer {
 
             String carMsg = "";
             if (nomCount > 0) {
-                File base = new File(ctx.getFilesDir(), "base_update.bin");
-                if (!base.isFile()) {
-                    carMsg = "（车模跳过：底包未就绪）";
-                } else {
-                    CarModelImporter.Result r = CarModelImporter.importFrom(
-                            base, nomTmp, new File(ctx.getFilesDir(), "nomcar"),
-                            msg -> AppLog.log(ctx, "LAN", msg));
-                    if (!r.ok) return jsonErr("套装车模校验失败: " + r.message);
-                    AssetOptions.setCarSource(ctx, AssetOptions.SRC_CUSTOM);
-                    carMsg = " · 车模 30/30 ✓";
-                }
+                CarModelImporter.Result r = CarModelImporter.importFrom(
+                        nomTmp, new File(ctx.getFilesDir(), "nomcar"),
+                        msg -> AppLog.log(ctx, "LAN", msg));
+                if (!r.ok) return jsonErr("套装车模校验失败: " + r.message);
+                AssetOptions.setCarSource(ctx, AssetOptions.SRC_CUSTOM);
+                carMsg = " · 车模 30/30 ✓";
             }
             if (wpImported == 0 && iconImported == 0 && nomCount == 0) {
                 return jsonErr("套装内未找到可识别的壁纸(day/night.png)、图标(eco/std/spt.png)或车模(nomcar/*.png)");
@@ -1192,265 +1276,6 @@ public final class LanLogServer {
 
     // ------------------------------------------------------------ Full Phone Web Studio HTML
     private static String buildMobileHtml(String tok) {
-        return "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-                + "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
-                + "<title>ClusterPad v" + AppConfig.APP_VERSION + " 手机控台</title>"
-                + "<style>"
-                + "*{box-sizing:border-box}body{margin:0;background:#070e18;color:#e6f0ff;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:12px 12px 60px;}"
-                + ".top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;}"
-                + "h1{font-size:18px;margin:0;color:#fff}.pill{font-size:12px;padding:4px 10px;border-radius:12px;background:#1d2e46;color:#9fc5f8;}"
-                + ".pill.ok{background:#0f2e22;color:#72eea2;border:1px solid #267050;}"
-                + ".warnbar{background:#3a270c;border:1px solid #b87c24;color:#ffd899;border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.45;margin-bottom:10px;display:none;}"
-                + ".tabs{display:flex;gap:6px;margin-bottom:12px;}"
-                + ".tab{flex:1;padding:10px 6px;border-radius:10px;background:#122033;color:#9db7d6;border:1px solid #233a56;font-size:14px;font-weight:600;cursor:pointer;}"
-                + ".tab.act{background:#2575fc;color:#fff;border-color:#63a8ff;}"
-                + ".card{background:#0e1928;border:1px solid #1e324c;border-radius:14px;padding:12px;margin-bottom:10px;}"
-                + ".ct{font-size:14px;font-weight:700;color:#8cc2ff;margin:0 0 8px;}"
-                + ".row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;}"
-                + ".row:last-child{margin-bottom:0}"
-                + "button,a.btn,label.btn{background:#182a42;color:#e6f0ff;border:1px solid #2e4b70;border-radius:10px;padding:9px 12px;"
-                + "font-size:13px;font-weight:600;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}"
-                + "button.pri,a.pri{background:#2575fc;border-color:#63a8ff;color:#fff;}"
-                + "button.on,a.on{background:#174736;border-color:#3ec98c;color:#9ff7cf;}"
-                + "button.dan{background:#3a1b20;border-color:#8a3b44;color:#ffb4ae;}"
-                + ".flex1{flex:1}select,input[type=range]{width:100%;}"
-                + "select{background:#081220;color:#e6f0ff;border:1px solid #2c4668;border-radius:9px;padding:9px;font-size:13px;}"
-                + ".slrow{display:grid;grid-template-columns:76px 1fr 48px;gap:8px;align-items:center;margin:6px 0;font-size:12px;color:#b8cde6;}"
-                + ".slval{text-align:right;font-weight:700;color:#fff;}"
-                + ".hint{font-size:12px;color:#829cb8;line-height:1.45;margin-top:4px;}"
-                + ".cropBox{width:100%;aspect-ratio:8/3;background:#04080f;border:1px solid #355884;border-radius:10px;overflow:hidden;touch-action:none;position:relative;}"
-                + "canvas{width:100%;height:100%;display:block;}"
-                + ".icgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}"
-                + ".iccard{background:#091320;border:1px solid #1f334d;border-radius:10px;padding:8px;text-align:center;}"
-                + ".icimg{width:52px;height:52px;object-fit:contain;border-radius:8px;background:#122033;display:block;margin:0 auto 6px;}"
-                + ".chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;}"
-                + ".chip{padding:6px 10px;font-size:12px;border-radius:8px;}"
-                + ".chip.act{background:#2575fc;border-color:#63a8ff;}"
-                + "pre{background:#040911;border:1px solid #1d314a;border-radius:12px;padding:10px;font-size:11px;line-height:1.45;overflow:auto;max-height:60vh;white-space:pre-wrap;word-break:break-all;color:#cfe2fa;}"
-                + ".pane{display:none}.pane.act{display:block}"
-                + "#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#2575fc;color:#fff;padding:9px 18px;border-radius:20px;font-size:13px;display:none;z-index:99;box-shadow:0 4px 16px rgba(0,0,0,.55);max-width:92vw;text-align:center;}"
-                + "</style></head><body>"
-                + "<div class='top'><h1>ClusterPad v" + AppConfig.APP_VERSION + "</h1><span id='pill' class='pill'>连接中…</span></div>"
-                + "<div class='tabs'>"
-                + "<button class='tab act' onclick='showTab(0,this)'>⚡ 仪表遥控</button>"
-                + "<button class='tab' onclick='showTab(1,this)'>🎨 壁纸与车模</button>"
-                + "<button class='tab' onclick='showTab(2,this)'>📋 日志/OTA</button>"
-                + "</div>"
-
-                // ---------------- TAB 0: v5.0 REMOTE CONTROL ----------------
-                + "<div id='p0' class='pane act'>"
-                + "<div class='card'><div class='ct'>实时仪表画面（1280×480 · 免刷写秒同步）</div>"
-                + "<div style='width:100%;aspect-ratio:8/3;background:#04080f;border:1px solid #243b57;border-radius:10px;overflow:hidden;margin-bottom:8px'>"
-                + "<img id='v5Prev' src='/api/v5/preview.jpg?t=" + tok + "' style='width:100%;height:100%;object-fit:contain;display:block' alt='ClusterPad v5.0 预览'>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<button id='v5_starlight' class='flex1' onclick=\"v5Cmd({preset:'starlight'})\">星际视界</button>"
-                + "<button id='v5_dual_arc' class='flex1' onclick=\"v5Cmd({preset:'dual_arc'})\">泰坎双环</button>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<button id='v5_aurora_wing' class='flex1' onclick=\"v5Cmd({preset:'aurora_wing'})\">极光翼境</button>"
-                + "<button id='v5_vinyl_stage' class='flex1' onclick=\"v5Cmd({preset:'vinyl_stage'})\">黑胶剧场</button>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<button id='th_auto' class='flex1' onclick=\"cfg({themeMode:'auto'})\">跟随车机</button>"
-                + "<button id='th_day' class='flex1' onclick=\"cfg({themeMode:'day'})\">白天</button>"
-                + "<button id='th_night' class='flex1' onclick=\"cfg({themeMode:'night'})\">夜间</button>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<button class='flex1' onclick=\"v5Cmd({cycleInfo:true})\">🔁 切换右侧副卡</button>"
-                + "<button id='btnV5Disp' class='flex1' onclick='toggleV5Disp()'>🔄 切换原厂/v5</button>"
-                + "</div>"
-                + "<div id='oemInfo' class='hint'>仪表状态读取中…</div></div>"
-
-                + "<div class='card'><div class='ct'>车机高清投屏到仪表（1280×720 原生画质）</div>"
-                + "<div class='row'><select id='appSel' onchange='pickApp()'><option value=''>当前车机屏幕（不自动跳转）</option></select></div>"
-                + "<div class='row'>"
-                + "<button id='btnCast' class='pri flex1' onclick='toggleCast()'>开启投屏</button>"
-                + "<button id='btnPip' class='flex1' onclick='toggleFlag(\"pipMode\")'>模式：画中画</button>"
-                + "<button id='btnScale' class='flex1' onclick='toggleScale()'>比例：居中裁满</button>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<button class='flex1' onclick=\"cfg({regionPreset:'full'})\">整屏</button>"
-                + "<button class='flex1' onclick=\"cfg({regionPreset:'left67'})\">左侧地图</button>"
-                + "<button class='flex1' onclick=\"cfg({regionPreset:'right33'})\">右侧卡片</button>"
-                + "</div>"
-                + "<div class='slrow'><span>目标帧率</span><input id='slFps' type='range' min='10' max='30' onchange=\"cfg({fps:+this.value})\" oninput=\"document.getElementById('vFps').textContent=this.value+'fps'\"><span id='vFps' class='slval'>20fps</span></div>"
-                + "<div id='castInfo' class='hint'>未运行</div></div>"
-
-                + "<div class='card'><div class='ct'>导航与歌词同步</div>"
-                + "<div class='row'>"
-                + "<button id='btnNav' class='flex1' onclick='toggleFlag(\"amapNav\")'>导航卡片</button>"
-                + "<button id='btnLyr' class='flex1' onclick='toggleFlag(\"btLyrics\")'>同步歌词</button>"
-                + "<button id='btnAlb' class='flex1' onclick='toggleFlag(\"showAlbum\")'>高清封面</button>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<button class='flex1' onclick='stepOff(-500)'>歌词 -0.5s</button>"
-                + "<span id='vOff' style='min-width:60px;text-align:center;font-weight:700'>0.0s</span>"
-                + "<button class='flex1' onclick='stepOff(500)'>歌词 +0.5s</button>"
-                + "</div>"
-                + "<div id='songInfo' class='hint'>当前歌曲：无</div></div>"
-
-                + "<div id='vehCard' class='card'><div class='ct'>当前车型与安全提示</div>"
-                + "<div id='vehInfo' class='hint'>读取中…</div>"
-                + "<div class='hint'>仅限个人学习研究，行车切勿操作；异常黑屏可用 FAT32 U 盘 + 官方回滚包恢复。</div></div>"
-                + "</div>"
-
-                // ---------------- TAB 1: WALLPAPER CROPPER & CAR MODEL (ZERO REFLASH!) ----------------
-                + "<div id='p1' class='pane'>"
-                + "<div class='card'><div class='ct'>1. 仪表壁纸裁切上传（1280×480 · 免重刷秒生效）</div>"
-                + "<div class='row'>"
-                + "<button id='slotDay' class='pri flex1' onclick=\"setWpSlot('day')\">白天壁纸</button>"
-                + "<button id='slotNight' class='flex1' onclick=\"setWpSlot('night')\">夜间壁纸</button>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<label class='btn flex1'>📷 从手机相册选图<input id='wpFile' type='file' accept='image/png,image/jpeg,image/webp,image/gif,image/bmp' style='display:none' onchange='onWpFile(this)'></label>"
-                + "<button class='pri flex1' onclick='uploadWp()'>✂️ 裁切并立即生效</button>"
-                + "</div>"
-                + "<div class='cropBox'><canvas id='cropCv' width='640' height='240'></canvas></div>"
-                + "<div class='slrow'><span>缩放比例</span><input id='cropZoom' type='range' min='100' max='400' value='100' oninput='setCropZoom(this.value/100)'><span id='vZoom' class='slval'>1.00×</span></div>"
-                + "<div class='row'>"
-                + "<button class='flex1' onclick='resetCrop()'>自动居中</button>"
-                + "<button class='dan flex1' onclick=\"act(wpSlot==='day'?'reset_wp_day':'reset_wp_night')\">恢复内置暗幕</button>"
-                + "</div>"
-                + "<div class='hint'>v5.0 上传后毫秒级直接生效，自动叠加高对比度护眼遮罩，无需重刷仪表固件。</div></div>"
-
-                + "<div class='card'><div class='ct'>2. 30 层车模 & 主题套装 (.zip · 免重刷秒生效)</div>"
-                + "<div class='row'>"
-                + "<label class='btn flex1'>🚗 上传 30 层车模 (.zip)<input type='file' accept='.zip,application/zip' style='display:none' onchange='uploadNomCar(this)'></label>"
-                + "</div>"
-                + "<div class='row'>"
-                + "<a class='btn pri flex1' href='/api/pack/export?t=" + tok + "'>📦 打包下载当前套装 (.zip)</a>"
-                + "<label class='btn on flex1'>📥 导入主题套装 (.zip)<input type='file' accept='.zip,application/zip' style='display:none' onchange='importPack(this)'></label>"
-                + "</div>"
-                + "<div class='row'><button class='flex1' onclick='toggleSpec()'>📐 展开/收起 30 层车模坐标规范</button></div>"
-                + "<pre id='specBox' style='display:none;max-height:260px'></pre>"
-                + "<div id='packHint' class='hint'>内置黄色悦也 Plus 30 层车模，上传自定义车模包或套装即可实时热切换。</div></div>"
-                + "</div>"
-
-                // ---------------- TAB 2: DIAGNOSTICS & OTA EXTRACT ----------------
-                + "<div id='p2' class='pane'>"
-                + "<div class='card'><div class='ct'>提取 OTA 仪表盘包 & 车型指纹发给作者</div>"
-                + "<div class='row'>"
-                + "<button class='pri flex1' onclick='scanOta(true)'>📦 扫描并提取 OTA 包</button>"
-                + "<button class='flex1' onclick='scanOta(false)'>🪪 仅导出车型指纹</button>"
-                + "</div>"
-                + "<div class='row' style='font-size:12px'><label style='display:flex;align-items:center;gap:6px'><input id='cbRedact' type='checkbox'> 脱敏导出（隐藏 VIN / MAC / 序列号，发公开群/Issue 建议勾选）</label></div>"
-                + "<div class='row'><a id='btnDlOta' class='btn on flex1' href='/api/ota/download?t=" + tok + "' style='display:none'>⬇️ 下载最新 OTA 提取包到手机</a></div>"
-                + "<div class='row'><a id='btnDlApk' class='btn pri flex1' href='/api/update/apk?t=" + tok + "' style='display:none'>⬇️ 下载车机缓存的新版 APK</a></div>"
-                + "<div id='otaHint' class='hint'>默认不脱敏；下载后可通过网盘 / 群 / 邮箱发给作者用于新车型适配。</div></div>"
-
-                + "<div class='row'>"
-                + "<button class='pri' onclick='copyAll()'>📋 一键复制日志</button>"
-                + "<a class='btn' href='/download?t=" + tok + "'>⬇️ 下载 .txt</a>"
-                + "<button onclick='loadLogs()'>🔄 刷新</button>"
-                + "<button id='btnAuto' onclick='toggleAuto()'>⚡ 自动刷新: 关</button>"
-                + "<button class='dan' onclick='clearLogs()'>🗑 清空</button>"
-                + "</div>"
-                + "<div class='chips'>"
-                + "<button class='chip act' onclick=\"setTag(this,'')\">全部</button>"
-                + "<button class='chip' onclick=\"setTag(this,'CPV5')\">v5引擎</button>"
-                + "<button class='chip' onclick=\"setTag(this,'NAV')\">导航</button>"
-                + "<button class='chip' onclick=\"setTag(this,'MEDIA')\">歌词封面</button>"
-                + "<button class='chip' onclick=\"setTag(this,'MIRROR')\">投屏</button>"
-                + "<button class='chip' onclick=\"setTag(this,'LAN')\">手机控台</button>"
-                + "<button class='chip' onclick=\"setTag(this,'OTA')\">OTA提取</button>"
-                + "<button class='chip' onclick=\"setTag(this,'UPDATE')\">更新</button>"
-                + "<button class='chip' onclick=\"setTag(this,'UPGRADE')\">刷写</button>"
-                + "</div>"
-                + "<pre id='log'>正在加载诊断日志…</pre>"
-                + "</div>"
-
-                + "<div id='toast'></div>"
-                + "<script>"
-                + "const TOK='" + tok + "'; let ST={}; let curTag=''; let autoTimer=null; let lastText=''; let specLoaded=false; let curTab=0;"
-                + "let wpSlot='day', wpFileObj=null, wpImg=null, cCx=0.5, cCy=0.5, cZoom=1.0, dragging=false, lx=0, ly=0;"
-                + "function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(()=>t.style.display='none',3600);}"
-                + "function showTab(i,el){curTab=i;document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('act',idx===i));document.querySelectorAll('.tab').forEach(b=>b.classList.remove('act'));el.classList.add('act');if(i===1)refreshAssets();if(i===2)loadLogs();}"
-                + "async function api(p,body){const r=await fetch(p+(p.includes('?')?'&':'?')+'t='+TOK,body!==undefined?{method:'POST',body:typeof body==='string'?body:JSON.stringify(body)}:{});return r.json();}"
-                + "async function refreshState(){try{ST=await api('/api/state');renderState();}catch(e){}}"
-                + "(function pollPrev(){if(curTab===0){const img=document.getElementById('v5Prev');if(img){const n=new Image();n.onload=()=>{img.src=n.src;setTimeout(pollPrev,250);};n.onerror=()=>setTimeout(pollPrev,800);n.src='/api/v5/preview.jpg?t='+TOK+'&_='+Date.now();return;}}setTimeout(pollPrev,500);})();"
-                + "function setOn(id,on){const e=document.getElementById(id);if(e)e.classList.toggle('on',!!on);}"
-                + "function setPri(id,on){const e=document.getElementById(id);if(e)e.classList.toggle('pri',!!on);}"
-                + "function renderState(){"
-                + "const pl=document.getElementById('pill');pl.textContent=ST.online?('在线 · '+ST.fw):'等待仪表连入';pl.className='pill'+(ST.online?' ok':'');"
-                + "['starlight','dual_arc','aurora_wing','vinyl_stage'].forEach(p=>setPri('v5_'+p,ST.v5Preset===p));"
-                + "['auto','day','night'].forEach(m=>setPri('th_'+m,ST.themeMode===m));"
-                + "const bd=document.getElementById('btnV5Disp');if(bd){bd.textContent=ST.v5DisplayOn?'🔄 切回原厂屏':'🚀 恢复 v5.0 屏';bd.className=(ST.v5DisplayOn?'':'pri ')+'flex1';}"
-                + "setOn('btnNav',ST.amapNav);setOn('btnLyr',ST.btLyrics);setOn('btnAlb',ST.showAlbum);"
-                + "document.getElementById('oemInfo').textContent='当前主题: '+(ST.effectiveTheme==='day'?'白天':'夜间')+' · 状态: '+(ST.v5Online?('v5.0 实时推流 '+ST.v5Fps+'fps'):'等待仪表连接');"
-                + "const bc=document.getElementById('btnCast');bc.textContent=ST.casting?'停止投屏':'开启投屏';bc.className=(ST.casting?'dan':'pri')+' flex1';"
-                + "document.getElementById('btnPip').textContent=ST.pipMode?'模式：画中画':'模式：全屏';"
-                + "document.getElementById('btnScale').textContent=ST.scaleMode==='contain'?'比例：完整不变形':'比例：居中裁满';"
-                + "document.getElementById('slFps').value=ST.fps||20;document.getElementById('vFps').textContent=(ST.fps||20)+'fps';"
-                + "const off=(ST.lyricOffsetMs||0)/1000;document.getElementById('vOff').textContent=(off>0?'+':'')+off.toFixed(1)+'s';"
-                + "document.getElementById('castInfo').textContent='状态: '+ST.castLabel+' · 区域: '+ST.regionLabel+' · 目标: '+ST.targetLabel;"
-                + "document.getElementById('songInfo').textContent='当前歌曲: '+(ST.song?ST.song+(ST.artist?' - '+ST.artist:''):'无');"
-                + "document.getElementById('vehInfo').textContent=(ST.vehicleSummary||'未知');"
-                + "const bo=document.getElementById('btnDlOta');bo.style.display=ST.otaReady?'inline-flex':'none';if(ST.otaReady)bo.textContent='⬇️ 下载 '+ST.otaName+' ('+ST.otaSizeKb+' KB)';"
-                + "document.getElementById('btnDlApk').style.display=ST.updateApkReady?'inline-flex':'none';"
-                + "const sel=document.getElementById('appSel');if(sel.options.length>1)sel.value=ST.targetPkg||'';"
-                + "}"
-                + "async function v5Cmd(obj){const r=await api('/api/v5/preset',obj);if(r.ok){await refreshState();toast('已同步到 v5.0 仪表');}else toast(r.error||'失败');}"
-                + "function toggleV5Disp(){v5Cmd({display:!ST.v5DisplayOn});}"
-                + "async function toggleSpec(){const box=document.getElementById('specBox');if(box.style.display!=='none'){box.style.display='none';return;}box.style.display='block';if(specLoaded)return;box.textContent='加载中…';try{const d=await api('/api/assets/spec');let s='=== 30层车模与车灯 (原厂 → 定制 | Δ偏移) ===\\n';d.nomcar.forEach(x=>s+=x.name+' | '+x.size+' | '+x.stock+' → '+x.custom+' | Δ'+x.shift+'\\n');box.textContent=s;specLoaded=true;}catch(e){box.textContent='加载失败';}}"
-                + "async function cfg(obj){const r=await api('/api/config',obj);if(r.ok){ST=r.state;renderState();toast('已同步到车机与仪表');}else toast(r.error||'失败');}"
-                + "async function act(a){const r=await api('/api/action',{action:a});if(r.ok){ST=r.state;renderState();refreshAssets();toast('操作完成');}else toast(r.error||'失败');}"
-                + "function toggleFlag(k){const o={};o[k]=!ST[k];cfg(o);}"
-                + "function toggleCast(){act(ST.casting?'cast_stop':'cast_start');}"
-                + "function toggleScale(){cfg({scaleMode:ST.scaleMode==='contain'?'cover':'contain'});}"
-                + "function stepOff(d){cfg({lyricOffsetMs:(ST.lyricOffsetMs||0)+d});}"
-                + "async function loadApps(){try{const r=await api('/api/apps');if(!r.ok)return;const sel=document.getElementById('appSel');"
-                + "sel.innerHTML='<option value=\"\">当前车机屏幕（不自动跳转）</option>';"
-                + "r.apps.forEach(a=>{const o=document.createElement('option');o.value=a.pkg;o.textContent=a.label+' ('+a.pkg+')';sel.appendChild(o);});"
-                + "sel.value=ST.targetPkg||'';}catch(e){}}"
-                + "function pickApp(){const sel=document.getElementById('appSel');const opt=sel.options[sel.selectedIndex];"
-                + "const lbl=sel.value?opt.textContent.replace(/ \\([^)]*\\)$/,'') : '当前车机屏幕';cfg({targetPkg:sel.value,targetLabel:lbl});}"
-                + "async function scanOta(incOta){toast(incOta?'正在扫描车机 OTA 目录，请稍候…':'正在采集车型指纹…');"
-                + "const redact=!!document.getElementById('cbRedact').checked;"
-                + "const r=await api('/api/ota/scan',{includeOta:incOta,redact:redact});"
-                + "if(r.ok){ST=r.state;renderState();document.getElementById('otaHint').textContent=r.msg;toast(r.msg);}else toast(r.error||'扫描失败');}"
-                // ---- Wallpaper Canvas Cropper ----
-                + "function setWpSlot(s){if(wpSlot===s)return;wpSlot=s;wpFileObj=null;document.getElementById('wpFile').value='';setPri('slotDay',s==='day');setPri('slotNight',s==='night');loadExistingWp();}"
-                + "function loadExistingWp(){const img=new Image();img.onload=()=>{wpImg=img;cCx=0.5;cCy=0.5;cZoom=1;document.getElementById('cropZoom').value=100;document.getElementById('vZoom').textContent='1.00×';drawCrop();};"
-                + "img.onerror=()=>{wpImg=null;drawCrop();};img.src='/api/asset?name='+wpSlot+'&t='+TOK+'&_='+Date.now();}"
-                + "function onWpFile(inp){const f=inp.files&&inp.files[0];if(!f)return;wpFileObj=f;const img=new Image();img.onload=()=>{wpImg=img;cCx=0.5;cCy=0.5;cZoom=1;document.getElementById('cropZoom').value=100;document.getElementById('vZoom').textContent='1.00×';drawCrop();};img.onerror=()=>{wpFileObj=null;toast('图片无法解码（若为 iPhone HEIC 请截图或转成 JPG/PNG）');};img.src=URL.createObjectURL(f);}"
-                + "function setCropZoom(z){cZoom=Math.max(1,Math.min(4,z));document.getElementById('vZoom').textContent=cZoom.toFixed(2)+'×';clampCrop();drawCrop();}"
-                + "function resetCrop(){cCx=0.5;cCy=0.5;setCropZoom(1);document.getElementById('cropZoom').value=100;}"
-                + "function clampCrop(){if(!wpImg)return;const cw=640,ch=240,sw=wpImg.width,sh=wpImg.height,sc=Math.max(cw/sw,ch/sh)*cZoom;"
-                + "const hw=cw/(2*sc*sw),hh=ch/(2*sc*sh);cCx=hw>=0.5?0.5:Math.max(hw,Math.min(1-hw,cCx));cCy=hh>=0.5?0.5:Math.max(hh,Math.min(1-hh,cCy));}"
-                + "function drawCrop(){const cv=document.getElementById('cropCv'),ctx=cv.getContext('2d');ctx.fillStyle='#050a12';ctx.fillRect(0,0,640,240);"
-                + "if(!wpImg){ctx.fillStyle='#6c88ab';ctx.font='16px sans-serif';ctx.textAlign='center';ctx.fillText('点击上方「从手机相册选图」开始 1280×480 裁切',320,124);return;}"
-                + "clampCrop();const sw=wpImg.width,sh=wpImg.height,sc=Math.max(640/sw,240/sh)*cZoom,iw=sw*sc,ih=sh*sc;"
-                + "ctx.drawImage(wpImg,320-cCx*iw,120-cCy*ih,iw,ih);"
-                + "ctx.strokeStyle='rgba(255,255,255,0.28)';ctx.lineWidth=1;for(let i=1;i<=2;i++){ctx.beginPath();ctx.moveTo(640*i/3,0);ctx.lineTo(640*i/3,240);ctx.moveTo(0,240*i/3);ctx.lineTo(640,240*i/3);ctx.stroke();}}"
-                + "const cvEl=document.getElementById('cropCv');"
-                + "function pt(e){const t=e.touches?e.touches[0]:e;return [t.clientX,t.clientY];}"
-                + "cvEl.addEventListener('pointerdown',e=>{if(!wpImg)return;dragging=true;[lx,ly]=pt(e);cvEl.setPointerCapture(e.pointerId);});"
-                + "cvEl.addEventListener('pointermove',e=>{if(!dragging||!wpImg)return;const [x,y]=pt(e);const dx=(x-lx)*(640/cvEl.clientWidth),dy=(y-ly)*(240/cvEl.clientHeight);lx=x;ly=y;"
-                + "const sc=Math.max(640/wpImg.width,240/wpImg.height)*cZoom;cCx-=dx/(wpImg.width*sc);cCy-=dy/(wpImg.height*sc);clampCrop();drawCrop();});"
-                + "cvEl.addEventListener('pointerup',()=>dragging=false);cvEl.addEventListener('pointercancel',()=>dragging=false);"
-                + "async function uploadWp(){if(!wpFileObj){toast('请先从手机相册选择一张图片');return;}toast('正在上传并生成 1280×480 RGBA PNG…');"
-                + "const r=await fetch('/api/upload/wallpaper?slot='+wpSlot+'&cx='+cCx.toFixed(4)+'&cy='+cCy.toFixed(4)+'&zoom='+cZoom.toFixed(3)+'&t='+TOK,{method:'POST',body:wpFileObj});"
-                + "const j=await r.json();if(j.ok){ST=j.state;wpFileObj=null;document.getElementById('wpFile').value='';renderState();loadExistingWp();toast(j.msg);}else toast(j.error||'上传失败');}"
-                + "async function uploadIcon(slot,inp){const f=inp.files&&inp.files[0];if(!f)return;toast('正在规范化图标…');"
-                + "const r=await fetch('/api/upload/icon?slot='+slot+'&t='+TOK,{method:'POST',body:f});const j=await r.json();"
-                + "if(j.ok){ST=j.state;renderState();refreshAssets();toast(j.msg);}else toast(j.error||'失败');inp.value='';}"
-                + "async function uploadNomCar(inp){const f=inp.files&&inp.files[0];if(!f)return;toast('正在校验 30 层车模…');"
-                + "const r=await fetch('/api/upload/nomcar?t='+TOK,{method:'POST',body:f});const j=await r.json();"
-                + "if(j.ok){ST=j.state;renderState();toast(j.msg);}else toast(j.error||'车模校验失败');inp.value='';}"
-                + "async function importPack(inp){const f=inp.files&&inp.files[0];if(!f)return;toast('正在校验并导入主题套装…');"
-                + "const r=await fetch('/api/pack/import?t='+TOK,{method:'POST',body:f});const j=await r.json();"
-                + "if(j.ok){ST=j.state;renderState();refreshAssets();toast(j.msg);}else toast(j.error||'导入失败');inp.value='';}"
-                + "function refreshAssets(){if(!wpFileObj)loadExistingWp();}"
-                // ---- Logs ----
-                + "function setTag(el,tag){curTag=tag;document.querySelectorAll('.chip').forEach(b=>b.classList.remove('act'));el.classList.add('act');loadLogs();}"
-                + "async function loadLogs(){try{const r=await fetch('/api/bundle?t='+TOK+(curTag?'&tag='+curTag:''));lastText=await r.text();const pre=document.getElementById('log');pre.textContent=lastText;pre.scrollTop=pre.scrollHeight;}catch(e){toast('连接失败: '+e);}}"
-                + "async function copyAll(){if(!lastText)await loadLogs();try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(lastText);toast('已复制全部诊断日志！');return;}}catch(e){}"
-                + "const ta=document.createElement('textarea');ta.value=lastText;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.select();try{document.execCommand('copy');toast('已复制全部诊断日志！');}catch(e){toast('请点击下载 .txt');}document.body.removeChild(ta);}"
-                + "function toggleAuto(){const b=document.getElementById('btnAuto');if(autoTimer){clearInterval(autoTimer);autoTimer=null;b.classList.remove('on');b.textContent='⚡ 自动刷新: 关';}"
-                + "else{autoTimer=setInterval(loadLogs,3000);b.classList.add('on');b.textContent='⚡ 自动刷新: 开(3s)';loadLogs();}}"
-                + "async function clearLogs(){if(!confirm('确定清空历史日志？'))return;await fetch('/api/clear?t='+TOK,{method:'POST'});toast('已清空');loadLogs();}"
-                + "refreshState().then(loadApps);setInterval(refreshState,4000);"
-                + "</script></body></html>";
+        return MobileConsoleHtml.build(tok);
     }
 }

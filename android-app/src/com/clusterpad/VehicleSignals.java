@@ -168,6 +168,17 @@ public final class VehicleSignals {
         }
     }
 
+    /** Unified semantic color for drive modes: STD accent, ECO regen green, ECO+ emerald, SPORT amber. */
+    public int driveModeColor(ClusterPalette pal) {
+        if (pal == null) pal = ClusterPalette.NIGHT;
+        switch (driveMode) {
+            case 1: return pal.regen;
+            case 2: return 0xFF10B981;
+            case 3: return pal.warn;
+            default: return pal.accent;
+        }
+    }
+
     public List<SafetyAlert> activeAlerts() {
         List<SafetyAlert> list = new ArrayList<>();
         if (hasLamp(LAMP_THERMAL_RUNAWAY)) {
@@ -278,14 +289,29 @@ public final class VehicleSignals {
         int socPct = Math.min(100, (w28 >>> 16) & 0xFF);
 
         int w38 = Cpv5Protocol.rdLe32(p10, 0x38);
-        int driveMode = (w38 >>> 24) & 0xFF;
+        // Drive mode is an ASCII byte on real E260S telemetry (verified in analysis/app.asm):
+        // 'N'(0x4E)=Standard, 'E'(0x45)=ECO, 'e'(0x65)=ECO+, 'S'(0x53)=Sport.
+        // Legacy numeric 0..3 simulation values remain accepted for backward compatibility.
+        int rawMode = (w38 >>> 24) & 0xFF;
+        int driveMode;
+        switch (rawMode) {
+            case 'N': case 0: driveMode = 0; break;
+            case 'E': case 1: driveMode = 1; break;
+            case 'e': case 2: driveMode = 2; break;
+            case 'S': case 3: driveMode = 3; break;
+            default:          driveMode = 0; break;
+        }
 
         int gearByte = p10[0x3C] & 0xFF;
         char gear = (gearByte == 'P' || gearByte == 'R' || gearByte == 'N' || gearByte == 'D')
                 ? (char) gearByte : '-';
 
         int chrgFlag = (Cpv5Protocol.rdLe32(p10, 0x44) >>> 8) & 0xFF;
-        boolean charging = chrgFlag == 3 || (lampMask & LAMP_CHRG_STATUS) != 0L;
+        // Guard against false charging prompts while parked: require the charging status flag
+        // together with a plugged-in cable (LAMP_CHRG_LINE) or negative power (< -0.5 kW).
+        boolean charging = (chrgFlag == 3)
+                || (((lampMask & LAMP_CHRG_STATUS) != 0L)
+                    && (((lampMask & LAMP_CHRG_LINE) != 0L) || powerKw < -0.5f));
 
         int w48 = Cpv5Protocol.rdLe32(p10, 0x48);
         int w4c = Cpv5Protocol.rdLe32(p10, 0x4C);

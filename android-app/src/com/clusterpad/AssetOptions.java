@@ -9,7 +9,7 @@ import android.content.SharedPreferences;
  * the package as dirty (unflashed) and invalidates any previously built zip.
  */
 public final class AssetOptions {
-    public static final String SRC_STOCK = "stock";     // Extract original PNGs from bundled base_stock_update.bin
+    public static final String SRC_STOCK = "stock";     // Stock reference assets (legacy v4 packaging option)
     public static final String SRC_BUILTIN = "builtin"; // Keep assets already inside selected base_update.bin
     public static final String SRC_CUSTOM = "custom";   // Apply user-uploaded assets from app filesDir
 

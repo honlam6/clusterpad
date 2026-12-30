@@ -601,7 +601,7 @@ public class NavController {
             {"靠右", "NavTurn_SlightRight"}, {"右侧行驶", "NavTurn_SlightRight"},
             {"左转", "NavTurn_Left"}, {"向左", "NavTurn_Left"},
             {"右转", "NavTurn_Right"}, {"向右", "NavTurn_Right"},
-            {"环岛", "NavTurn_Straight"},
+            {"环岛", "NavTurn_Roundabout"},
             {"直行", "NavTurn_Straight"}, {"继续前行", "NavTurn_Straight"}, {"继续行驶", "NavTurn_Straight"},
             {"进入", "NavTurn_Straight"}, {"驶入", "NavTurn_Straight"}, {"转入", "NavTurn_Straight"}
     };
@@ -1101,7 +1101,7 @@ public class NavController {
                 {"靠右", "NavTurn_SlightRight"}, {"右侧行驶", "NavTurn_SlightRight"},
                 {"左转", "NavTurn_Left"}, {"向左", "NavTurn_Left"},
                 {"右转", "NavTurn_Right"}, {"向右", "NavTurn_Right"},
-                {"环岛", "NavTurn_Straight"},
+                {"环岛", "NavTurn_Roundabout"},
                 {"直行", "NavTurn_Straight"}, {"继续前行", "NavTurn_Straight"}, {"继续行驶", "NavTurn_Straight"}
         };
         int bestPos = Integer.MAX_VALUE;
@@ -1209,6 +1209,9 @@ public class NavController {
             case 11:
             case 12:
             case 15: return "NavTurn_Arrive";
+            case 13:
+            case 14:
+            case 16: return "NavTurn_Roundabout";
             case 21:
             case 22:
             case 24: return "NavTurn_Uturn";

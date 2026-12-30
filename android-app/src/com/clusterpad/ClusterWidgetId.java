@@ -8,12 +8,12 @@ public enum ClusterWidgetId {
     TELLTALE_BAR("telltale_bar", "全警示灯与转向灯带", 300, 32),
     STATUS_BAR("status_bar", "时间 / 状态栏", 140, 30),
     SPEED_CLUSTER("speed_cluster", "主车速表", 180, 110),
-    GEAR_STRIP("gear_strip", "挡位与驾驶模式", 180, 34),
-    POWER_GAUGE("power_gauge", "实时功率 / 动能回收", 180, 72),
-    BATTERY_RANGE("battery_range", "电量 / 续航 / 充电", 180, 84),
+    GEAR_STRIP("gear_strip", "挡位与驾驶模式", 140, 34),
+    POWER_GAUGE("power_gauge", "实时功率 / 动能回收", 72, 56),
+    BATTERY_RANGE("battery_range", "电量 / 续航 / 充电", 120, 48),
     CAR_STAGE("car_stage", "车模舞台 (门灯联动)", 220, 110),
-    NAV_CARD("nav_card", "导航引导卡片", 280, 84),
-    TRAFFIC_LIMIT("traffic_limit", "红绿灯与限速牌", 160, 34),
+    NAV_CARD("nav_card", "导航引导卡片", 280, 60),
+    TRAFFIC_LIMIT("traffic_limit", "红绿灯与限速牌", 110, 34),
     MEDIA_LYRIC("media_lyric", "歌词与专辑封面", 220, 72),
     TRIP_TPMS_CARD("trip_tpms_card", "行程电耗 / 胎压卡", 220, 96);
 

@@ -194,6 +194,35 @@ public final class TripHistoryStore {
         return null;
     }
 
+    /** Updates the in-memory latest snapshot from v5 telemetry (Cpv5Transport). */
+    public static void onV5Snapshot(VehicleSignals sig, TripComputer.Snapshot snap, long nowMs) {
+        if (sig == null || snap == null) return;
+        TripSnapshot ts = new TripSnapshot(
+                Math.round(snap.tripKm * 10f),
+                (int) Math.max(0, Math.min(Integer.MAX_VALUE, snap.driveSeconds)),
+                Math.round((snap.netKwh + snap.regenKwh) * 10000f),
+                Math.round(snap.regenKwh * 10000f),
+                Math.round(snap.chargedKwh * 10000f),
+                Math.round(snap.avgKwhPer100Km * 10f),
+                sig.voltageV, sig.currentA, sig.socPct, sig.charging ? 3 : 0,
+                sig.speedKmh, sig.rangeKm,
+                Math.round(snap.peakPowerKw * 1000f), 0, 0, nowMs);
+        latest = ts;
+    }
+
+    /** Archives a v5 TripComputer snapshot into the persistent trip ledger. */
+    public static TripRecord archiveV5Snapshot(Context ctx, TripComputer.Snapshot snap) {
+        if (snap == null || snap.tripKm < 0.1f) return null;
+        TripRecord rec = new TripRecord(System.currentTimeMillis(),
+                Math.round(snap.tripKm * 10f),
+                (int) Math.max(0, Math.min(Integer.MAX_VALUE, snap.driveSeconds)),
+                Math.round(snap.netKwh * 10000f),
+                Math.round(snap.regenKwh * 10000f),
+                Math.round(snap.avgKwhPer100Km * 10f));
+        if (ctx != null) appendRecord(ctx, rec);
+        return rec;
+    }
+
     public static TripRecord archiveCurrent(Context ctx) {
         TripSnapshot cur = latest;
         if (cur == null || cur.tripD10 < 1) return null;

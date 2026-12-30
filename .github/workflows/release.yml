@@ -116,6 +116,7 @@ jobs:
           mkdir -p dist
           cp android-app/ClusterPad.apk "dist/ClusterPad-${TAG}-full.apk"
           [ -f firmware/cluster_ICsystem_v5.zip ] && cp firmware/cluster_ICsystem_v5.zip "dist/firmware-v5-${TAG}.zip"
+          [ -f firmware/cluster_ICsystem_v5.zip ] && cp firmware/cluster_ICsystem_v5.zip "dist/cluster_ICsystem_v5.zip"
           cp firmware/cluster_ICsystem_final.zip "dist/firmware-full-${TAG}.zip"
           cp firmware/cluster_ICsystem_recovery.zip "dist/firmware-recovery-${TAG}.zip"
           cp firmware/cluster_ICsystem_assets.zip "dist/firmware-assets-${TAG}.zip"
@@ -140,3 +141,62 @@ jobs:
           else
             gh release create "$TAG" dist/* --latest --generate-notes --title "$TAG"
           fi
+
+      - name: Upload release assets for Gitee sync (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            dist/ClusterPad-*-full.apk
+            dist/SHA256SUMS.txt
+            dist/cluster_ICsystem_v5.zip
+            dist/udisk_rollback_V1.13.zip
+
+  sync-gitee:
+    needs: verify-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Generate Chinese categorized release notes
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          RANGE="${PREV:+${PREV}..}${TAG}"
+          python3 scripts/gen_release_notes.py "$RANGE" "$TAG" "$PREV" > release_notes.md
+          cat release_notes.md
+
+      - name: Sync code and tag to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then echo "GITEE_TOKEN not configured — skip Gitee sync"; exit 0; fi
+          git push --force "https://oauth2:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" HEAD:refs/heads/main
+          git push --force "https://oauth2:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" "refs/tags/${GITHUB_REF_NAME}"
+
+      - name: Create Gitee release and upload APK + SHA256SUMS
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: honlam6/clusterpad
+          TAG: ${{ github.ref_name }}
+          NOTES_FILE: release_notes.md
+          APK_FILE: dist/ClusterPad-${{ github.ref_name }}-full.apk
+          SUMS_FILE: dist/SHA256SUMS.txt
+          EXTRA_FILES: dist/cluster_ICsystem_v5.zip dist/udisk_rollback_V1.13.zip
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then echo "GITEE_TOKEN not configured — skip Gitee release"; exit 0; fi
+          python3 scripts/gitee_release.py

@@ -20,7 +20,9 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 
 /**
@@ -149,26 +151,74 @@ public final class UpdateChecker {
         return out;
     }
 
-    /** Check latest release via Cloudflare Worker first (works for private repo / bypasses GitHub block),
-     *  then fall back to mirror-wrapped GitHub API URLs and direct api.github.com. */
-    public static CheckResult checkLatest(Context ctx) {
+    /**
+     * Check latest release through a 3-tier domestic-friendly chain:
+     *  1) Gitee Releases API (direct inside China, no proxy needed);
+     *  2) Cloudflare Worker proxy /update/latest;
+     *  3) GitHub API (wrapped by domestic mirrors, then direct).
+     */
+    /** Ordered release-metadata endpoints: Gitee (direct in CN) -> Worker proxy -> GitHub (+mirrors). */
+    public static List<String[]> releaseJsonCandidates(Context ctx) {
         String repo = AppConfig.githubRepo(ctx);
+        String giteeRepo = AppConfig.giteeRepo(ctx);
         List<String> mirrors = AppConfig.mirrorList(ctx);
-        String apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
-        List<String> candidates = new ArrayList<>();
+        List<String[]> candidates = new ArrayList<>();
+        candidates.add(new String[]{ "https://gitee.com/api/v5/repos/" + giteeRepo + "/releases/latest", "Gitee" });
         String worker = AppConfig.updateWorkerUrl(ctx);
         if (worker != null && !worker.isEmpty()) {
-            candidates.add(worker + "/update/latest");
+            candidates.add(new String[]{ worker + "/update/latest", "Cloudflare Worker" });
         }
-        candidates.addAll(buildCandidateUrls(apiUrl, mirrors));
+        String apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
+        for (String u : buildCandidateUrls(apiUrl, mirrors)) {
+            String label = u.startsWith("https://api.github.com/") ? "GitHub API" : "GitHub 镜像";
+            candidates.add(new String[]{ u, label });
+        }
+        return candidates;
+    }
+
+    /** Public HTTP helper for firmware downloads (same UA/timeout conventions as update checks). */
+    public static byte[] httpGetBytes(String url, int connMs, int readMs, int maxBytes, String accept) throws Exception {
+        return httpGet(url, connMs, readMs, maxBytes, accept);
+    }
+
+    /** Pure helper: map every asset name to its download URL from Gitee/Worker/GitHub release JSON. */
+    public static Map<String, String> parseAssetUrls(String json) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (json == null) return out;
+        int assetsIdx = json.indexOf("\"assets\"");
+        if (assetsIdx < 0) return out;
+        int lb = json.indexOf('[', assetsIdx);
+        int rb = json.lastIndexOf(']');
+        if (lb < 0 || rb <= lb) return out;
+        String arr = json.substring(lb + 1, rb);
+        int pos = 0;
+        while (true) {
+            int s = arr.indexOf('{', pos);
+            if (s < 0) break;
+            int e = arr.indexOf('}', s);
+            if (e < 0) break;
+            String obj = arr.substring(s + 1, e);
+            String nm = firstStringField(obj, "name");
+            String dl = firstStringField(obj, "browser_download_url");
+            if (dl.isEmpty()) dl = firstStringField(obj, "download_url");
+            if (!nm.isEmpty() && !dl.isEmpty() && !out.containsKey(nm)) out.put(nm, dl);
+            pos = e + 1;
+        }
+        return out;
+    }
+
+    public static CheckResult checkLatest(Context ctx) {
+        List<String[]> candidates = releaseJsonCandidates(ctx);
 
         String lastErr = "";
         boolean saw404Or401 = false;
-        for (String url : candidates) {
+        for (String[] cand : candidates) {
+            String url = cand[0], label = cand[1];
             try {
-                byte[] data = httpGet(url, 8000, 12000, 1024 * 1024, "application/vnd.github+json");
+                byte[] data = httpGet(url, 8000, 12000, 1024 * 1024, "application/json");
                 String body = new String(data, StandardCharsets.UTF_8);
-                ReleaseInfo info = parseReleaseJson(body, AppConfig.APP_VERSION, url);
+                ReleaseInfo info = parseReleaseJsonPure(body, AppConfig.APP_VERSION, label);
+                if (info == null) info = parseReleaseJson(body, AppConfig.APP_VERSION, label);
                 if (info != null) {
                     AppLog.log(ctx, "UPDATE", "检查更新成功 (" + info.sourceUsed + "): 最新 " + info.tag
                             + " (当前 v" + AppConfig.APP_VERSION + ")");
@@ -183,12 +233,102 @@ public final class UpdateChecker {
         }
         String msg;
         if (saw404Or401) {
-            msg = "无法读取 " + repo + " 的 Release（" + lastErr + "）。如果仓库当前仍是 Private 私有状态，请先转为 Public 公开仓库，或到「⚙ 高级」确认仓库名。";
+            msg = "无法读取 Release（" + lastErr + "）。如果仓库当前仍是 Private 私有状态，请先转为 Public 公开仓库，或到「⚙ 高级」确认仓库名。";
         } else {
             msg = "检查更新失败：" + lastErr + "（请确认车机已联网或更换国内镜像）";
         }
         AppLog.log(ctx, "UPDATE", msg);
         return new CheckResult(false, null, msg);
+    }
+
+    /**
+     * Pure-Java (regex based, host-testable) release JSON parser compatible with Gitee v5 API,
+     * the Cloudflare Worker proxy and GitHub Releases API.
+     */
+    public static ReleaseInfo parseReleaseJsonPure(String json, String currentVer, String sourceUsed) {
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            String tag = firstStringField(json, "tag_name");
+            if (tag.isEmpty()) return null;
+            String ver = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
+            int assetsIdx = json.indexOf("\"assets\"");
+            String head = assetsIdx > 0 ? json.substring(0, assetsIdx) : json;
+            String title = firstStringField(head, "name");
+            if (title.isEmpty()) title = tag;
+            String notes = firstStringField(head, "body");
+            String htmlUrl = firstStringField(head, "html_url");
+            String apkName = "", apkUrl = "", sumsUrl = "";
+            if (assetsIdx >= 0) {
+                int lb = json.indexOf('[', assetsIdx);
+                int rb = json.lastIndexOf(']');
+                if (lb >= 0 && rb > lb) {
+                    String arr = json.substring(lb + 1, rb);
+                    int pos = 0;
+                    while (true) {
+                        int s = arr.indexOf('{', pos);
+                        if (s < 0) break;
+                        int e = arr.indexOf('}', s);
+                        if (e < 0) break;
+                        String obj = arr.substring(s + 1, e);
+                        String nm = firstStringField(obj, "name");
+                        String dl = firstStringField(obj, "browser_download_url");
+                        if (dl.isEmpty()) dl = firstStringField(obj, "download_url");
+                        if (nm.endsWith(".apk") && apkUrl.isEmpty()) {
+                            apkName = nm;
+                            apkUrl = dl;
+                        } else if ("SHA256SUMS.txt".equalsIgnoreCase(nm)) {
+                            sumsUrl = dl;
+                        }
+                        pos = e + 1;
+                    }
+                }
+            }
+            boolean hasUpdate = compareVersions(ver, currentVer) > 0;
+            return new ReleaseInfo(tag, ver, title, notes, htmlUrl, apkName, apkUrl, sumsUrl, hasUpdate, sourceUsed);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String firstStringField(String json, String key) {
+        if (json == null || key == null) return "";
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+                    .matcher(json);
+            if (!m.find()) return "";
+            return unescapeJson(m.group(1));
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String unescapeJson(String s) {
+        if (s == null || s.indexOf('\\') < 0) return s == null ? "" : s;
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch != '\\' || i + 1 >= s.length()) { sb.append(ch); continue; }
+            char n = s.charAt(++i);
+            switch (n) {
+                case 'n': sb.append('\n'); break;
+                case 'r': sb.append('\r'); break;
+                case 't': sb.append('\t'); break;
+                case '"': sb.append('"'); break;
+                case '\\': sb.append('\\'); break;
+                case '/': sb.append('/'); break;
+                case 'u':
+                    if (i + 4 < s.length()) {
+                        try {
+                            sb.append((char) Integer.parseInt(s.substring(i + 1, i + 5), 16));
+                            i += 4;
+                        } catch (Exception ignored) {}
+                    }
+                    break;
+                default: sb.append(n); break;
+            }
+        }
+        return sb.toString();
     }
 
     public static ReleaseInfo parseReleaseJson(String json, String currentVer, String sourceUsed) {

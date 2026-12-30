@@ -274,7 +274,7 @@ public class RegionOverlayService extends Service {
 
         final float[] initialReg = StreamingController.currentRegion(this);
         final int[] pipRect = StreamingController.pipRect(this);
-        final float pipAspect = Math.max(0.5f, pipRect[2] / (float) Math.max(1, pipRect[3]));
+        final float pipAspect = instrumentWindowAspect(pipRect);
 
         final BoxSelectView boxView = new BoxSelectView(this, initialReg, realW, realH, pipAspect);
         root.addView(boxView, new FrameLayout.LayoutParams(-1, -1));
@@ -292,14 +292,14 @@ public class RegionOverlayService extends Service {
         btnLockRef[0] = barBtn("自由框选", 0xFF172840, 0xFFD9EAFF, 0xFF3E6BA3, () -> {
             lockAspect[0] = !lockAspect[0];
             boxView.setLockAspect(lockAspect[0]);
-            btnLockRef[0].setText(lockAspect[0] ? "锁画中画比" : "自由框选");
+            btnLockRef[0].setText(lockAspect[0] ? "锁当前仪表窗比例" : "自由框选");
             btnLockRef[0].setBackground(rr(lockAspect[0] ? 0xFF1D4ED8 : 0xFF172840, 10, 0xFF63A8FF, 1));
         });
 
         final Button[] btnSyncRef = new Button[1];
-        btnSyncRef[0] = barBtn("✓同步比例", 0xFF10372A, 0xFF8EF5BE, 0xFF2B8C68, () -> {
+        btnSyncRef[0] = barBtn("✓自适应比例", 0xFF10372A, 0xFF8EF5BE, 0xFF2B8C68, () -> {
             syncPip[0] = !syncPip[0];
-            btnSyncRef[0].setText(syncPip[0] ? "✓同步比例" : "保持原框");
+            btnSyncRef[0].setText(syncPip[0] ? "✓自适应比例" : "保持原框");
             btnSyncRef[0].setBackground(rr(syncPip[0] ? 0xFF10372A : 0xFF172840, 10,
                     syncPip[0] ? 0xFF2B8C68 : 0xFF3E6BA3, 1));
             btnSyncRef[0].setTextColor(syncPip[0] ? 0xFF8EF5BE : 0xFFD9EAFF);
@@ -348,13 +348,16 @@ public class RegionOverlayService extends Service {
         });
 
         selectLp = new WindowManager.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                realW,
+                realH,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_FULLSCREEN,
                 PixelFormat.TRANSLUCENT);
+        selectLp.x = 0;
+        selectLp.y = 0;
+        selectLp.gravity = Gravity.TOP | Gravity.LEFT;
         if (Build.VERSION.SDK_INT >= 28) {
             selectLp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
@@ -372,17 +375,34 @@ public class RegionOverlayService extends Service {
     private void saveBoxRegion(BoxSelectView boxView, boolean syncPipAspect) {
         float[] r = boxView.getNormalizedRegion();
         StreamingController.setRegion(this, r[0], r[1], r[2], r[3]);
+        // v6.0: never double-crop a user-selected region — use CONTAIN (fit) and adapt the window
+        StreamingController.setScaleMode(this, StreamingController.SCALE_CONTAIN);
         if (syncPipAspect && !StreamingController.isFullRegion(r[0], r[1], r[2], r[3])) {
-            int[] pr = StreamingController.pipRect(this);
             float srcAspect = (r[2] * realW) / Math.max(1f, r[3] * realH);
-            int[] fitted = StreamingController.pipRectMatchingAspect(pr[0], pr[1], pr[2], pr[3], srcAspect);
-            StreamingController.setPipRect(this, fitted[0], fitted[1], fitted[2], fitted[3]);
-            StreamingController.setScaleMode(this, StreamingController.SCALE_COVER);
-            AppLog.log(this, "OVERLAY", "已保存框选区域并同步画中画比例: "
-                    + StreamingController.regionLabel(this) + " -> PiP " + fitted[2] + "x" + fitted[3]);
+            if (StreamingController.pipStyle(this) == 1) {
+                int[] pr = StreamingController.pipRect(this);
+                int[] fitted = StreamingController.pipRectMatchingAspect(pr[0], pr[1], pr[2], pr[3], srcAspect);
+                StreamingController.setPipRect(this, fitted[0], fitted[1], fitted[2], fitted[3]);
+            }
+            AppLog.log(this, "OVERLAY", "已保存框选区域并自适应仪表窗比例: "
+                    + StreamingController.regionLabel(this) + String.format(Locale.US, " (%.2f:1)", srcAspect));
         } else {
             AppLog.log(this, "OVERLAY", "已保存框选区域: " + StreamingController.regionLabel(this));
         }
+    }
+
+    /** Aspect of the actual instrument casting window (adaptive safe zone / free rect / fullscreen). */
+    private float instrumentWindowAspect(int[] pipRect) {
+        int style = StreamingController.pipStyle(this);
+        if (style == 2) return 1280f / 480f;
+        if (style == 1) return Math.max(0.5f, pipRect[2] / (float) Math.max(1, pipRect[3]));
+        try {
+            ClusterLayoutConfig cfg = Cpv5Transport.get().getLayout();
+            ClusterStyle st = ClusterStyleRegistry.get(cfg.getPresetId());
+            float[] safe = st.pipSafeRect(cfg);
+            if (safe != null && safe.length >= 4 && safe[3] > 0) return safe[2] / safe[3];
+        } catch (Throwable ignored) {}
+        return 1280f / 480f;
     }
 
     private void returnToClusterPad(boolean startCastNoLaunch) {
@@ -500,11 +520,11 @@ public class RegionOverlayService extends Service {
                 pendingInit = r.clone();
                 return;
             }
-            getLocationOnScreen(screenLoc);
-            float left = r[0] * physW - screenLoc[0];
-            float top = r[1] * physH - screenLoc[1];
-            float right = (r[0] + r[2]) * physW - screenLoc[0];
-            float bottom = (r[1] + r[3]) * physH - screenLoc[1];
+            // box is kept in physical screen pixel coordinates (rawX/rawY space)
+            float left = r[0] * physW;
+            float top = r[1] * physH;
+            float right = (r[0] + r[2]) * physW;
+            float bottom = (r[1] + r[3]) * physH;
             box.set(left, top, right, bottom);
             clampBox();
             invalidate();
@@ -515,9 +535,8 @@ public class RegionOverlayService extends Service {
             if (getWidth() <= 0 || getHeight() <= 0) {
                 return pendingInit == null ? new float[]{0f, 0f, 1f, 1f} : pendingInit.clone();
             }
-            getLocationOnScreen(screenLoc);
-            float rx = PixelOps.clampf((box.left + screenLoc[0]) / physW, 0f, 0.95f);
-            float ry = PixelOps.clampf((box.top + screenLoc[1]) / physH, 0f, 0.95f);
+            float rx = PixelOps.clampf(box.left / physW, 0f, 0.95f);
+            float ry = PixelOps.clampf(box.top / physH, 0f, 0.95f);
             float rw = PixelOps.clampf(box.width() / physW, 0.05f, 1f - rx);
             float rh = PixelOps.clampf(box.height() / physH, 0.05f, 1f - ry);
             return new float[]{rx, ry, rw, rh};
@@ -537,7 +556,7 @@ public class RegionOverlayService extends Service {
         }
 
         private void clampBox() {
-            float vw = Math.max(1f, getWidth()), vh = Math.max(1f, getHeight());
+            float vw = Math.max(1f, physW), vh = Math.max(1f, physH);
             float minW = Math.max(80f, physW * 0.08f);
             float minH = Math.max(60f, physH * 0.08f);
             float w = PixelOps.clampf(box.width(), minW, vw);
@@ -549,7 +568,7 @@ public class RegionOverlayService extends Service {
 
         private void enforceAspectAroundCenter() {
             float cx = box.centerX(), cy = box.centerY();
-            float vw = Math.max(1f, getWidth()), vh = Math.max(1f, getHeight());
+            float vw = Math.max(1f, physW), vh = Math.max(1f, physH);
             float w = box.width();
             float h = w / targetAspect;
             if (h > vh) { h = vh; w = h * targetAspect; }
@@ -562,15 +581,19 @@ public class RegionOverlayService extends Service {
             super.onDraw(c);
             int vw = getWidth(), vh = getHeight();
             if (vw <= 0 || vh <= 0) return;
+            getLocationOnScreen(screenLoc);
+            c.save();
+            c.translate(-screenLoc[0], -screenLoc[1]);
 
             // 4 dim strips around a 100% transparent live window
-            c.drawRect(0, 0, vw, box.top, maskPaint);
-            c.drawRect(0, box.bottom, vw, vh, maskPaint);
+            c.drawRect(0, 0, physW, box.top, maskPaint);
+            c.drawRect(0, box.bottom, physW, physH, maskPaint);
             c.drawRect(0, box.top, box.left, box.bottom, maskPaint);
-            c.drawRect(box.right, box.top, vw, box.bottom, maskPaint);
+            c.drawRect(box.right, box.top, physW, box.bottom, maskPaint);
 
-            // Border & subtle rule-of-thirds grid
-            c.drawRect(box, borderPaint);
+            // Border (inset by stroke/2 so the inner edge is exactly 1px aligned) + thirds grid
+            float inset = borderPaint.getStrokeWidth() * 0.5f;
+            c.drawRect(box.left + inset, box.top + inset, box.right - inset, box.bottom - inset, borderPaint);
             for (int i = 1; i <= 2; i++) {
                 float gx = box.left + box.width() * i / 3f;
                 float gy = box.top + box.height() * i / 3f;
@@ -596,19 +619,46 @@ public class RegionOverlayService extends Service {
             c.drawLine(box.left, cy - pill, box.left, cy + pill, handlePaint);
             c.drawLine(box.right, cy - pill, box.right, cy + pill, handlePaint);
 
-            // Live coordinate / pixel / aspect pill inside box top
+            // Live physical pixel coords + mapped instrument window size pill inside box top
             float[] r = getNormalizedRegion();
-            int pxW = Math.round(r[2] * physW), pxH = Math.round(r[3] * physH);
-            String txt = String.format(Locale.US, "投屏框  %d×%d  (%.2f:1)  |  拖四角/边缘自由缩放，拖框内移动",
-                    pxW, pxH, pxW / (float) Math.max(1, pxH));
+            int x0 = Math.round(box.left), y0 = Math.round(box.top);
+            int pxW = Math.max(1, Math.round(box.width())), pxH = Math.max(1, Math.round(box.height()));
+            float srcAspect = pxW / (float) Math.max(1, pxH);
+            int[] mapped = mappedInstrumentSize(pxW, pxH);
+            String txt = String.format(Locale.US, "物理 (%d,%d)-(%d,%d)  %d×%d  →  投屏后 %d×%d (%.2f:1)",
+                    x0, y0, Math.round(box.right), Math.round(box.bottom), pxW, pxH,
+                    mapped[0], mapped[1], srcAspect);
             float tw = labelPaint.measureText(txt);
             float padX = 10f * density, padY = 6f * density;
-            float lx = Math.max(8f * density, Math.min(vw - tw - padX * 2 - 8f * density, box.left + 10f * density));
+            float lx = Math.max(8f * density, Math.min(physW - tw - padX * 2 - 8f * density, box.left + 10f * density));
             float ly = box.top + 10f * density;
             if (ly + 28f * density > box.bottom) ly = Math.max(8f * density, box.top - 34f * density);
             RectF badge = new RectF(lx, ly, lx + tw + padX * 2, ly + 22f * density + padY);
             c.drawRoundRect(badge, 8f * density, 8f * density, labelBgPaint);
             c.drawText(txt, lx + padX, ly + 17f * density, labelPaint);
+            c.restore();
+        }
+
+        /** Instrument window size the selected physical box will map to (1:1, zero double crop). */
+        private int[] mappedInstrumentSize(int pxW, int pxH) {
+            int style = StreamingController.pipStyle(getContext());
+            float aspect = pxW / (float) Math.max(1, pxH);
+            if (style == 2) return new int[]{1280, 480};
+            if (style == 1) {
+                int[] pr = StreamingController.pipRect(getContext());
+                return new int[]{pr[2], pr[3]};
+            }
+            try {
+                ClusterLayoutConfig cfg = Cpv5Transport.get().getLayout();
+                ClusterStyle st = ClusterStyleRegistry.get(cfg.getPresetId());
+                float[] safe = st.pipSafeRect(cfg);
+                if (safe != null && safe.length >= 4 && safe[2] > 0 && safe[3] > 0) {
+                    float safeAsp = safe[2] / safe[3];
+                    if (aspect > safeAsp) return new int[]{Math.round(safe[2]), Math.round(safe[2] / aspect)};
+                    return new int[]{Math.round(safe[3] * aspect), Math.round(safe[3])};
+                }
+            } catch (Throwable ignored) {}
+            return new int[]{pxW, pxH};
         }
 
         private int hitTest(float x, float y) {
@@ -635,7 +685,7 @@ public class RegionOverlayService extends Service {
         }
 
         @Override public boolean onTouchEvent(MotionEvent ev) {
-            float x = ev.getX(), y = ev.getY();
+            float x = ev.getRawX(), y = ev.getRawY();
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = x;
@@ -645,7 +695,7 @@ public class RegionOverlayService extends Service {
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     if (dragMode == MODE_NONE) return false;
-                    float vw = Math.max(1f, getWidth()), vh = Math.max(1f, getHeight());
+                    float vw = Math.max(1f, physW), vh = Math.max(1f, physH);
                     float minW = Math.max(80f, physW * 0.08f);
                     float minH = Math.max(60f, physH * 0.08f);
                     float dx = x - downX, dy = y - downY;

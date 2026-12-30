@@ -21,6 +21,8 @@ public class BackupManager {
     private static final String KEY_ORIGIN = "backup_origin";
     public static final String ORIGIN_BUNDLED = "bundled_ref";
     public static final String ORIGIN_USER_ZIP = "user_imported_zip";
+    public static final String ORIGIN_LOCAL_OTADATA = "local_otadata";
+    public static final String ORIGIN_CLOUD_DOWNLOAD = "cloud_rollback";
 
     public static File backupFile(Context ctx) {
         return new File(ctx.getFilesDir(), "factory_stock_backup.zip");
@@ -29,7 +31,10 @@ public class BackupManager {
     public static String originLabel(Context ctx) {
         String o = ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE)
                 .getString(KEY_ORIGIN, ORIGIN_BUNDLED);
-        return ORIGIN_USER_ZIP.equals(o) ? "用户导入官方原厂包" : "内置参考原厂镜像";
+        if (ORIGIN_USER_ZIP.equals(o)) return "用户导入官方原厂包";
+        if (ORIGIN_LOCAL_OTADATA.equals(o)) return "本车 /otadata 原厂包";
+        if (ORIGIN_CLOUD_DOWNLOAD.equals(o)) return "云端校验原厂回滚包";
+        return "参考原厂镜像";
     }
 
     public static boolean hasValidBackup(Context ctx) {
