@@ -45,6 +45,9 @@
   - **修复**：`ClusterStyle` 新增 `carStageOr(layout, fallback)`，7 套风格 `PIP_SAFE` 与 `CAR_STAGE` 精确对齐并绑定实时 `layout`（拖动/缩放橙色车模舞台框实时联动投屏窗口，零遮挡导航卡）；`ClusterRenderEngine` 在 `Minimalist Zen` 右侧投屏时保留左侧 `CAR_STAGE` 可见；`TestPureModules` 增加 7 风格 `pipSafeRect == CAR_STAGE`、零遮挡 `NAV_CARD` 与编辑跟随断言。
 - **实车发现与修复 ③：投屏默认走前台高速录屏（跳过无效后台引擎 4.5s 空等）**：
   - 实车日志证实 E260S LingOS 上高德离屏 Surface 4.5s 无帧、`am start --display` 虚拟副屏不支持；`MainActivity` 与 `StreamingController` 的 `ENGINE_AUTO`（`自动优选(前台高速)`）改为默认直走前台 GPU `MediaProjection`（15~20fps，无 Activity 时直走前台兜底），不再白等 4.5s；后台引擎仍保留为手动可选项。
+- **实车发现与修复 ④：Android 9 自动更新误报「新 APK 签名不一致」**：
+  - **根因**：Android 9 (API 28) AOSP 已知 Bug——`PackageManager.getPackageArchiveInfo(path, GET_SIGNING_CERTIFICATES)` 仅传 `GET_SIGNING_CERTIFICATES` 时不会调用 `collectCertificates()`，导致 `next.signingInfo == null` 永远校验失败。
+  - **修复**：`UpdateChecker.verifyApkSignatureMatches` 改为 `GET_SIGNING_CERTIFICATES | GET_SIGNATURES` 并输出证书哈希诊断日志，临时下载文件改为 `update_download.apk`。
 - **CI / Gitee 同步优化**：`.github/workflows/release.yml` 的 `sync-gitee` 镜像过滤由 `>10M` 收紧至 `>1M` 并排除 `docs/previews`/`releases`/`firmware/udisk_packages`，配置 `http.version=HTTP/1.1` 与 180s 超时；`scripts/gitee_release.py` 上传超时升至 180s，避免跨境推送大二进制卡死。
 
 ### 2.0j v6.2 APK 极致瘦身 + 固件云端按需下载（2026-12-30）

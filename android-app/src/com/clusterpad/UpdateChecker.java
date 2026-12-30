@@ -383,7 +383,7 @@ public final class UpdateChecker {
         File dir = new File(ctx.getFilesDir(), "updates");
         if (!dir.exists()) dir.mkdirs();
         File dst = latestDownloadedApk(ctx);
-        File tmp = new File(dir, "update_download.tmp");
+        File tmp = new File(dir, "update_download.apk");
         Exception lastEx = null;
         for (String u : buildCandidateUrls(info.apkUrl, mirrors)) {
             try {
@@ -426,16 +426,28 @@ public final class UpdateChecker {
     public static boolean verifyApkSignatureMatches(Context ctx, File apk) {
         try {
             PackageManager pm = ctx.getPackageManager();
+            // Android 9 (API 28) AOSP bug: getPackageArchiveInfo() only collects certificates when
+            // GET_SIGNATURES is included alongside GET_SIGNING_CERTIFICATES.
             int flags = Build.VERSION.SDK_INT >= 28
-                    ? PackageManager.GET_SIGNING_CERTIFICATES
+                    ? (PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES)
                     : PackageManager.GET_SIGNATURES;
             PackageInfo cur = pm.getPackageInfo(ctx.getPackageName(), flags);
             PackageInfo next = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
-            if (cur == null || next == null) return false;
-            if (!ctx.getPackageName().equals(next.packageName)) return false;
+            if (cur == null || next == null) {
+                AppLog.log(ctx, "UPDATE", "签名校验失败: cur=" + (cur != null) + " next=" + (next != null));
+                return false;
+            }
+            if (!ctx.getPackageName().equals(next.packageName)) {
+                AppLog.log(ctx, "UPDATE", "包名不匹配: " + next.packageName);
+                return false;
+            }
             String curHash = firstSignerSha256(cur);
             String nextHash = firstSignerSha256(next);
-            return !curHash.isEmpty() && curHash.equals(nextHash);
+            boolean ok = !curHash.isEmpty() && curHash.equals(nextHash);
+            if (!ok) {
+                AppLog.log(ctx, "UPDATE", "签名证书不匹配: cur=" + curHash + " next=" + nextHash);
+            }
+            return ok;
         } catch (Throwable t) {
             AppLog.log(ctx, "UPDATE", "签名校验异常: " + t.getMessage());
             return false;
