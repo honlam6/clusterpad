@@ -189,16 +189,19 @@ jobs:
           TMP_MIRROR="$(mktemp -d)"
           trap 'rm -rf "$TMP_MIRROR"' EXIT
           git archive HEAD | tar -x -C "$TMP_MIRROR"
-          find "$TMP_MIRROR" -type f -size +10M -delete
+          find "$TMP_MIRROR" -type f -size +1M -delete
+          rm -rf "$TMP_MIRROR/docs/previews" "$TMP_MIRROR/releases" "$TMP_MIRROR/firmware/udisk_packages"
+          du -sh "$TMP_MIRROR"
           cd "$TMP_MIRROR"
           git init -q -b main
           git config user.name "honlam6"
           git config user.email "honlam627@gmail.com"
+          git config http.version HTTP/1.1
+          git config http.postBuffer 524288000
           git add -A
           git commit -q -m "ClusterPad ${GITHUB_REF_NAME} release mirror"
           git tag -f "${GITHUB_REF_NAME}"
-          GIT_TERMINAL_PROMPT=0 git push --force "https://honlam6:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" main
-          GIT_TERMINAL_PROMPT=0 git push --force "https://honlam6:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" "${GITHUB_REF_NAME}"
+          GIT_TERMINAL_PROMPT=0 timeout 180 git push --force "https://honlam6:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" main "refs/tags/${GITHUB_REF_NAME}"
 
       - name: Create Gitee release and upload APK + SHA256SUMS
         env:
