@@ -4,7 +4,7 @@ import java.util.Locale;
 
 /** Style 5: Cyber Track — 赛道竞速 (top RPM band, slanted 120px speed, 2x2 TPMS heat matrix). */
 public final class StyleCyberTrack implements ClusterStyle {
-    private static final float[] PIP_SAFE = { 424f, 104f, 436f, 356f };
+    private static final float[] PIP_SAFE = { 424f, 330f, 436f, 130f };
     private final ClusterPaint fill = new ClusterPaint();
     private final ClusterPaint stroke = new ClusterPaint();
     private final ClusterPath path = new ClusterPath();
@@ -236,5 +236,5 @@ public final class StyleCyberTrack implements ClusterStyle {
         }
     }
 
-    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return PIP_SAFE; }
+    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
 }

@@ -384,13 +384,30 @@ public class TestPureModules {
     }
 
     private static void testV6StylesAndOptics() {
-        // Style registry metadata
+        // Style registry metadata + adaptive PiP stage binding
         for (ClusterStyle st : ClusterStyleRegistry.all()) {
             check(st.displayName() != null && !st.displayName().isEmpty(), "style name " + st.id());
-            check(st.defaultLayout().getPresetId().equals(st.id()), "style layout " + st.id());
+            ClusterLayoutConfig def = st.defaultLayout();
+            check(def.getPresetId().equals(st.id()), "style layout " + st.id());
             check(st.palette(true) != null && st.palette(false) != null, "palette " + st.id());
-            float[] safe = st.pipSafeRect(st.defaultLayout());
+            float[] safe = st.pipSafeRect(def);
             check(safe != null && safe.length == 4 && safe[2] > 100 && safe[3] > 100, "pip safe " + st.id());
+            if (!ClusterLayoutConfig.PRESET_MINIMALIST_ZEN.equals(st.id())) {
+                WidgetRect stage = def.get(ClusterWidgetId.CAR_STAGE);
+                check(stage != null && safe[0] == stage.x && safe[1] == stage.y
+                        && safe[2] == stage.w && safe[3] == stage.h,
+                        "pipSafeRect must match CAR_STAGE in " + st.id());
+                WidgetRect nav = def.get(ClusterWidgetId.NAV_CARD);
+                if (nav != null && nav.visible) {
+                    boolean overlap = safe[0] < nav.x + nav.w && safe[0] + safe[2] > nav.x
+                            && safe[1] < nav.y + nav.h && safe[1] + safe[3] > nav.y;
+                    check(!overlap, "pipSafeRect must not overlap NAV_CARD in " + st.id());
+                }
+                def.set(ClusterWidgetId.CAR_STAGE, new WidgetRect(430, 220, 420, 200));
+                float[] moved = st.pipSafeRect(def);
+                check(moved[0] == 430f && moved[1] == 220f && moved[2] == 420f && moved[3] == 200f,
+                        "pipSafeRect must track edited CAR_STAGE in " + st.id());
+            }
         }
         // Typography minimums
         check(ClusterTypography.labelSize(11f, 1f) >= 15f, "min label 15px");

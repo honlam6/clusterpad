@@ -2,7 +2,7 @@ package com.clusterpad;
 
 /** Style 3: Aurora Wing — 极光翼境 (symmetric wings strictly y=54..148, zero overlap). */
 public final class StyleAuroraWing implements ClusterStyle {
-    private static final float[] PIP_SAFE = { 396f, 198f, 488f, 266f };
+    private static final float[] PIP_SAFE = { 396f, 248f, 488f, 216f };
     private final ClusterPaint fill = new ClusterPaint();
     private final ClusterPaint stroke = new ClusterPaint();
 
@@ -74,5 +74,5 @@ public final class StyleAuroraWing implements ClusterStyle {
         }
     }
 
-    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return PIP_SAFE; }
+    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
 }

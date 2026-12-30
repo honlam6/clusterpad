@@ -33,4 +33,15 @@ public interface ClusterStyle {
 
     /** Safe zone {x,y,w,h} used by the adaptive PiP window (fits captured aspect without cropping). */
     float[] pipSafeRect(ClusterLayoutConfig layout);
+
+    /** Returns live CAR_STAGE rect from layout so adaptive PiP stays inside the editable stage box. */
+    static float[] carStageOr(ClusterLayoutConfig layout, float[] fallback) {
+        if (layout != null) {
+            WidgetRect r = layout.get(ClusterWidgetId.CAR_STAGE);
+            if (r != null && r.w >= 120 && r.h >= 80) {
+                return new float[]{ r.x, r.y, r.w, r.h };
+            }
+        }
+        return fallback;
+    }
 }

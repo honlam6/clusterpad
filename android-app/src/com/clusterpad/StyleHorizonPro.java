@@ -2,7 +2,7 @@ package com.clusterpad;
 
 /** Style 1: Horizon Pro — 星际视界 (wide 3D stage + centered hero car, NIO/SU7 inspired). */
 public final class StyleHorizonPro implements ClusterStyle {
-    private static final float[] PIP_SAFE = { 384f, 114f, 512f, 348f };
+    private static final float[] PIP_SAFE = { 392f, 228f, 496f, 234f };
 
     @Override public String id() { return ClusterLayoutConfig.PRESET_HORIZON_PRO; }
     @Override public String displayName() { return "星际视界"; }
@@ -34,5 +34,5 @@ public final class StyleHorizonPro implements ClusterStyle {
         }
     }
 
-    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return PIP_SAFE; }
+    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
 }

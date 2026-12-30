@@ -4,7 +4,7 @@ import java.util.Locale;
 
 /** Style 7: Aero HUD — 战机平显 (vertical ruler tapes, tactical center viewport, amber in SPORT). */
 public final class StyleAeroHud implements ClusterStyle {
-    private static final float[] PIP_SAFE = { 408f, 114f, 464f, 342f };
+    private static final float[] PIP_SAFE = { 408f, 114f, 464f, 218f };
     private final ClusterPaint fill = new ClusterPaint();
     private final ClusterPaint stroke = new ClusterPaint();
     private final ClusterPath path = new ClusterPath();
@@ -172,5 +172,5 @@ public final class StyleAeroHud implements ClusterStyle {
                 ctx.common.t(15f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT));
     }
 
-    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return PIP_SAFE; }
+    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
 }

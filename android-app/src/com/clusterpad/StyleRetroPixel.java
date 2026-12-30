@@ -4,7 +4,7 @@ import java.util.Locale;
 
 /** Style 8: Retro Pixel — 复古电玩 (7-segment vector speed, 20-segment LED bar, synthwave grid). */
 public final class StyleRetroPixel implements ClusterStyle {
-    private static final float[] PIP_SAFE = { 412f, 112f, 456f, 348f };
+    private static final float[] PIP_SAFE = { 412f, 214f, 456f, 246f };
     // bit0=a top, bit1=b upper-right, bit2=c lower-right, bit3=d bottom, bit4=e lower-left, bit5=f upper-left, bit6=g middle
     private static final int[] SEG_MASK = {
             0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
@@ -224,5 +224,5 @@ public final class StyleRetroPixel implements ClusterStyle {
         ctx.common.carStage.draw(ctx, r);
     }
 
-    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return PIP_SAFE; }
+    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
 }

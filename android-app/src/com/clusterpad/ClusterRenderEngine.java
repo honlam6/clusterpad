@@ -81,7 +81,9 @@ public final class ClusterRenderEngine {
         boolean pipActive = st.hasPip();
         drawWidget(style, layout, ClusterWidgetId.TELLTALE_BAR);
         drawWidget(style, layout, ClusterWidgetId.STATUS_BAR);
-        if (!pipActive) drawWidget(style, layout, ClusterWidgetId.CAR_STAGE);
+        if (!pipActive || ClusterLayoutConfig.PRESET_MINIMALIST_ZEN.equals(style.id())) {
+            drawWidget(style, layout, ClusterWidgetId.CAR_STAGE);
+        }
         drawWidget(style, layout, ClusterWidgetId.SPEED_CLUSTER);
         drawWidget(style, layout, ClusterWidgetId.POWER_GAUGE);
         drawWidget(style, layout, ClusterWidgetId.BATTERY_RANGE);

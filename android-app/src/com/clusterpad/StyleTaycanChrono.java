@@ -4,7 +4,7 @@ import java.util.Locale;
 
 /** Style 2: Taycan Chrono — 泰坎双环 (precision 60-tick twin optical dials, Taycan inspired). */
 public final class StyleTaycanChrono implements ClusterStyle {
-    private static final float[] PIP_SAFE = { 396f, 104f, 488f, 264f };
+    private static final float[] PIP_SAFE = { 396f, 208f, 488f, 158f };
     private final ClusterPaint fill = new ClusterPaint();
     private final ClusterPaint stroke = new ClusterPaint();
 
@@ -63,5 +63,5 @@ public final class StyleTaycanChrono implements ClusterStyle {
                 ctx.common.t(15f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT));
     }
 
-    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return PIP_SAFE; }
+    @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
 }

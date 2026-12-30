@@ -35,15 +35,15 @@
 
 ## 2. 版本重点改动与根因记录
 
-### 2.0k v6.3 实车 P0 彩色纵向 2× 错位与红蓝反序修复（2026-12-30）
-- **实车现象**：v6.2 装车后，所有白/灰亮度文字位置正常，但全部彩色元素向下错位 2 倍且纵向拉长 2 倍（`EPB`/安全带、`!车门未关提醒`、`P`、`↑`、`ECO+`、`90%` 均在原位下方 2×y 处出现拉伸色块），同时红色报警变蓝、蓝色档位/箭头变红，帧率降至 ~3fps。
-- **双根因**：
-  1. **4:2:2 与 LCD `YUV420 NV12` 不兼容**：v6.0 引入的 WP7 `libcp_jpeg.so` 默认开启 4:2:2（480 行色度）；AMT630HV100 `HW_MFC_JPEGDEC` 解码 4:2:2 不报错（`err_frames` 为 0，自动回退未触发），但 v5.0 固件 `cp_v5_firmware.c` 固定将 LCD Layer 0 配置为 `CP5_LCD_FMT_YUV420` + `CP5_LCD_YUV420_NV12`（按 240 行色度纵向 2× 拉伸显示），导致色度错位到 `2×y` 且纯 C 标量 DCT 拖慢帧率。
-  2. **RGBA/BGRA 红蓝通道反序**：Android `Bitmap.copyPixelsToBuffer(ARGB_8888)` 输出字节序为 `R,G,B,A`，但 `cp_jpeg_core.c` 误按 `b=p[0], g=p[1], r=p[2]` 读取导致红蓝互换。
-- **修复**：
-  - `Cpv5Transport.java`：`KEY_JPEG_NATIVE` 迁移为 `"v6_jpeg_native_exp"` 且默认返回 `false`（升级用户自动切回系统 `Bitmap.compress` Q92 4:2:0，与 v5.0 LCD Layer 0 严格匹配并恢复 NEON 帧率）；`LanLogServer.java` 默认参数同步改为 `false`；`MobileConsoleHtml.java` 标注「实验原生 JPEG」及 YUV420 兼容提示。
-  - `android-app/native/cp_jpeg_core.{h,c}` / `cp_jpeg_jni.c` / `NativeJpeg.java` / `test_cp_jpeg.c`：重命名 `cpj_encode_rgba` 并修正 `r=p[0], g=p[1], b=p[2]`，重编双 ABI `libcp_jpeg.so`（freestanding clang + lld）。
-  - 回归测试：`run_tests.sh` 增加 PIL 解码红/蓝色块像素校验，`TestSecurityAndProtocol` 增加 `KEY_JPEG_NATIVE` 迁移与默认关闭断言。
+### 2.0k v6.3 实车 P0 彩色纵向 2× 错位、红蓝反序、投屏画中画框外错位与 Gitee 同步优化（2026-12-30）
+- **实车验证已确认通过（`clusterpad_diag_20261231_021413.txt`）**：v6.2 瘦身 APK 在实车上完整跑通 **Gitee 自动检查更新 → Gitee 按需下载 `cluster_ICsystem_v5.zip`（10.99MB，SHA-256 校验通过）→ 自动复用本车 `/otadata/49def1b56610b7224544cd183f6e46d5` 建立原厂回滚备份 → SafetyGuard 7 项体检全通过 → 116 刷写成功重启并建立 TCP 10004/10006 CPV5 连接**；高德 AIDL `30407` 实时导航与媒体歌词正常。
+- **实车发现与修复 ①：彩色纵向 2× 错位 + 红蓝反序**：
+  - **双根因**：① v6.0 引入的 WP7 `libcp_jpeg.so` 默认开启 4:2:2（480 行色度），AMT630HV100 `HW_MFC_JPEGDEC` 解码不报错（`err_frames=0` 未触发回退），但 v5.0 固件 `cp_v5_firmware.c` 固定将 LCD Layer 0 配置为 `CP5_LCD_FMT_YUV420` + `CP5_LCD_YUV420_NV12`（240 行色度纵向 2× 拉伸），导致色度错位到 `2×y` 且标量 DCT 降帧至 ~3fps；② Android `Bitmap.copyPixelsToBuffer(ARGB_8888)` 输出字节序为 `R,G,B,A`，`cp_jpeg_core.c` 误按 `BGRA` 读取导致红蓝互换。
+  - **修复**：`Cpv5Transport.java` 将 `KEY_JPEG_NATIVE` 迁移为 `"v6_jpeg_native_exp"` 并默认关闭（升级自动切回系统 `Bitmap.compress` Q92 4:2:0）；`LanLogServer.java` 默认参数同步改为 `false`；`MobileConsoleHtml.java` 标注「实验原生 JPEG」及 YUV420 兼容提示；`cp_jpeg_core.{h,c}` / `cp_jpeg_jni.c` / `NativeJpeg.java` / `test_cp_jpeg.c` 修正为 `cpj_encode_rgba`（`r=p[0], g=p[1], b=p[2]`）并重编双 ABI `libcp_jpeg.so`；`run_tests.sh` 增加 PIL 红/蓝色块通道回归校验。
+- **实车发现与修复 ②：自适应画中画投屏不在 `CAR_STAGE` 框内且遮挡导航卡**：
+  - **根因**：7 套非极简禅意风格的 `PIP_SAFE` 硬编码区域覆盖了 `NAV_CARD` / `GEAR_STRIP` / `SPEED_CLUSTER`（如 `StyleRetroPixel` `PIP_SAFE={412,112,456,348}` 而 `CAR_STAGE={412,214,456,246}`），且 `pipSafeRect(layout)` 忽略 `layout`，导致投屏漂浮在车模框上方截断导航卡、编辑模式拖动橙框不联动。
+  - **修复**：`ClusterStyle` 新增 `carStageOr(layout, fallback)`，7 套风格 `PIP_SAFE` 与 `CAR_STAGE` 精确对齐并绑定实时 `layout`（拖动/缩放橙色车模舞台框实时联动投屏窗口，零遮挡导航卡）；`ClusterRenderEngine` 在 `Minimalist Zen` 右侧投屏时保留左侧 `CAR_STAGE` 可见；`TestPureModules` 增加 7 风格 `pipSafeRect == CAR_STAGE`、零遮挡 `NAV_CARD` 与编辑跟随断言。
+- **CI / Gitee 同步优化**：`.github/workflows/release.yml` 的 `sync-gitee` 镜像过滤由 `>10M` 收紧至 `>1M` 并排除 `docs/previews`/`releases`/`firmware/udisk_packages`，配置 `http.version=HTTP/1.1` 与 180s 超时；`scripts/gitee_release.py` 上传超时升至 180s，避免跨境推送大二进制卡死。
 
 ### 2.0j v6.2 APK 极致瘦身 + 固件云端按需下载（2026-12-30）
 - **APK 瘦身（40.7MB → 655,333 B ≈ 0.63MB）**：从 `android-app/assets/` 删除 `base_assets_update.bin`(15MB)、`base_full_update.bin`(15MB)、`base_stock_update.bin`(20MB)、`base_v5_update.bin`(20MB) 与已废弃的 `assets/preview/`(1.9MB)；仅保留 `firmware_manifest.properties`、`mcuapp.bin`、`nomcar_default/`(30 层)、`fonts/` 与 `lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`。移除 `FirmwarePacker.packV5FromAssets`、`MainActivity` 首次启动复制底包/内置原厂备份逻辑与 v4 底包切换入口。
