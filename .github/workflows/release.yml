@@ -58,6 +58,8 @@ jobs:
           python3 firmware/build_dynamic.py --mode=all
           python3 firmware/build_v5.py
           python3 analysis/verify_stub.py
+          # v6.2 slim APK: firmware zips are published as Release assets & downloaded on demand
+          rm -f android-app/assets/base_*_update.bin
 
       - name: Run pure-Java & Android module JVM tests
         run: |
