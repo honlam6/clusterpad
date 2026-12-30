@@ -75,7 +75,7 @@ public final class StreamingController {
             ENGINE_AUTO, ENGINE_AMAP_SURFACE, ENGINE_VDISP, ENGINE_MEDIAPROJ, ENGINE_ADB
     };
     public static final String[] ENGINE_LABELS = {
-            "自动优选", "高德离屏(后台)", "虚拟副屏(后台)", "录屏高速(前台)", "ADB截图(兜底)"
+            "自动优选(前台高速)", "高德离屏(后台)", "虚拟副屏(后台)", "录屏高速(前台)", "ADB截图(兜底)"
     };
 
     public static final String SCALE_COVER   = "cover";
@@ -570,14 +570,9 @@ public final class StreamingController {
         } else if (ENGINE_ADB.equals(eng) || ENGINE_MEDIAPROJ.equals(eng)) {
             startAdbFallbackInternal(app, mySession, launchTarget);
         } else {
-            // ENGINE_AUTO: prefer zero-steal true background engines first!
-            if (AmapMapSurfaceClient.PKG.equals(targetPkg)) {
-                startAmapSurfaceInternal(app, mySession, true, launchTarget);
-            } else if (!targetPkg.isEmpty() && !targetPkg.equals(app.getPackageName())) {
-                startVirtualDisplayInternal(app, mySession, targetPkg, true, launchTarget);
-            } else {
-                startAdbFallbackInternal(app, mySession, launchTarget);
-            }
+            // ENGINE_AUTO (headless/overlay start without Activity MediaProjection):
+            // go straight to foreground capture instead of wasting 4.5s on unsupported background engines.
+            startAdbFallbackInternal(app, mySession, launchTarget);
         }
     }
 

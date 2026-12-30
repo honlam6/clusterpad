@@ -132,10 +132,6 @@ public final class MobileConsoleHtml {
                 + "<div class='row' style='margin-top:8px'>"
                 + "<button class='flex1' onclick=\"act('trip_reset')\">归档清零</button>"
                 + "<button class='flex1' onclick='setPrice()'>电价设置</button></div></div>"
-
-                + "<div class='card'><div class='ct'>匿名使用统计（零隐私）</div>"
-                + "<div id='statsInfo' class='hint'>读取中…</div>"
-                + "<div class='row' style='margin-top:8px'><button class='flex1' onclick=\"act('stats_test')\">📡 测试上报</button></div></div>"
                 + "</div>"
 
                 // ---------------- TAB 1 ----------------
@@ -237,7 +233,6 @@ public final class MobileConsoleHtml {
                 + "const off=(s.lyricOffsetMs||0)/1000;$('vOff').textContent=(off>=0?'+':'')+off.toFixed(1)+'s';"
                 + "$('songInfo').textContent='当前歌曲：'+(s.song||'无')+(s.artist?' - '+s.artist:'');"
                 + "$('tripInfo').textContent=s.tripSummary||'等待仪表遥测…';"
-                + "$('statsInfo').textContent=(s.stats&&s.stats.status)||'—';"
                 + "const wp=s.wpSettings||{};"
                 + "if(document.activeElement!==$('slDimN')){$('slDimN').value=wp.dimNight??45;$('vDimN').textContent=(wp.dimNight??45)+'%';}"
                 + "if(document.activeElement!==$('slDimD')){$('slDimD').value=wp.dimDay??25;$('vDimD').textContent=(wp.dimDay??25)+'%';}"
@@ -247,8 +242,7 @@ public final class MobileConsoleHtml {
                 + "$('wpState').textContent='白天壁纸:'+(s.hasDayWp?'已自定义 ✓':'风格原生暗幕')+' · 夜间壁纸:'+(s.hasNightWp?'已自定义 ✓':'风格原生暗幕')+' · 车模:'+(s.hasCarModel?'自定义 ✓':'内置黄色悦也');"
                 + "$('diagInfo').innerHTML='状态 <b>'+st+'</b> · 10004 '+(s.v5CtrlConnected?'✓':'✗')+' · 10006 '+(s.v5VidConnected?'✓':'✗')"
                 + "+' · 画面激活 '+(s.v5VideoActive?'✓':'✗')+' · 已解码 '+(s.v5DecodedFrames||0)+' 帧 · 异常 '+(s.v5ErrFrames||0)+' 帧<br>'"
-                + "+'JPEG 编码：'+(s.v5NativeJpeg?'原生 libcp_jpeg ('+(s.v5JpegChroma||'4:2:2')+')':'Bitmap Q92 (4:2:0)')"
-                + "+' · 统计：'+(s.stats?s.stats.status:'—');"
+                + "+'JPEG 编码：'+(s.v5NativeJpeg?'原生 libcp_jpeg ('+(s.v5JpegChroma||'4:2:2')+')':'Bitmap Q92 (4:2:0)');"
                 + "$('btnNat').textContent='实验原生 JPEG：'+(s.v5NativeJpeg?'开':'关');$('btnNat').className='flex1'+(s.v5NativeJpeg?' on':'');"
                 + "$('btn422').className='flex1'+(s.v5JpegChroma==='4:2:2'?' on':'');$('btn444').className='flex1'+(s.v5JpegChroma==='4:4:4'?' on':'');"
                 + "$('btnDlOta').style.display=s.otaReady?'inline-flex':'none';$('btnDlApk').style.display=s.updateApkReady?'inline-flex':'none';"

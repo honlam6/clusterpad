@@ -24,12 +24,13 @@ public final class AppConfig {
     // Tried in order; put a custom domain first when available (workers.dev is unreliable in CN networks).
     // Empty array = disabled (nothing is sent).
     public static final String[] USAGE_STATS_URLS = {
+            "https://cluster.honlam.top/ping",
             "https://clusterpad-stats.honlam627.workers.dev/ping"
     };
     /** Backward-compatible alias for the primary endpoint. */
     public static final String USAGE_STATS_URL = USAGE_STATS_URLS[0];
     // Cloudflare Worker update proxy (GET <base>/update/latest, assets via <base>/update/download/<name>).
-    public static final String UPDATE_WORKER_URL = "https://clusterpad-stats.honlam627.workers.dev";
+    public static final String UPDATE_WORKER_URL = "https://cluster.honlam.top";
 
     public static final String KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v1";
     public static final String KEY_UPDATE_REPO = "update_github_repo";

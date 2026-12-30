@@ -648,10 +648,14 @@ public final class CommonWidgetDrawers {
         ClusterCanvas c = ctx.c;
         ClusterPalette pal = ctx.pal;
         String msg = "! " + alert.title + " · " + alert.detail;
-        float size = 15.5f;
-        ClusterPaint p = t(size, 0xFFFFFFFF, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_CENTER);
-        float bw = Math.min(640f, c.measureText(msg, p) + 56f);
-        float bh = 40f;
+        boolean critical = alert.severity >= 2;
+        int bg = critical ? 0xFFD92D20 : 0xFFF59E0B;
+        int fg = critical ? 0xFFFFFFFF : 0xFF0F172A;
+        int border = critical ? 0x88FFFFFF : 0xAAFEF3C7;
+        float size = 17f;
+        ClusterPaint p = t(size, fg, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_CENTER);
+        float bw = Math.min(660f, c.measureText(msg, p) + 56f);
+        float bh = 42f;
         float bx = 640f - bw * 0.5f;
         float by = 50f;
         // Avoid the main speed widget: try top-center, bottom-center, below speed, above speed.
@@ -667,11 +671,9 @@ public final class CommonWidgetDrawers {
                     && bx < spd.x + spd.w && bx + bw > spd.x && cy < spd.y + spd.h && cy + bh > spd.y;
             if (!hit) { by = cy; break; }
         }
-        int bg = alert.severity >= 2 ? pal.danger : pal.warn;
-        c.drawRoundRect(bx, by + 3f, bx + bw, by + bh + 3f, 20f, 20f, f(0x66000000));
-        c.drawRoundRect(bx, by, bx + bw, by + bh, 20f, 20f, f(ClusterPalette.setAlpha(bg, 244)));
-        c.drawRoundRect(bx + 0.8f, by + 0.8f, bx + bw - 0.8f, by + bh - 0.8f, 20f, 20f,
-                s(ClusterPalette.setAlpha(0xFFFFFFFF, 70), 1.6f));
-        c.drawText(ClusterTypography.ellipsize(c, p, msg, bw - 40f), 640f, by + 25.5f, p);
+        c.drawRoundRect(bx, by + 3f, bx + bw, by + bh + 3f, 21f, 21f, f(0x99000000));
+        c.drawRoundRect(bx, by, bx + bw, by + bh, 21f, 21f, f(bg));
+        c.drawRoundRect(bx + 1f, by + 1f, bx + bw - 1f, by + bh - 1f, 20f, 20f, s(border, 1.8f));
+        c.drawText(ClusterTypography.ellipsize(c, p, msg, bw - 40f), 640f, by + 27f, p);
     }
 }

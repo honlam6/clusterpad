@@ -514,7 +514,7 @@ public class MainActivity extends Activity {
         boolean hasCrop = StreamingController.hasCustomRegion(this);
         String targetPkg = StreamingController.targetAppPackage(this);
         boolean preferMp = StreamingController.ENGINE_MEDIAPROJ.equals(eng)
-                || (StreamingController.ENGINE_AUTO.equals(eng) && (hasCrop || targetPkg.isEmpty()));
+                || StreamingController.ENGINE_AUTO.equals(eng);
         if (preferMp) {
             pendingCastNoLaunch = hasCrop || targetPkg.isEmpty();
             requestMediaProjectionCast();

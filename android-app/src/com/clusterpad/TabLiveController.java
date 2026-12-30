@@ -188,21 +188,7 @@ public final class TabLiveController {
                 host.showTextScrollDialog("历史行程与电费账本", TripHistoryStore.formatHistoryReport(host))), 0.34f);
         UiComponents.addRow(rTrip, UiComponents.chip(host, "电价设置", host::showElecPriceDialog), 0.32f);
         cTrip.addView(rTrip);
-        UiComponents.addGap(l, cTrip, 8);
-
-        // 6. Anonymous stats card
-        LinearLayout cStats = UiComponents.card(host, "匿名使用统计（零隐私）", null);
-        tvStatsStatus = UiComponents.hint(host, "读取中…");
-        cStats.addView(tvStatsStatus);
-        LinearLayout rStats = UiComponents.row(host);
-        UiComponents.addRow(rStats, UiComponents.chip(host, "📡 测试上报", () -> {
-            UsageStats.reportNow(host);
-            host.toast("已触发匿名统计测试上报");
-            host.ui.postDelayed(this::refresh, 2500);
-        }), 0.5f);
-        UiComponents.addRow(rStats, UiComponents.chip(host, "刷新状态", this::refresh), 0.5f);
-        cStats.addView(rStats);
-        UiComponents.addGap(l, cStats, 6);
+        UiComponents.addGap(l, cTrip, 6);
 
         refresh();
         return l;
@@ -295,7 +281,6 @@ public final class TabLiveController {
                 }
             }
         }
-        if (tvStatsStatus != null) tvStatsStatus.setText(UsageStats.statusLabel(host));
         host.loadingUi = loading;
     }
 

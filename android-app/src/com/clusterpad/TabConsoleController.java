@@ -82,28 +82,7 @@ public final class TabConsoleController {
         cOta.addView(tvOtaStatus);
         UiComponents.addGap(l, cOta, 8);
 
-        // 3. Anonymous usage stats
-        LinearLayout cStats = UiComponents.card(host, "📊 匿名使用统计（Cloudflare D1）", null);
-        cbStats = UiComponents.check(host, "启用匿名统计（仅随机安装 ID / 版本 / 风格 / 固件号，零隐私）",
-                UsageStats.isEnabled(host), (v, checked) -> {
-                    if (host.loadingUi) return;
-                    UsageStats.setEnabled(host, checked);
-                    refresh();
-                });
-        cStats.addView(cbStats);
-        tvStatsStatus = UiComponents.hint(host, "读取中…");
-        cStats.addView(tvStatsStatus);
-        LinearLayout rStats = UiComponents.row(host);
-        UiComponents.addRow(rStats, UiComponents.btn(host, "📡 立即测试上报", true, false, () -> {
-            UsageStats.reportNow(host);
-            host.toast("已立即发起测试上报（稍后查看结果）");
-            host.ui.postDelayed(this::refresh, 3000);
-        }), 0.50f);
-        UiComponents.addRow(rStats, UiComponents.chip(host, "刷新状态", this::refresh), 0.50f);
-        cStats.addView(rStats);
-        UiComponents.addGap(l, cStats, 8);
-
-        // 4. Update & legal
+        // 3. Update & legal
         LinearLayout cUpd = UiComponents.card(host, "版本更新 · 免责声明 · 救砖教程", null);
         tvUpdateStatus = UiComponents.hint(host, "当前版本：v" + AppConfig.APP_VERSION + "（仓库: " + AppConfig.githubRepo(host) + "）");
         UiComponents.addGap(cUpd, tvUpdateStatus, 6);
@@ -146,12 +125,5 @@ public final class TabConsoleController {
         if (tvUpdateStatus != null) {
             tvUpdateStatus.setText("当前版本：v" + AppConfig.APP_VERSION + "（仓库: " + AppConfig.githubRepo(host) + "）");
         }
-        if (cbStats != null) {
-            boolean loading = host.loadingUi;
-            host.loadingUi = true;
-            cbStats.setChecked(UsageStats.isEnabled(host));
-            host.loadingUi = loading;
-        }
-        if (tvStatsStatus != null) tvStatsStatus.setText(UsageStats.statusLabel(host));
     }
 }
