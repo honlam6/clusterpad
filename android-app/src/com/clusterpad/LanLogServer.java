@@ -780,7 +780,7 @@ public final class LanLogServer {
             } else if ("set_jpeg_chroma".equals(act)) {
                 Cpv5Transport.get().setJpegChromaMode("444".equals(j.optString("mode", "422")) ? 1 : 0);
             } else if ("set_jpeg_native".equals(act)) {
-                Cpv5Transport.get().setJpegNativeEnabled(j.optBoolean("on", true));
+                Cpv5Transport.get().setJpegNativeEnabled(j.optBoolean("on", false));
             } else if ("vhal_probe".equals(act)) {
                 String rep = VhalProbe.runReadOnlyProbe(ctx);
                 JSONObject ok = new JSONObject();

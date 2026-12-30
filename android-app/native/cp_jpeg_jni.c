@@ -13,7 +13,7 @@ static jint encode_impl(JNIEnv *env, jobject buf, jint w, jint h, jint q,
     if (!src) return -1;
     uint8_t *dst = (uint8_t *)(*env)->GetPrimitiveArrayCritical(env, out, NULL);
     if (!dst) return -1;
-    int n = cpj_encode_bgra(src, w, h, q, chroma444, dst, cap);
+    int n = cpj_encode_rgba(src, w, h, q, chroma444, dst, cap);
     (*env)->ReleasePrimitiveArrayCritical(env, out, dst, 0);
     return (jint)n;
 }

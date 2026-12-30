@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v6.2 / 硬解显示引擎固件 v5.0）
+# ClusterPad 交接文档（App v6.3 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,21 +6,21 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-30（**v6.2 极致瘦身：APK 40.7MB → 0.63MB，剥离内置固件包，v5.0 刷写包与原厂回滚包改为 Gitee 优先云端按需下载 + 本地 /otadata 复用，强制 SHA-256 + SafetyGuard 体检；单测与 APK 构建通过，实车回归待车辆在线**）
+> 最后更新：2026-12-30（**v6.3 实车 P0 色彩错位根因修复：默认关闭 WP7 原生 4:2:2 JPEG（与 v5.0 固件固定 YUV420 NV12 LCD 不兼容且引发色度 2× 下移拉伸与低帧率），迁移偏好键确保升级即恢复系统 `Bitmap.compress` 4:2:0；同步修复 `cp_jpeg_core.c` RGBA/BGRA 红蓝通道反序并重编双 ABI `libcp_jpeg.so` 与 PIL 色彩通道回归单测**）
 
 ---
 
-## 1. 当前交付状态（v5.0 App / v5.0 硬解显示引擎固件）
+## 1. 当前交付状态（v6.3 App / v5.0 硬解显示引擎固件）
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | **v6.2**（`versionCode=62`，`versionName="6.2"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
+| 分支与版本 | **v6.3**（`versionCode=63`，`versionName="6.3"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
 | 视觉风格与定制 | **8 套单源渲染风格**（`Horizon Pro 星际视界`、`Taycan Chrono 泰坎双环`、`Aurora Wing 极光翼境`、`Vinyl Stage 黑胶剧场`、`Cyber Track 赛道竞速`、`Minimalist Zen 极简禅意`、`Aero HUD 战机平显`、`Retro Pixel 复古电玩`）+ 昼/夜双配色 + **5 层壁纸光学合成**（Cover 裁剪/景深虚化/自动亮度压暗/渐晕护眼带/自适应毛玻璃卡片，可调压暗/虚化/卡片浓度/日夜共用）+ **11 个可调控件 + 全屏背景层** + 30 层车模 + 8 种导航转向图标 + 四轮胎压温度 + 4 页副卡 + 方向盘翻页 1.5s 页码高亮 + 壁纸/车模/风格免重刷实时热换 |
 | 投屏与性能 | 自适应画中画/自由画中画/全屏沉浸三形态（按框选比例自适应窗口，零二次 Cover 裁剪）；`copyPixelsFromBuffer` 零逐像素循环 + Skia 单次裁剪缩放；事件驱动渲染循环 + 64-bit 场景指纹跳过静态重绘 + 1s 缓存 JPEG 保活；每帧零 Shader 分配；停止投屏释放 15~30MB 位图；手机控台 4 线程池 |
-| WP7 原生 JPEG（可选） | `android-app/native/` 零依赖 C 编码器（SOF0 Baseline，4:2:2 / 4:4:4，Annex-K Huffman，分离式 DCT），预编 `android-app/lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`；`NativeJpeg.java` 接入 `Cpv5Transport`，仪表解码报错自动回退 `Bitmap.compress` Q92 4:2:0；手机控台可切换原生/422/444 |
+| WP7 原生 JPEG（实验/默认关） | `android-app/native/` 零依赖 C 编码器（SOF0 Baseline，4:2:2 / 4:4:4，Annex-K Huffman，分离式 DCT），预编 `android-app/lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`；**v6.3 起默认关闭**（v5.0 固件 LCD Layer 0 固定为 `YUV420 NV12`，默认使用系统 `Bitmap.compress` Q92 4:2:0）；已修复 RGBA 字节序红蓝反序 |
 | 保留能力 | 完整保留全部功能与踩坑成果：高德 AIDL（30407+80189、禁止 tx1 拉起）、内置 psmap AIDL（tx 28/29/30）、无障碍碎片合并与规划页过滤、歌词/专辑封面/进度条/AVRCP 过滤、手机网页控台、OTA 提取、匿名统计与自动更新、`SafetyGuard` 全部硬门禁与免责弹窗、U 盘回滚包 |
 | 构建约束 | `android-app/` 零 Gradle、零外部依赖、**严格 Java 8 语法**、`minSdk 28` / `targetSdk 28` |
 
@@ -34,6 +34,16 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0k v6.3 实车 P0 彩色纵向 2× 错位与红蓝反序修复（2026-12-30）
+- **实车现象**：v6.2 装车后，所有白/灰亮度文字位置正常，但全部彩色元素向下错位 2 倍且纵向拉长 2 倍（`EPB`/安全带、`!车门未关提醒`、`P`、`↑`、`ECO+`、`90%` 均在原位下方 2×y 处出现拉伸色块），同时红色报警变蓝、蓝色档位/箭头变红，帧率降至 ~3fps。
+- **双根因**：
+  1. **4:2:2 与 LCD `YUV420 NV12` 不兼容**：v6.0 引入的 WP7 `libcp_jpeg.so` 默认开启 4:2:2（480 行色度）；AMT630HV100 `HW_MFC_JPEGDEC` 解码 4:2:2 不报错（`err_frames` 为 0，自动回退未触发），但 v5.0 固件 `cp_v5_firmware.c` 固定将 LCD Layer 0 配置为 `CP5_LCD_FMT_YUV420` + `CP5_LCD_YUV420_NV12`（按 240 行色度纵向 2× 拉伸显示），导致色度错位到 `2×y` 且纯 C 标量 DCT 拖慢帧率。
+  2. **RGBA/BGRA 红蓝通道反序**：Android `Bitmap.copyPixelsToBuffer(ARGB_8888)` 输出字节序为 `R,G,B,A`，但 `cp_jpeg_core.c` 误按 `b=p[0], g=p[1], r=p[2]` 读取导致红蓝互换。
+- **修复**：
+  - `Cpv5Transport.java`：`KEY_JPEG_NATIVE` 迁移为 `"v6_jpeg_native_exp"` 且默认返回 `false`（升级用户自动切回系统 `Bitmap.compress` Q92 4:2:0，与 v5.0 LCD Layer 0 严格匹配并恢复 NEON 帧率）；`LanLogServer.java` 默认参数同步改为 `false`；`MobileConsoleHtml.java` 标注「实验原生 JPEG」及 YUV420 兼容提示。
+  - `android-app/native/cp_jpeg_core.{h,c}` / `cp_jpeg_jni.c` / `NativeJpeg.java` / `test_cp_jpeg.c`：重命名 `cpj_encode_rgba` 并修正 `r=p[0], g=p[1], b=p[2]`，重编双 ABI `libcp_jpeg.so`（freestanding clang + lld）。
+  - 回归测试：`run_tests.sh` 增加 PIL 解码红/蓝色块像素校验，`TestSecurityAndProtocol` 增加 `KEY_JPEG_NATIVE` 迁移与默认关闭断言。
 
 ### 2.0j v6.2 APK 极致瘦身 + 固件云端按需下载（2026-12-30）
 - **APK 瘦身（40.7MB → 655,333 B ≈ 0.63MB）**：从 `android-app/assets/` 删除 `base_assets_update.bin`(15MB)、`base_full_update.bin`(15MB)、`base_stock_update.bin`(20MB)、`base_v5_update.bin`(20MB) 与已废弃的 `assets/preview/`(1.9MB)；仅保留 `firmware_manifest.properties`、`mcuapp.bin`、`nomcar_default/`(30 层)、`fonts/` 与 `lib/{arm64-v8a,armeabi-v7a}/libcp_jpeg.so`。移除 `FirmwarePacker.packV5FromAssets`、`MainActivity` 首次启动复制底包/内置原厂备份逻辑与 v4 底包切换入口。

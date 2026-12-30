@@ -38,7 +38,7 @@ public final class NativeJpeg {
     /**
      * Encodes an ARGB_8888 Bitmap into out (caller provides >= 280KB buffer).
      * Returns the JPEG byte length, or -1 if unavailable/failed (caller falls back to Bitmap.compress).
-     * Input memory layout of Bitmap.copyPixelsToBuffer is BGRA on little-endian Android devices.
+     * Input memory layout of Bitmap.copyPixelsToBuffer(ARGB_8888) is RGBA (R,G,B,A) on Android.
      */
     public static synchronized int encode(Bitmap bm, int quality, int chromaMode, byte[] out) {
         if (!LOADED || bm == null || bm.isRecycled() || out == null) return -1;

@@ -18,11 +18,22 @@ if [ -n "$CC_BIN" ]; then
   "$OUT/test_cp_jpeg" "$OUT/cp_422.jpg" "$OUT/cp_444.jpg" 92
   python3 - "$OUT/cp_422.jpg" "$OUT/cp_444.jpg" <<'PY'
 import sys
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 for p in sys.argv[1:3]:
     d = open(p, 'rb').read()
     assert d[:2] == b'\xff\xd8' and d[-2:] == b'\xff\xd9', p + ' SOI/EOI'
     assert len(d) > 50000, p + ' too small'
-print('native JPEG core OK (4:2:2 + 4:4:4)')
+    if Image is not None:
+        im = Image.open(p).convert('RGB')
+        assert im.size == (1280, 480), p + ' size ' + str(im.size)
+        r1, g1, b1 = im.getpixel((64, 64))
+        assert r1 > 200 and g1 < 60 and b1 < 60, f'{p} red patch mismatch: {(r1, g1, b1)}'
+        r2, g2, b2 = im.getpixel((160, 64))
+        assert b2 > 200 and g2 < 60 and r2 < 60, f'{p} blue patch mismatch: {(r2, g2, b2)}'
+print('native JPEG core OK (4:2:2 + 4:4:4 + RGBA channel check)')
 PY
 else
   echo "WARN: no C compiler, skipped native JPEG core host test"

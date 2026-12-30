@@ -23,8 +23,8 @@ import java.util.regex.Pattern;
 /**
  * Dual-port CPV5 transport & event-driven render loop for ClusterPad v6.0.
  *  - TCP 10004: TELEMETRY_RAW (112B pkt10 + 56B pkt11), legacy v4 detection, DISPLAY_CTRL & KEEPALIVE.
- *  - TCP 10006: 1280x480 Canvas -> Baseline JPEG (Q92, native 4:2:2/4:4:4 when libcp_jpeg.so is present)
- *               -> cluster HW decoder.
+ *  - TCP 10006: 1280x480 Canvas -> Baseline 4:2:0 JPEG (Bitmap.compress Q92, matches AMT630HV100 YUV420 NV12;
+ *               optional experimental libcp_jpeg.so 4:2:2/4:4:4 disabled by default) -> cluster HW decoder.
  *  - Triple-buffered display snapshot (render / display / spare) with a short display lock so UI
  *    preview and phone HTTP never tear.
  *  - Event-driven renderSignal wait/notify (no 6ms busy loop) + 64-bit SceneFingerprint skipping
@@ -34,7 +34,7 @@ public final class Cpv5Transport {
     public static final String KEY_V5_LAYOUT_JSON = "v5_layout_json";
     public static final String KEY_V5_DISPLAY_ON  = "v5_display_enabled";
     public static final String KEY_JPEG_CHROMA    = "v6_jpeg_chroma";
-    public static final String KEY_JPEG_NATIVE    = "v6_jpeg_native";
+    public static final String KEY_JPEG_NATIVE    = "v6_jpeg_native_exp";
 
     public enum ConnState { WAITING, PARTIAL_CTRL, STREAMING, OEM_PAUSED, LEGACY_V4, FLASHING }
 
@@ -113,8 +113,8 @@ public final class Cpv5Transport {
 
     private boolean isJpegNativeEnabled() {
         Context ctx = appCtx;
-        if (ctx == null) return true;
-        return ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE).getBoolean(KEY_JPEG_NATIVE, true);
+        if (ctx == null) return false;
+        return ctx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE).getBoolean(KEY_JPEG_NATIVE, false);
     }
 
     public int getJpegChromaMode() {

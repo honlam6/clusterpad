@@ -5,13 +5,12 @@
 
 /*
  * ClusterPad WP7 native baseline JPEG encoder (no external dependencies).
- * Encodes BGRA8888 pixels (Android Bitmap ARGB_8888 memory layout) into a standard
- * baseline JPEG (SOF0) with either 4:2:2 or 4:4:4 chroma (no 4:2:0 half-resolution
- * chroma smear on thin colored lines / small map text).
+ * Encodes RGBA8888 pixels (Android Bitmap ARGB_8888 copyPixelsToBuffer memory layout: R,G,B,A)
+ * into a standard baseline JPEG (SOF0) with either 4:2:2 or 4:4:4 chroma.
  *
  * Returns the encoded byte length (> 0) on success, or -1 on error / buffer overflow.
  */
-int cpj_encode_bgra(const uint8_t *bgra, int w, int h, int quality, int chroma444,
+int cpj_encode_rgba(const uint8_t *rgba, int w, int h, int quality, int chroma444,
                     uint8_t *out, int out_cap);
 
 #endif

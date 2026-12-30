@@ -267,14 +267,14 @@ static void encode_block(BitWriter *bw, float *block, const uint8_t *qt_zz,
     if (run > 0) bw_huff(bw, ac, 0x00);
 }
 
-static inline void pixel_ycc(const uint8_t *bgra, int w, int h, int x, int y,
+static inline void pixel_ycc(const uint8_t *rgba, int w, int h, int x, int y,
                              float *Y, float *Cb, float *Cr) {
     if (x < 0) x = 0;
     if (x >= w) x = w - 1;
     if (y < 0) y = 0;
     if (y >= h) y = h - 1;
-    const uint8_t *p = bgra + ((size_t)y * (size_t)w + (size_t)x) * 4u;
-    float b = p[0], g = p[1], r = p[2];
+    const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+    float r = p[0], g = p[1], b = p[2];
     *Y = 0.299f * r + 0.587f * g + 0.114f * b - 128.0f;
     *Cb = -0.168736f * r - 0.331264f * g + 0.5f * b;
     *Cr = 0.5f * r - 0.418688f * g - 0.081312f * b;
@@ -343,9 +343,9 @@ static void write_headers(uint8_t *out, int *pos, int cap, int w, int h, int chr
     put_u8(out, pos, cap, 0); put_u8(out, pos, cap, 63); put_u8(out, pos, cap, 0);
 }
 
-int cpj_encode_bgra(const uint8_t *bgra, int w, int h, int quality, int chroma444,
+int cpj_encode_rgba(const uint8_t *rgba, int w, int h, int quality, int chroma444,
                     uint8_t *out, int out_cap) {
-    if (!bgra || !out || w <= 0 || h <= 0 || out_cap < 1024) return -1;
+    if (!rgba || !out || w <= 0 || h <= 0 || out_cap < 1024) return -1;
     cpj_init(quality);
     int pos = 0;
     write_headers(out, &pos, out_cap, w, h, chroma444);
@@ -369,7 +369,7 @@ int cpj_encode_bgra(const uint8_t *bgra, int w, int h, int quality, int chroma44
                 for (int j = 0; j < 8; j++) {
                     for (int i = 0; i < 8; i++) {
                         float Y, Cb, Cr;
-                        pixel_ycc(bgra, w, h, mx + i, my + j, &Y, &Cb, &Cr);
+                        pixel_ycc(rgba, w, h, mx + i, my + j, &Y, &Cb, &Cr);
                         y0[j * 8 + i] = Y;
                         cb[j * 8 + i] = Cb;
                         cr[j * 8 + i] = Cr;
@@ -383,17 +383,17 @@ int cpj_encode_bgra(const uint8_t *bgra, int w, int h, int quality, int chroma44
                 for (int j = 0; j < 8; j++) {
                     for (int i = 0; i < 8; i++) {
                         float Y, Cb, Cr;
-                        pixel_ycc(bgra, w, h, mx + i, my + j, &Y, &Cb, &Cr);
+                        pixel_ycc(rgba, w, h, mx + i, my + j, &Y, &Cb, &Cr);
                         y0[j * 8 + i] = Y;
-                        pixel_ycc(bgra, w, h, mx + 8 + i, my + j, &Y, &Cb, &Cr);
+                        pixel_ycc(rgba, w, h, mx + 8 + i, my + j, &Y, &Cb, &Cr);
                         y1[j * 8 + i] = Y;
                     }
                 }
                 for (int j = 0; j < 8; j++) {
                     for (int i = 0; i < 8; i++) {
                         float Ya, Cba, Cra, Yb, Cbb, Crb;
-                        pixel_ycc(bgra, w, h, mx + 2 * i, my + j, &Ya, &Cba, &Cra);
-                        pixel_ycc(bgra, w, h, mx + 2 * i + 1, my + j, &Yb, &Cbb, &Crb);
+                        pixel_ycc(rgba, w, h, mx + 2 * i, my + j, &Ya, &Cba, &Cra);
+                        pixel_ycc(rgba, w, h, mx + 2 * i + 1, my + j, &Yb, &Cbb, &Crb);
                         cb[j * 8 + i] = 0.5f * (Cba + Cbb);
                         cr[j * 8 + i] = 0.5f * (Cra + Crb);
                     }
