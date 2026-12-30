@@ -9,3 +9,7 @@ database_id = "58a4dfe8-145e-4eea-ad91-dcfe1321ce29"
 
 [vars]
 GITHUB_REPO = "honlam6/clusterpad"
+
+[[routes]]
+pattern = "cluster.honlam.top"
+custom_domain = true

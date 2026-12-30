@@ -11,8 +11,8 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "6.3";
-    public static final int APP_VERSION_CODE = 63;
+    public static final String APP_VERSION = "6.4";
+    public static final int APP_VERSION_CODE = 64;
     public static final String BUNDLED_FW_VERSION = "5.0";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.

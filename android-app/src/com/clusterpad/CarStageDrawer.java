@@ -16,11 +16,16 @@ public final class CarStageDrawer {
     }
 
     public void draw(RenderCtx ctx, WidgetRect r) {
-        draw(ctx, r, 0, false);
+        draw(ctx, r, 0, false, true);
     }
 
     /** @param tacticalGrid if true, draws a HUD scan-grid floor (Aero HUD); gridColor=0 uses palette accent. */
     public void draw(RenderCtx ctx, WidgetRect r, int gridColor, boolean tacticalGrid) {
+        draw(ctx, r, gridColor, tacticalGrid, true);
+    }
+
+    /** @param road if false, draws only the car + AO shadow + lights (styles with their own road/grid). */
+    public void draw(RenderCtx ctx, WidgetRect r, int gridColor, boolean tacticalGrid, boolean road) {
         ClusterCanvas c = ctx.c;
         ClusterSceneState st = ctx.st;
         VehicleSignals sig = st.signals;
@@ -28,36 +33,38 @@ public final class CarStageDrawer {
         float cx = r.x + r.w * 0.5f, topY = r.y + 6f, botY = r.y + r.h - 8f;
         int roadTint = sig.powerKw < -1f ? pal.regen : (sig.driveMode == 0 ? pal.accent : sig.driveModeColor(pal));
 
-        // 3D perspective road carpet
-        path.reset();
-        path.moveTo(cx - r.w * 0.15f, topY);
-        path.lineTo(cx + r.w * 0.15f, topY);
-        path.lineTo(cx + r.w * 0.47f, botY);
-        path.lineTo(cx - r.w * 0.47f, botY);
-        path.close();
-        ClusterShader roadSh = common.shaders().linear(9300, cx, topY, cx, botY,
-                0x00000000, ClusterPalette.withAlpha(roadTint, pal.isNight ? 0.20f : 0.13f));
-        c.drawPath(path, fill.fillShader(roadSh));
+        if (road) {
+            // 3D perspective road carpet
+            path.reset();
+            path.moveTo(cx - r.w * 0.15f, topY);
+            path.lineTo(cx + r.w * 0.15f, topY);
+            path.lineTo(cx + r.w * 0.47f, botY);
+            path.lineTo(cx - r.w * 0.47f, botY);
+            path.close();
+            ClusterShader roadSh = common.shaders().linear(9300, cx, topY, cx, botY,
+                    0x00000000, ClusterPalette.withAlpha(roadTint, pal.isNight ? 0.20f : 0.13f));
+            c.drawPath(path, fill.fillShader(roadSh));
 
-        if (tacticalGrid) {
-            int gc = gridColor != 0 ? gridColor : ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.30f : 0.22f);
-            ClusterPaint gp = stroke.stroke(gc, 1.8f);
-            for (int i = 1; i <= 4; i++) {
-                float t = i / 5f;
-                float gy = topY + (botY - topY) * t * t;
-                float halfW = r.w * (0.15f + 0.32f * t * t);
-                c.drawLine(cx - halfW, gy, cx + halfW, gy, gp);
+            if (tacticalGrid) {
+                int gc = gridColor != 0 ? gridColor : ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.30f : 0.22f);
+                ClusterPaint gp = stroke.stroke(gc, 1.8f);
+                for (int i = 1; i <= 4; i++) {
+                    float t = i / 5f;
+                    float gy = topY + (botY - topY) * t * t;
+                    float halfW = r.w * (0.15f + 0.32f * t * t);
+                    c.drawLine(cx - halfW, gy, cx + halfW, gy, gp);
+                }
+                for (int i = -2; i <= 2; i++) {
+                    float bx = cx + i * r.w * 0.14f;
+                    c.drawLine(cx + i * r.w * 0.06f, topY, bx, botY, gp);
+                }
             }
-            for (int i = -2; i <= 2; i++) {
-                float bx = cx + i * r.w * 0.14f;
-                c.drawLine(cx + i * r.w * 0.06f, topY, bx, botY, gp);
-            }
+
+            // Lane edges (>= 2.5px to survive YUV420)
+            ClusterPaint edge = stroke.stroke(ClusterPalette.withAlpha(roadTint, pal.isNight ? 0.60f : 0.46f), 2.6f);
+            c.drawLine(cx - r.w * 0.15f, topY, cx - r.w * 0.47f, botY, edge);
+            c.drawLine(cx + r.w * 0.15f, topY, cx + r.w * 0.47f, botY, edge);
         }
-
-        // Lane edges (>= 2.5px to survive YUV420)
-        ClusterPaint edge = stroke.stroke(ClusterPalette.withAlpha(roadTint, pal.isNight ? 0.60f : 0.46f), 2.6f);
-        c.drawLine(cx - r.w * 0.15f, topY, cx - r.w * 0.47f, botY, edge);
-        c.drawLine(cx + r.w * 0.15f, topY, cx + r.w * 0.47f, botY, edge);
 
         // Car sizing: clamp upscale to 1.0x..1.25x of the 109x108 NomCar source
         float avail = botY - topY;

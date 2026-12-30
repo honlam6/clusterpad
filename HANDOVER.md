@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v6.3 / 硬解显示引擎固件 v5.0）
+# ClusterPad 交接文档（App v6.4 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,15 +6,15 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-30（**v6.3 实车 P0 色彩错位根因修复：默认关闭 WP7 原生 4:2:2 JPEG（与 v5.0 固件固定 YUV420 NV12 LCD 不兼容且引发色度 2× 下移拉伸与低帧率），迁移偏好键确保升级即恢复系统 `Bitmap.compress` 4:2:0；同步修复 `cp_jpeg_core.c` RGBA/BGRA 红蓝通道反序并重编双 ABI `libcp_jpeg.so` 与 PIL 色彩通道回归单测**）
+> 最后更新：2026-12-31（**v6.4：开通 Cloudflare `cluster.honlam.top` Worker 自定义域名并写入 `worker/wrangler.toml`；修复「复古电玩」风格重复道路/车道边线（ECO 下呈两条绿/青线）；GitHub 与 Gitee Release 统一中文更新说明并前置「手动去 GitHub 重新下载」提示**）
 
 ---
 
-## 1. 当前交付状态（v6.3 App / v5.0 硬解显示引擎固件）
+## 1. 当前交付状态（v6.4 App / v5.0 硬解显示引擎固件）
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | **v6.3**（`versionCode=63`，`versionName="6.3"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
+| 分支与版本 | **v6.4**（`versionCode=64`，`versionName="6.4"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
@@ -34,6 +34,11 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0l v6.4 自定义域名开通、复古电玩重复线条修复与双端发布说明统一（2026-12-31）
+- **Cloudflare 自定义域名**：已在 `honlam.top` 托管账户下将 `cluster.honlam.top` 绑定为 Worker `clusterpad-stats` 的生产自定义域（自动创建代理 DNS 记录与边缘证书），并在 `worker/wrangler.toml` 新增 `[[routes]] pattern = "cluster.honlam.top", custom_domain = true` 固化配置；`AppConfig.UPDATE_WORKER_URL` 指向的 `https://cluster.honlam.top` 现已生效（`/update/latest` 与 `/update/download/*` 均正常返回）。
+- **「复古电玩」风格两条绿/青线根因与修复**：`StyleRetroPixel.drawSynthwaveStage` 已绘制完整合成波透视网格，随后复用 `CarStageDrawer.draw(ctx, r)` 时又无条件叠加了道路梯形与两条车道边线；边线颜色取 `roadTint`（ECO/能量回收时为 `pal.regen` 青色、ECO+ 为 `0xFF10B981` 绿），且起点高于风格地平线、消失点不一致，形成穿过太阳的两条突兀绿/青线。修复：`CarStageDrawer` 新增 5 参重载（保留原有 2/4 参默认行为不变），`StyleRetroPixel` 传入 `road=false` 仅叠加车模/阴影/灯光；同步更新 `docs/previews/v6/v6_retro_pixel_{night,day}.png`。
+- **发布说明统一**：`scripts/gen_release_notes.py` 前置「请前往 GitHub 手动重新下载安装」醒目提示（针对 v3.8～v6.2 的 Android 9 签名校验误报，说明覆盖安装不丢数据、v6.4 起恢复自动更新），`.github/workflows/release.yml` 改为 `fetch-depth: 0` 并在 `verify-and-build` 生成同一份 `release_notes.md`，通过 `--notes-file` 同时用于 GitHub 与 Gitee，避免 GitHub 自动英文日志缺失提示。
 
 ### 2.0k v6.3 实车 P0 彩色纵向 2× 错位、红蓝反序、投屏画中画框外错位与 Gitee 同步优化（2026-12-30）
 - **实车验证已确认通过（`clusterpad_diag_20261231_021413.txt`）**：v6.2 瘦身 APK 在实车上完整跑通 **Gitee 自动检查更新 → Gitee 按需下载 `cluster_ICsystem_v5.zip`（10.99MB，SHA-256 校验通过）→ 自动复用本车 `/otadata/49def1b56610b7224544cd183f6e46d5` 建立原厂回滚备份 → SafetyGuard 7 项体检全通过 → 116 刷写成功重启并建立 TCP 10004/10006 CPV5 连接**；高德 AIDL `30407` 实时导航与媒体歌词正常。

@@ -220,8 +220,8 @@ public final class StyleRetroPixel implements ClusterStyle {
         }
         // Horizon glow line
         c.drawLine(r.x, horizon, r.x + r.w, horizon, stroke.stroke(pal.accent, 2.4f));
-        // Reuse the shared car stage on top (road carpet + car)
-        ctx.common.carStage.draw(ctx, r);
+        // Reuse the shared car stage on top of the synthwave grid (road carpet/lane edges already drawn above)
+        ctx.common.carStage.draw(ctx, r, 0, false, false);
     }
 
     @Override public float[] pipSafeRect(ClusterLayoutConfig layout) { return ClusterStyle.carStageOr(layout, PIP_SAFE); }
