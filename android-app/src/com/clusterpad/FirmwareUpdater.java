@@ -184,9 +184,19 @@ public class FirmwareUpdater {
         s.setSoTimeout(timeoutMs);
         writeFrame(cmd, sub, arg, payload);
         List<byte[]> words = readResponse();
-        validateResponse(words, cmd);
+        validateResponse(words, cmd, sub);
         lastWords = words;
         return words;
+    }
+
+    private static String wordsHex(List<byte[]> words) {
+        if (words == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (byte[] w : words) {
+            if (sb.length() > 0) sb.append(' ');
+            for (byte b : w) sb.append(String.format("%02X", b & 0xFF));
+        }
+        return sb.toString();
     }
 
     private static byte[] merge(byte[]... arrs) {
@@ -216,6 +226,13 @@ public class FirmwareUpdater {
 
     private volatile String last112Hex = "";
     private volatile String last112Ascii = "";
+    private volatile String lastResponseHex = "";
+    private volatile int lastRejectCmd = -1, lastRejectSub = -1, lastRejectCode = -1;
+
+    public String getLastResponseHex() { return lastResponseHex; }
+    public int getLastRejectCmd() { return lastRejectCmd; }
+    public int getLastRejectSub() { return lastRejectSub; }
+    public int getLastRejectCode() { return lastRejectCode; }
 
     public String getLast112Hex() { return last112Hex; }
     public String getLast112Ascii() { return last112Ascii; }
@@ -260,12 +277,20 @@ public class FirmwareUpdater {
         return offset;
     }
 
-    private void validateResponse(List<byte[]> words, int cmd) throws DeviceException {
-        if (words.size() < 4) throw new DeviceException("响应过短");
-        if (!eq(words.get(1), le(cmd))) throw new DeviceException("响应命令不匹配");
+    private void validateResponse(List<byte[]> words, int cmd, int sub) throws DeviceException {
+        lastResponseHex = wordsHex(words);
+        if (words.size() < 4) throw new DeviceException("响应过短 (cmd=" + cmd + "/" + sub + ", raw=" + lastResponseHex + ")");
+        if (!eq(words.get(1), le(cmd))) {
+            throw new DeviceException("响应命令不匹配 (expected cmd=" + cmd + "/" + sub
+                    + ", raw=" + lastResponseHex + ")");
+        }
         if (eq(words.get(3), BREAK)) {
             int code = words.size() > 5 ? fromLe(words.get(5)) : -1;
-            throw new DeviceException("仪表明确拒绝 (cmd=" + cmd + ", errorCode=" + code + ")", code);
+            lastRejectCmd = cmd;
+            lastRejectSub = sub;
+            lastRejectCode = code;
+            throw new DeviceException("仪表明确拒绝 (cmd=" + cmd + "/" + sub + ", errorCode=" + code
+                    + ", raw=" + lastResponseHex + ")", code);
         }
     }
 
@@ -303,7 +328,7 @@ public class FirmwareUpdater {
                     words.add(word);
                     wpos = 0;
                     if (eq(word, TAIL)) {
-                        validateResponse(words, 116);
+                        validateResponse(words, 116, 1);
                         lastWords = words;
                         return;
                     }

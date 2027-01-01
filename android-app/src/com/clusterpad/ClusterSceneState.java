@@ -18,6 +18,22 @@ public final class ClusterSceneState {
     public String navEta = "";        // e.g. "14:34 到"
     public int navSpeedLimit = 0;     // km/h, 0 = none
 
+    // Lane guidance (from psmap NavigationInfo/Widget callbacks or Amap 30424)
+    public boolean laneActive = false;
+    public int laneRecommended = -1;   // index of advised lane, -1 = none
+    public int[] laneIcons = new int[0]; // per-lane icon code (0..25, 255 = invalid)
+    public int[] laneTypes = new int[0]; // 0 normal, 1 straight, 2 left, 3 right, 4 merge
+
+    // Camera / interval-speed alert (Amap 80105 / 30407 cameraInfo)
+    public boolean cameraActive = false;
+    public String cameraText = "";
+    public int cameraLimit = 0;
+
+    // Segmented traffic (TMC 30435/30436 or psmap traffic callback)
+    public boolean tmcActive = false;
+    public int[] tmcStatus = new int[0];
+    public float[] tmcFrac = new float[0];
+
     // Traffic light countdown (from Amap 80189)
     public boolean trafficLightActive = false;
     public int trafficLightColor = 0; // 1=red, 2=green, 3=yellow
@@ -29,6 +45,10 @@ public final class ClusterSceneState {
     public String lyricPrev = "";
     public String lyricCurr = "";
     public String lyricNext = "";
+    public String lyricPrev2 = "", lyricNext2 = "";
+    public String lyricPrev3 = "", lyricNext3 = "";
+    public String lyricPrev4 = "", lyricNext4 = "";
+    public int lyricLineCount = 3;        // 1, 3, 5, 7 or 9 lines
     public int lyricProgressPermille = 0; // 0..1000
     public String lyricTimeElapsed = "";
     public String lyricTimeTotal = "";
@@ -99,5 +119,57 @@ public final class ClusterSceneState {
 
     public boolean hasPip() {
         return pipMapBitmap != null && pipMapBitmap.valid();
+    }
+
+    /** Clamp a user-selected lyric line count to the supported odd values. */
+    public static int normalizeLyricLines(int n) {
+        if (n >= 9) return 9;
+        if (n >= 7) return 7;
+        if (n >= 5) return 5;
+        if (n >= 2) return 3;
+        return 1;
+    }
+
+    /**
+     * Apply a 9-entry lyric window (indices 0..8 = offsets -4..+4 around the current line)
+     * plus the configured line count. Pure Java so host tests can verify the mapping.
+     */
+    public void applyLyricWindow(String[] win, int lineCount) {
+        this.lyricLineCount = normalizeLyricLines(lineCount);
+        if (win == null) {
+            lyricPrev4 = lyricPrev3 = lyricPrev2 = lyricPrev = "";
+            lyricCurr = lyricNext = lyricNext2 = lyricNext3 = lyricNext4 = "";
+            return;
+        }
+        lyricPrev4 = at(win, 0);
+        lyricPrev3 = at(win, 1);
+        lyricPrev2 = at(win, 2);
+        lyricPrev = at(win, 3);
+        lyricCurr = at(win, 4);
+        lyricNext = at(win, 5);
+        lyricNext2 = at(win, 6);
+        lyricNext3 = at(win, 7);
+        lyricNext4 = at(win, 8);
+    }
+
+    private static String at(String[] a, int i) {
+        if (a == null || i < 0 || i >= a.length) return "";
+        return a[i] != null ? a[i] : "";
+    }
+
+    /** Line text at a signed offset relative to the current line (-4..+4). */
+    public String lyricAtOffset(int offset) {
+        switch (offset) {
+            case -4: return lyricPrev4;
+            case -3: return lyricPrev3;
+            case -2: return lyricPrev2;
+            case -1: return lyricPrev;
+            case 0: return lyricCurr;
+            case 1: return lyricNext;
+            case 2: return lyricNext2;
+            case 3: return lyricNext3;
+            case 4: return lyricNext4;
+            default: return "";
+        }
     }
 }

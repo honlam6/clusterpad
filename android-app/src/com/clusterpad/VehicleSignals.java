@@ -121,13 +121,16 @@ public final class VehicleSignals {
     public final long lampMask;
     public final TpmsWheel[] tpms; // [0]=LF, [1]=RF, [2]=LR, [3]=RR
     public final byte[] rawPkt10;
+    /** ADAS / cruise state decoded from pkt10+0x60 (word60) and +0x64 (word64). */
+    public final DriverAssistState assist;
 
     private VehicleSignals(int speedKmh, int motorRpm, char gear, boolean ready, int driveMode,
                            float powerKw, boolean powerValid, int voltageV, int currentA,
                            int socPct, int rangeKm, int odoKm, float tripKm,
                            boolean charging, int chargeRemainMin, boolean isNight, int subpageSeq,
                            boolean clockValid, int clockHour, int clockMin,
-                           int doorMask, int lightMask, long lampMask, TpmsWheel[] tpms, byte[] rawPkt10) {
+                           int doorMask, int lightMask, long lampMask, TpmsWheel[] tpms, byte[] rawPkt10,
+                           DriverAssistState assist) {
         this.speedKmh = speedKmh;
         this.motorRpm = motorRpm;
         this.gear = gear;
@@ -153,6 +156,7 @@ public final class VehicleSignals {
         this.lampMask = lampMask;
         this.tpms = tpms;
         this.rawPkt10 = rawPkt10;
+        this.assist = assist != null ? assist : DriverAssistState.EMPTY;
     }
 
     public boolean hasLamp(long bit) {
@@ -351,10 +355,11 @@ public final class VehicleSignals {
         byte[] rawCopy = new byte[112];
         System.arraycopy(p10, 0, rawCopy, 0, 112);
 
+        DriverAssistState assist = DriverAssistState.parse(rawCopy);
         return new VehicleSignals(speedKmh, motorRpm, gear, ready, driveMode,
                 powerKw, powerValid, voltageV, currA, socPct, rangeKm,
                 odoKm, tripD10 * 0.1f, charging, chargeRemainMin, isNight, subpageSeq,
-                clockValid, clockHour, clockMin, doorMask, lightMask, lampMask, tpms, rawCopy);
+                clockValid, clockHour, clockMin, doorMask, lightMask, lampMask, tpms, rawCopy, assist);
     }
 
     public static VehicleSignals empty() {

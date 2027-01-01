@@ -27,9 +27,10 @@ public final class TrafficLights {
     private static final String[] STATE_TEXT = {"", "红灯", "绿灯", "黄灯"};
 
     private static final String[] KEYS_DIR = {"dir", "direction", "turnType", "laneType", "type"};
-    private static final String[] KEYS_STATE = {"status", "state", "lightStatus", "lightState", "color", "lightColor"};
-    private static final String[] KEYS_COUNT = {"countdown", "countDown", "remainTime", "remainingTime",
-            "seconds", "duration", "waitTime", "time"};
+    private static final String[] KEYS_STATE = {"trafficLightStatus", "status", "state", "lightStatus", "lightState", "color", "lightColor"};
+    private static final String[] KEYS_COUNT = {"redLightCountDownSeconds", "redCountDownSec", "redLightCountDown",
+            "countdown", "countDown", "remainTime", "remainingTime", "seconds", "duration", "waitTime", "time"};
+    private static final String[] KEYS_GREEN = {"greenLightLastSecond", "greenLastSec", "greenLightCountDown"};
 
     public static List<DirLight> parse(String text) {
         List<DirLight> out = new ArrayList<>();
@@ -57,8 +58,14 @@ public final class TrafficLights {
             }
             i = end + 1;
             int dir = normDir(extract(obj, KEYS_DIR));
-            int state = normState(extract(obj, KEYS_STATE));
-            int count = toInt(extract(obj, KEYS_COUNT), -1);
+            String rawState = extract(obj, KEYS_STATE);
+            int rawCount = toInt(extract(obj, KEYS_COUNT), -1);
+            int rawGreen = toInt(extract(obj, KEYS_GREEN), -1);
+            boolean modern = obj.contains("\"trafficLightStatus\"") || obj.contains("\"redLightCountDownSeconds\"")
+                    || obj.contains("\"greenLightLastSecond\"") || obj.contains("\"redCountDownSec\"");
+            int[] decoded = decode(rawState, rawCount, rawGreen, modern);
+            int state = decoded[0];
+            int count = decoded[1];
             if (state >= 1 && state <= 3 && count >= 0 && seen.add(dir)) {
                 out.add(new DirLight(dir, state, count));
                 if (out.size() >= 6) break;
@@ -96,6 +103,49 @@ public final class TrafficLights {
         if (s.contains("掉头") || s.contains("调头") || "uturn".equals(s) || "u_turn".equals(s)) return 4;
         Integer n = toInt(s, 0);
         return (n >= 1 && n <= 4) ? n : 0;
+    }
+
+    /**
+     * Canonical Amap 9.5 light status decoding (verified from real-car captures):
+     * 1=red (redLightCountDownSeconds), 4=green (countdown in redLightCountDownSeconds;
+     * greenLightLastSecond is a constant tail value 1..3), -1/2/3/5/6=yellow family,
+     * 0 with positive seconds=yellow, 0 with zeros=off. Returns {canonical 0..3, seconds}.
+     */
+    public static int[] decodeRawStatus(int rawStatus, int rawRed, int rawGreen) {
+        int r = Math.max(0, rawRed), g = Math.max(0, rawGreen);
+        switch (rawStatus) {
+            case 1: return new int[]{1, r};
+            case 4:
+                if (r <= 0 && g >= 1 && g <= 3) return new int[]{3, 0};
+                return new int[]{2, r > 0 ? r : g};
+            case -1: case 2: case 3: case 5: case 6: return new int[]{3, 0};
+            case 0: return (r > 0 || g > 0) ? new int[]{3, 0} : new int[]{0, 0};
+            default:
+                if (r > 0 && g <= 0) return new int[]{1, r};
+                if (g > 0 && r <= 0) return new int[]{2, g};
+                return new int[]{0, 0};
+        }
+    }
+
+    private static int[] decode(String rawState, int rawCount, int rawGreen, boolean modern) {
+        if (rawState == null || rawState.isEmpty()) return new int[]{0, -1};
+        String s = rawState.toLowerCase();
+        boolean numeric = s.matches("-?\\d+");
+        if (numeric) {
+            int raw = toInt(s, 0);
+            if (modern) {
+                // Amap 9.5 enum: 1=red, 4=green (countdown in red field), -1/2/3/5/6=yellow.
+                return decodeRawStatus(raw, Math.max(0, rawCount), Math.max(0, rawGreen));
+            }
+            // Legacy broadcast payloads: 1=red, 2=green, 3=yellow.
+            if (raw == 1) return new int[]{1, Math.max(0, rawCount)};
+            if (raw == 2) return new int[]{2, Math.max(0, rawCount)};
+            if (raw == 3) return new int[]{3, 0};
+            return decodeRawStatus(raw, Math.max(0, rawCount), Math.max(0, rawGreen));
+        }
+        int st = normState(rawState);
+        if (st == 0) return new int[]{0, -1};
+        return new int[]{st, Math.max(0, rawCount)};
     }
 
     private static int normState(String raw) {

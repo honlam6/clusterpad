@@ -25,6 +25,12 @@ public final class RenderPreviewHost {
     }
 
     public static VehicleSignals buildSignals(boolean night) {
+        // Demo ADAS/cruise state (E260S pkt10+0x60/+0x64): ACC active 60 km/h, gap 2, solid cruise.
+        long word60 = (1L << 5) | (60L << 8) | (2L << 16) | (2L << 19);
+        return buildSignals(night, word60, 0L);
+    }
+
+    public static VehicleSignals buildSignals(boolean night, long word60, long word64) {
         byte[] p10 = new byte[112];
         byte[] p11 = new byte[56];
         // Tell-tale lamps: READY + low beam + left turn
@@ -46,6 +52,8 @@ public final class RenderPreviewHost {
         putLe32(p10, 0x48, (prRaw[0] << 16) | (prRaw[1] << 24));
         int tempRaw = 111; // ~32°C on LF
         putLe32(p10, 0x4C, prRaw[2] | (prRaw[3] << 8) | (tempRaw << 24));
+        putLe32(p10, 0x60, (int) word60);
+        putLe32(p10, 0x64, (int) word64);
         p10[0x68] = (byte) (night ? 1 : 0);
         p11[0x04] = 1;
         p11[0x08] = 9;
@@ -75,9 +83,11 @@ public final class RenderPreviewHost {
         st.trafficLightSec = 23;
         st.songTitle = "夜空中最亮的星";
         st.songArtist = "逃跑计划";
-        st.lyricPrev = "每当我找不到存在的意义";
-        st.lyricCurr = "每当我迷失在黑夜里";
-        st.lyricNext = "夜空中最亮的星 请照亮我前行";
+        st.applyLyricWindow(new String[]{
+                "越过谎言去拥抱你", "给我再去相信的勇气", "和会流泪的眼睛",
+                "每当我找不到存在的意义", "每当我迷失在黑夜里", "夜空中最亮的星 请照亮我前行",
+                "我祈祷拥有一颗透明的心灵", "给我再去相信的勇气", "越过谎言去拥抱你"
+        }, 3);
         st.lyricProgressPermille = 420;
         st.lyricTimeElapsed = "01:52";
         st.lyricTimeTotal = "04:12";
@@ -268,6 +278,38 @@ public final class RenderPreviewHost {
             count++;
             System.out.println("wrote " + out.getPath());
         }
+        // 5-line lyric + lane guidance + camera alert + TMC demo
+        ClusterSceneState five = buildScene(true, false);
+        five.applyLyricWindow(new String[]{
+                "越过谎言去拥抱你", "给我再去相信的勇气", "和会流泪的眼睛",
+                "每当我找不到存在的意义", "每当我迷失在黑夜里", "夜空中最亮的星 请照亮我前行",
+                "我祈祷拥有一颗透明的心灵", "和会流泪的眼睛", "给我再去相信的勇气"
+        }, 5);
+        five.laneActive = true;
+        five.laneRecommended = 2;
+        five.laneIcons = new int[]{21, 21, 21, 25};
+        five.laneTypes = new int[]{1, 1, 1, 2};
+        five.cameraActive = true;
+        five.cameraText = "区间测速 剩300米 限速80";
+        five.cameraLimit = 80;
+        five.tmcActive = true;
+        five.tmcStatus = new int[]{1, 2, 3, 4};
+        five.tmcFrac = new float[]{0.35f, 0.20f, 0.15f, 0.30f};
+        BufferedImage fiveImg = renderStyle(ClusterLayoutConfig.PRESET_HORIZON_PRO, true, five);
+        File fiveOut = new File(outDir, "v6_lyric_5line_nav_demo.png");
+        ImageIO.write(fiveImg, "PNG", fiveOut);
+        count++;
+        System.out.println("wrote " + fiveOut.getPath());
+        // ADAS steering-wheel / lane-departure / set-speed demo
+        ClusterSceneState adas = buildScene(true, false);
+        long w60 = (2L << 5) | (80L << 8) | (3L << 16) | (4L << 19) | (10L << 24);
+        long w64 = (1L << 28);
+        adas.signals = buildSignals(true, w60, w64);
+        BufferedImage adasImg = renderStyle(ClusterLayoutConfig.PRESET_AERO_HUD, true, adas);
+        File adasOut = new File(outDir, "v6_adas_demo.png");
+        ImageIO.write(adasImg, "PNG", adasOut);
+        count++;
+        System.out.println("wrote " + adasOut.getPath());
         System.out.println("PREVIEWS OK: " + count + " images");
     }
 }

@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v6.4 / 硬解显示引擎固件 v5.0）
+# ClusterPad 交接文档（App v6.5 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,7 +6,7 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2026-12-31（**v6.4：开通 Cloudflare `cluster.honlam.top` Worker 自定义域名并写入 `worker/wrangler.toml`；修复「复古电玩」风格重复道路/车道边线（ECO 下呈两条绿/青线）；GitHub 与 Gitee Release 统一中文更新说明并前置「手动去 GitHub 重新下载」提示**）
+> 最后更新：2027-01-01（**v6.5：修复实车歌词漂移（v5 渲染当前句错取上一句 + LRC `[offset]` / 错版本歌词误匹配）；歌词行数可配置 1/3/5/7/9 行；回归原厂定速巡航/ADAS 指示（pkt10+0x60/+0x64）；原厂 psmap 导航 Info 回调 / 车道 / 电子眼 / 区间测速 / 路况分段 / 高德 9.5 红绿灯解码与跨源仲裁；投屏目标帧率 60fps、JPEG 画质记忆与自适应背压；FOTA 拒绝码诊断增强**）
 
 ---
 
@@ -14,7 +14,7 @@
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | **v6.4**（`versionCode=64`，`versionName="6.4"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
+| 分支与版本 | **v6.5**（`versionCode=65`，`versionName="6.5"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
@@ -34,6 +34,26 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0m v6.5 歌词漂移根因修复、多行歌词（1/3/5/7/9 行）、原厂巡航/ADAS 指示回归与导航增强（2027-01-01）
+- **实车反馈问题根因与修复**：
+  1. **歌词严重漂移**：
+     - **当前句错位**：`Cpv5Transport.syncAppSourcesIntoScene` 把 `NavNotificationService.lastLyricLines()` 的 5 线窗口 `[prev2, prev, cur, next, next2]` 当成 `[prev, cur, next]` 使用，导致 v5 仪表永远显示上一句为“当前句”（整句滞后）。现新增 `NavNotificationService.lastLyricWindow()`（9 线窗口，索引 4 为当前句）与 `ClusterSceneState.applyLyricWindow()` 严格映射；旧 5 线接口保留兼容。
+     - **LRC 时间戳漂移**：`parseLrc` 补全 `[offset:±ms]` 标签、1/2/3 位小数秒、`mm:ss:xx` 冒号分秒、HTML 标签与实体清理、秒数 0..59 校验、最多 240 行；`LyricProviders` 严格匹配（标题变体标记 Live/DJ/Remix/翻唱/伴奏 等与候选不一致直接拒绝、已知时长相差 > 6s 拒绝、双方均有歌手但互不包含拒绝、支持繁体→简体归一化），避免误配错版本/现场版歌词造成整首错位。
+     - **遥测重绘回归**：v6.2 将 `onTelemetry` 的 `dirty = true` 误改为仅 `signalRender()`，导致有流时仅每 400ms/无流每 1500ms 重绘一次；现恢复 `dirty = true` 并按 `minInterval`（歌词/UI/遥测 20Hz）重绘，歌词切换与车速遥测不再卡滞。
+  2. **歌词行数可设置（1/3/5/7/9 行）**：新增 `ClusterStateStore.lyricLines()`（`v6_lyric_lines`，默认 3，兼容旧 `lyric_five_lines`）；`MediaDrawer.drawLyricStack()` 按当前行 ±N 渲染并可自动缩放字号/间距以适配卡片高度；5 行及以上自动隐藏专辑封面给歌词让位；车机 Tab ①「歌词行数：N 行」循环切换；手机控台新增 1/3/5/7/9 按钮；预览新增 `v6_lyric_5line_nav_demo.png`。
+  3. **原厂定速巡航 / ADAS 标志回归**：新增 `DriverAssistState`（纯 Java），按 E260S 原厂反汇编（`0x2018d464`、`0x20199288..0x2019b474`）解析 `pkt10+0x60`（word60）与 `+0x64`（word64）：ACC 状态（5..6）、设定速度（8..15）、跟车间距（16..18）、工作指示（19..21：1 闪烁巡航 / 2 常亮巡航 / 3 灰方向盘 / 4 蓝方向盘 / 5 绿方向盘）、接管提醒（22..23）、限速码（24..28）、记忆领航（29..31）、车道偏离（word64 28..29）、左右车道线类型/颜色等。`CommonWidgetDrawers.telltale()` 在左侧转向箭头之后绘制巡航/领航图标、设定速度 + 跟车条、ADAS 限速牌、车道偏离提示，并在 `LAMP_LAM_OFF` 时显示“车道辅助关”。预览新增 `v6_adas_demo.png`。
+  4. **地图/导航信息不显示**：
+     - `Cpv5Transport.syncAppSourcesIntoScene` 的 `navActive` 放宽为 turn/road/remain/eta 任一非空或车道/电子眼/路况激活即显示导航卡；此前仅有 ETA/剩余里程的报文会被隐藏。
+     - `NavController.acceptSource` 新增 4 秒新鲜度判定：当前源静默 >4s 时其他活跃源可接管（解决高德/原厂地图/双高德切换后 120s 内不刷新）；`clearSource` 在同一源结束时自动回退到另一个仍活跃的源而非直接隐藏卡片。
+     - `PsmapAidlBridge` 新增注册原厂 `NavigationInfoCallback`（tx 10/11）：处理 tx 1 导航启停、4 TBT、5 车道码、6 清除车道、13 路况 JSON；绑定后发送 tx 20 `isGuiding` 查询；Widget 回调 3/4 改为健壮字符串解析并接入车道显示，5/6 启停接入导航卡显示/清除，7 解析出口名。
+     - `NavController.handleAmapJson` 新增协议号：30424（车道）、30435/30436（TMC 分段路况）、80105（电子眼/区间测速）、30200/30005/30425/30426 忽略或补充解析；引导包 30407 内嵌 `trafficLaneInfos`/`cameraInfo`/`tmcInfoList` 同步解析；`TrafficLights` 按高德 9.5 原始状态码（1=红、4=绿且读秒在 `redLightCountDownSeconds`、-1=黄灯过渡、0=灭）规范化，修正绿灯读秒错值。
+     - 导航卡新增：底部车道箭头行（推荐车道高亮）、右上电子眼/区间测速胶囊（区间余程优先取 `cameraDist`，避免 `intervalDistance` 总长导致冻结）、底部 TMC 分段色条。
+  5. **刷写错误码 73/1173 诊断增强**：`FirmwareUpdater` 记录最近一次响应原始字（hex）、拒绝 cmd/sub/errorCode，`DeviceException` 消息包含 `cmd=…/sub=…, errorCode=…, raw=…`；`UpgradeService` 失败结果追加拒绝码与排查提示（P 档/手刹/供电；若已运行同版本固件先用 FAT32 U 盘官方回滚包恢复原厂再刷）。已核对仓库 `cluster_ICsystem_v5.zip` 的 `update.bin` 代码段 SHA-256/钩子/mcuapp 与 manifest 完全一致。**待实车抓取具体拒绝码/原始响应后定位下一步**。
+- **通用性能/投屏增强**：
+  - `StreamingController` 目标帧率上限 30→60；`ClusterStateStore` 新增 `targetFps`（10..60，默认 30）与 `jpegQuality`（60..95，默认 92）；`Cpv5Transport` 渲染循环按目标帧率计算投屏间隔并自适应背压（编码+发送超预算时平滑拉长间隔，恢复时回落）；新增 `JpegBudget`（溢出降 12 档、连续 15 帧安全后 +4 恢复、失败计数）；`/api/state` `liveMetrics` 与手机控台顶部状态新增 fps/JPEG 画质/编码耗时诊断。
+- **外重复审后加固**：闪烁巡航灯（workingIndicator=1）的 500ms 相位纳入场景指纹，静止画面也会正常闪烁；`acceptSource` 仅允许同级或更高级源在 4s 沉默后抢占（低优先级仍等 120s 超时），`clearSource` 只回退到 4s 内活跃的源；旧版广播数值 2=绿灯保持兼容，仅含高德 9.5 字段时才按 1红/4绿/-1黄解码；车机「目标帧率」与手机控台统一写入 `v6_target_fps` 并同步 `StreamingController` 采集帧率；停止投屏时清零自适应背压；psmap 信息回调对异常车道长度忽略而非清空、不再向回调 reply 写数组；`FirmwareUpdater` 每次命令前重置拒绝状态，拒绝码作用域准确；`v6_adas_demo.png` 使用完整遥测数据、黑胶唱针落点移入音轨区、5 行歌词标题与歌词间距加大。
+- **测试/构建**：新增单测：DriverAssistState 位段解码、9 线歌词窗口映射与指纹、JpegBudget 溢出/恢复、LRC offset/小数/HTML 与严格匹配（含繁简）、Nav 跨源抢占/回退/车道/电子眼/区间测速/TMC/高德 9.5 红绿灯；`bash android-app/tests/run_tests.sh` 全部通过；`RenderPreviewHost` 生成 19 张预览并已同步 `docs/previews/v6/`；`build_apk.sh` 构建 **v6.5 / code 65** APK（675,813 B，v3 签名）。**待实车验证**：歌词多行设置、巡航/ADAS 指示、原厂 psmap Info 回调/车道/路况、高德 9.5 红绿灯、60fps 投屏与刷写拒绝码。
 
 ### 2.0l v6.4 自定义域名开通、复古电玩重复线条修复与双端发布说明统一（2026-12-31）
 - **Cloudflare 自定义域名**：已在 `honlam.top` 托管账户下将 `cluster.honlam.top` 绑定为 Worker `clusterpad-stats` 的生产自定义域（自动创建代理 DNS 记录与边缘证书），并在 `worker/wrangler.toml` 新增 `[[routes]] pattern = "cluster.honlam.top", custom_domain = true` 固化配置；`AppConfig.UPDATE_WORKER_URL` 指向的 `https://cluster.honlam.top` 现已生效（`/update/latest` 与 `/update/download/*` 均正常返回）。

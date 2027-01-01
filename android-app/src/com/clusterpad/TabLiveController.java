@@ -21,8 +21,8 @@ public final class TabLiveController {
 
     private Button btnTargetApp, btnCastEngine, btnCast, btnRegion;
     private LinearLayout segPipStyle;
-    private UiComponents.SliderTile slOpacity, slFps, slLyricScale;
-    private Button btnNav, btnLyr, btnAlb;
+    private UiComponents.SliderTile slOpacity, slFps, slJpegQuality, slLyricScale;
+    private Button btnNav, btnLyr, btnAlb, btnLyricLines;
     private CheckBox cbDate;
     private TextView tvMapStatus, tvLyricOffset, tvTripSummary, tvStatsStatus, tvSongInfo;
 
@@ -115,8 +115,15 @@ public final class TabLiveController {
             ClusterStateStore.get().notifyChanged("cast");
         });
         cCast.addView(slOpacity.root);
-        slFps = UiComponents.sliderTile(host, "目标帧率", 10, 30, StreamingController.fps(host), "fps", v -> StreamingController.setFps(host, v));
+        slFps = UiComponents.sliderTile(host, "目标帧率", 10, 60, ClusterStateStore.get().targetFps(host), "fps", v -> {
+            ClusterStateStore.get().setTargetFps(host, v);
+            StreamingController.setFps(host, v);
+        });
         cCast.addView(slFps.root);
+        slJpegQuality = UiComponents.sliderTile(host, "JPEG 画质", 60, 95, ClusterStateStore.get().jpegQuality(host), "%", v -> {
+            ClusterStateStore.get().setJpegQuality(host, v);
+        });
+        cCast.addView(slJpegQuality.root);
 
         tvMapStatus = UiComponents.hint(host, "实时投屏：未开启（推荐先用「去桌面框选」选好区域）");
         cCast.addView(tvMapStatus);
@@ -152,6 +159,14 @@ public final class TabLiveController {
             ClusterStateStore.get().setLyricScale(host, v);
         });
         cMedia.addView(slLyricScale.root);
+        btnLyricLines = UiComponents.chip(host, "歌词行数：" + ClusterStateStore.get().lyricLines(host) + " 行", () -> {
+            int cur = ClusterStateStore.get().lyricLines(host);
+            int next = cur == 1 ? 3 : cur == 3 ? 5 : cur == 5 ? 7 : cur == 7 ? 9 : 1;
+            ClusterStateStore.get().setLyricLines(host, next);
+            refresh();
+            host.setStatus("歌词显示行数：" + next + " 行（1/3/5/7/9 可循环切换）");
+        });
+        cMedia.addView(btnLyricLines);
 
         LinearLayout rLyr = UiComponents.row(host);
         UiComponents.addRow(rLyr, UiComponents.chip(host, "选歌词", host::searchLyricCandidates), 0.24f);
@@ -227,7 +242,7 @@ public final class TabLiveController {
         if (btnCastEngine != null) btnCastEngine.setText("引擎：" + StreamingController.engineLabel(StreamingController.castEngine(host)));
         UiComponents.setSegmented(segPipStyle, StreamingController.pipStyle(host));
         if (slOpacity != null) slOpacity.setValue(StreamingController.pipOpacity(host));
-        if (slFps != null) slFps.setValue(StreamingController.fps(host));
+        if (slFps != null) slFps.setValue(ClusterStateStore.get().targetFps(host));
         boolean casting = StreamingController.isRunning();
         if (btnCast != null) {
             btnCast.setText(casting ? "停止投屏" : "开启投屏");
@@ -249,6 +264,8 @@ public final class TabLiveController {
         UiComponents.styleToggle(btnAlb, ClusterStateStore.get().showAlbum(host));
         if (cbDate != null) cbDate.setChecked(ClusterStateStore.get().showDate(host));
         if (slLyricScale != null) slLyricScale.setValue(ClusterStateStore.get().lyricScale(host));
+        if (slJpegQuality != null) slJpegQuality.setValue(ClusterStateStore.get().jpegQuality(host));
+        if (btnLyricLines != null) btnLyricLines.setText("歌词行数：" + ClusterStateStore.get().lyricLines(host) + " 行");
         if (tvLyricOffset != null) {
             int ms = ClusterStateStore.get().lyricOffsetMs(host);
             tvLyricOffset.setText(ms == 0 ? "0.0s" : String.format(Locale.US, "%+.1fs", ms / 1000f));

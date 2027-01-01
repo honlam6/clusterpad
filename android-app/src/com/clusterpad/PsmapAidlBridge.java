@@ -28,8 +28,12 @@ public class PsmapAidlBridge {
     private static final String PSMAP_SVC = "com.sgmw.navigation.NavigationAidlService";
     private static final String DESC_SVC = "com.sgmw.navigation.NavigationService";
     private static final String DESC_WIDGET_CB = "com.sgmw.navigation.NaviWidgetInfoCallback";
+    private static final String DESC_INFO_CB = "com.sgmw.navigation.NavigationInfoCallback";
 
     // NavigationService transaction codes
+    private static final int TX_REGISTER_INFO_CB = 10;
+    private static final int TX_UNREGISTER_INFO_CB = 11;
+    private static final int TX_IS_GUIDING = 20;
     private static final int TX_REGISTER_WIDGET_CB = 28;
     private static final int TX_UNREGISTER_WIDGET_CB = 29;
     private static final int TX_RETRY_WIDGET_DATA = 30;
@@ -132,6 +136,7 @@ public class PsmapAidlBridge {
                         try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
                         if (reply != null) reply.writeNoException();
                         AppLog.log(ctx, "PSMAP", "onWidgetStartNavi");
+                        NavController.handlePsmapStart(ctx);
                         return true;
                     }
                     case CB_ON_STOP_NAVI: {
@@ -142,21 +147,45 @@ public class PsmapAidlBridge {
                         return true;
                     }
                     case 3: { // onWidgetUpdateLaneInfo(String) — LaneModelWrapper JSON
-                        try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
-                        String s = data.readString();
+                        String[] strs = readRemainingStrings(data, 4);
+                        String laneJson = extractJsonObject(strs);
+                        if (laneJson == null) {
+                            data.setDataPosition(0);
+                            if (data.dataAvail() >= 4) {
+                                data.readInt();
+                                laneJson = extractJsonObject(readRemainingStrings(data, 4));
+                            }
+                        }
                         if (reply != null) reply.writeNoException();
-                        if (s != null && !s.isEmpty()) {
-                            lastUnknown = "lane=" + (s.length() > 80 ? s.substring(0, 80) + "…" : s);
-                            AppLog.log(ctx, "PSMAP", "LaneInfo raw=" + s);
+                        if (laneJson != null) {
+                            lastCallbackAt = SystemClock.elapsedRealtime();
+                            lastUnknown = "lane=" + (laneJson.length() > 80 ? laneJson.substring(0, 80) + "…" : laneJson);
+                            NavController.handlePsmapLane(ctx, laneJson);
+                        } else if (strs.length > 0) {
+                            lastUnknown = "lane=" + (strs[0].length() > 80 ? strs[0].substring(0, 80) + "…" : strs[0]);
                         }
                         return true;
                     }
                     case 4: { // onWidgetHideLaneInfo()
                         try { data.enforceInterface(DESC_WIDGET_CB); } catch (Throwable ignored) {}
                         if (reply != null) reply.writeNoException();
+                        NavController.handlePsmapLaneCodes(ctx, null);
                         return true;
                     }
-                    case 7: // onWidgetUpdateExitDirectionInfo(Bundle)
+                    case 7: { // onWidgetUpdateExitDirectionInfo(Bundle)
+                        try {
+                            data.enforceInterface(DESC_WIDGET_CB);
+                            boolean has = data.readInt() != 0;
+                            if (has) {
+                                android.os.Bundle b = android.os.Bundle.CREATOR.createFromParcel(data);
+                                String exit = b.getString("exitName");
+                                if (exit == null) exit = b.getString("exitNameInfo");
+                                if (exit != null && !exit.isEmpty()) lastUnknown = "exit=" + exit;
+                            }
+                        } catch (Throwable ignored) {}
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
                     case 8: // onWidgetIsBaojun(boolean)
                     case 1: // onWidgetUpdateTbtNextRoadImage(boolean, Bitmap, String)
                     case 9: { // onWidgetUpdateTbtNearRoadImage(boolean, Bitmap, String)
@@ -202,6 +231,86 @@ public class PsmapAidlBridge {
                 }
             } catch (Throwable t) {
                 AppLog.log(ctx, "PSMAP", "callback code=" + code + " err=" + t.getMessage());
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    };
+
+    /** NavigationInfoCallback (tx 10): start/stop, TBT, lane codes, route length, traffic. */
+    private final Binder infoCallback = new Binder() {
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == INTERFACE_TRANSACTION) {
+                reply.writeString(DESC_INFO_CB);
+                return true;
+            }
+            try {
+                switch (code) {
+                    case 1: {
+                        data.enforceInterface(DESC_INFO_CB);
+                        boolean active = data.readInt() != 0;
+                        if (reply != null) reply.writeNoException();
+                        lastCallbackAt = SystemClock.elapsedRealtime();
+                        if (active) NavController.handlePsmapStart(ctx);
+                        else NavController.clearSource(ctx, NavController.SRC_PSMAP, "psmap info active=false");
+                        return true;
+                    }
+                    case 4: {
+                        data.enforceInterface(DESC_INFO_CB);
+                        String road = data.readString();
+                        int seg = data.readInt();
+                        int dist = data.readInt();
+                        int sec = data.readInt();
+                        if (reply != null) reply.writeNoException();
+                        lastCallbackAt = SystemClock.elapsedRealtime();
+                        if (seg >= 0 || dist >= 0 || (road != null && !road.isEmpty())) {
+                            NavController.handlePsmapTbt(ctx, seg, road, dist, sec);
+                        }
+                        return true;
+                    }
+                    case 5: {
+                        data.enforceInterface(DESC_INFO_CB);
+                        int size = data.readInt();
+                        if (size < 0 || size > NavController.MAX_LANES) {
+                            if (reply != null) reply.writeNoException();
+                            return true; // malformed packet: ignore instead of clearing lanes
+                        }
+                        int[] codes = size == 0 ? null : new int[size];
+                        for (int i = 0; i < size; i++) codes[i] = data.readInt();
+                        if (reply != null) reply.writeNoException();
+                        lastCallbackAt = SystemClock.elapsedRealtime();
+                        NavController.handlePsmapLaneCodes(ctx, codes);
+                        return true;
+                    }
+                    case 6: {
+                        data.enforceInterface(DESC_INFO_CB);
+                        if (reply != null) reply.writeNoException();
+                        NavController.handlePsmapLaneCodes(ctx, null);
+                        return true;
+                    }
+                    case 12: {
+                        data.enforceInterface(DESC_INFO_CB);
+                        long length = data.readLong();
+                        if (reply != null) reply.writeNoException();
+                        return true;
+                    }
+                    case 13: {
+                        data.enforceInterface(DESC_INFO_CB);
+                        String raw = data.readString();
+                        long remaining = data.dataAvail() >= 8 ? data.readLong() : -1L;
+                        if (reply != null) reply.writeNoException();
+                        lastCallbackAt = SystemClock.elapsedRealtime();
+                        NavController.handlePsmapTraffic(ctx, raw, remaining);
+                        return true;
+                    }
+                    default:
+                        if (code >= FIRST_CALL_TRANSACTION && code <= 20) {
+                            if (reply != null) reply.writeNoException();
+                            return true;
+                        }
+                }
+            } catch (Throwable t) {
+                AppLog.log(ctx, "PSMAP", "info callback code=" + code + " err=" + t.getMessage());
             }
             return super.onTransact(code, data, reply, flags);
         }
@@ -329,6 +438,40 @@ public class PsmapAidlBridge {
             return;
         }
 
+        // Register the NavigationInfoCallback (TBT/lane codes/traffic). Older ROMs may not
+        // expose it; failure is non-fatal and the widget callback still works.
+        Parcel di = Parcel.obtain();
+        Parcel ri = Parcel.obtain();
+        try {
+            di.writeInterfaceToken(DESC_SVC);
+            di.writeStrongBinder(infoCallback);
+            svc.transact(TX_REGISTER_INFO_CB, di, ri, 0);
+            ri.readException();
+            AppLog.log(ctx, "PSMAP", "registerNavigationInfoCallback 成功");
+        } catch (Throwable t) {
+            AppLog.log(ctx, "PSMAP", "registerNavigationInfoCallback 不支持: " + t.getMessage());
+        } finally {
+            di.recycle();
+            ri.recycle();
+        }
+
+        // Query guiding state (tx 20) so binding mid-navigation still shows the card.
+        Parcel dg = Parcel.obtain();
+        Parcel rg = Parcel.obtain();
+        try {
+            dg.writeInterfaceToken(DESC_SVC);
+            if (svc.transact(TX_IS_GUIDING, dg, rg, 0) && rg.dataAvail() >= 4) {
+                rg.readException();
+                if (rg.dataAvail() >= 4 && rg.readInt() != 0) {
+                    NavController.handlePsmapStart(ctx);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            dg.recycle();
+            rg.recycle();
+        }
+
         // Request initial widget state
         Parcel d2 = Parcel.obtain();
         Parcel r2 = Parcel.obtain();
@@ -355,6 +498,18 @@ public class PsmapAidlBridge {
         } finally {
             data.recycle();
             reply.recycle();
+        }
+        Parcel di = Parcel.obtain();
+        Parcel ri = Parcel.obtain();
+        try {
+            di.writeInterfaceToken(DESC_SVC);
+            di.writeStrongBinder(infoCallback);
+            svc.transact(TX_UNREGISTER_INFO_CB, di, ri, 0);
+            ri.readException();
+        } catch (Throwable ignored) {
+        } finally {
+            di.recycle();
+            ri.recycle();
         }
     }
 

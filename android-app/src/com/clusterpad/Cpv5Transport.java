@@ -79,6 +79,12 @@ public final class Cpv5Transport {
     private volatile boolean nativeJpegDisabled = false;
     private volatile boolean lastSentNative = false;
     private volatile int errFramesAtNativeSend = 0;
+    private final JpegBudget jpegBudget = new JpegBudget(92);
+    private volatile long lastEncodeMs = 0L;
+    private volatile long lastSendMs = 0L;
+    private volatile float avgEncodeMs = 0f;
+    private volatile int lastJpegQuality = 92;
+    private volatile long adaptiveExtraMs = 0L;
 
     private volatile ServerSocket ctrlServer, vidServer;
     private volatile Socket ctrlSock, vidSock;
@@ -110,6 +116,15 @@ public final class Cpv5Transport {
     public ClusterLayoutConfig getLayout() { return layout; }
     public ClusterSceneState getScene() { return scene; }
     public boolean isNativeJpegActive() { return NativeJpeg.available() && !nativeJpegDisabled && isJpegNativeEnabled(); }
+    public long getLastEncodeMs() { return lastEncodeMs; }
+    public long getLastSendMs() { return lastSendMs; }
+    public float getAvgEncodeMs() { return avgEncodeMs; }
+    public int getLastJpegQuality() { return lastJpegQuality; }
+    public int getJpegOverflows() { return jpegBudget.totalOverflows(); }
+    public int getTargetFps() {
+        Context ctx = appCtx;
+        return ctx == null ? 30 : ClusterStateStore.get().targetFps(ctx);
+    }
 
     private boolean isJpegNativeEnabled() {
         Context ctx = appCtx;
@@ -557,6 +572,7 @@ public final class Cpv5Transport {
             scene.clusterConnected = ctrlConnected && vidConnected;
         }
         if (prevActive != clusterVideoActive) updateConnState();
+        dirty = true; // telemetry changed: let the render loop apply minInterval pacing
         signalRender(); // wake render loop; fingerprint decides whether to redraw
     }
 
@@ -641,10 +657,24 @@ public final class Cpv5Transport {
             ClusterStateStore.get().applyToScene(ctx, scene);
         }
 
+        // Lane guidance, camera alert and segmented traffic from NavController
+        scene.laneActive = NavController.isLaneActive();
+        scene.laneRecommended = NavController.lastLaneRecommended();
+        scene.laneIcons = NavController.lastLaneIcons();
+        scene.laneTypes = NavController.lastLaneTypes();
+        scene.cameraActive = NavController.isCameraActive();
+        scene.cameraText = NavController.lastCameraText();
+        scene.cameraLimit = NavController.lastCameraLimit();
+        scene.tmcActive = NavController.isTmcActive();
+        scene.tmcStatus = NavController.lastTmcStatus();
+        scene.tmcFrac = NavController.lastTmcFrac();
+
         // NavController live state (all 8 turn codes)
         String[] nav = NavController.lastNavState();
         boolean navVis = NavController.isCardVisible();
-        scene.navActive = navVis && nav != null && nav.length >= 5 && (!nav[1].isEmpty() || !nav[2].isEmpty());
+        scene.navActive = (navVis && nav != null && nav.length >= 5
+                && (!nav[1].isEmpty() || !nav[2].isEmpty() || !nav[3].isEmpty() || !nav[4].isEmpty()))
+                || scene.laneActive || scene.cameraActive || scene.tmcActive;
         if (scene.navActive) {
             String ic = nav[0] != null ? nav[0] : "";
             scene.navTurnCode = turnCodeForIcon(ic);
@@ -673,13 +703,11 @@ public final class Cpv5Transport {
             scene.trafficLightActive = false;
         }
 
-        // Lyrics, song metadata, album art & progress from NavNotificationService
-        String[] lyr = NavNotificationService.lastLyricLines();
-        if (lyr != null && lyr.length >= 3) {
-            scene.lyricPrev = lyr[0] != null ? lyr[0] : "";
-            scene.lyricCurr = lyr[1] != null ? lyr[1] : "";
-            scene.lyricNext = lyr[2] != null ? lyr[2] : "";
-        }
+        // Lyrics, song metadata, album art & progress from NavNotificationService.
+        // lastLyricWindow() returns 9 entries: index 4 is the CURRENT line (offsets -4..+4).
+        String[] lyr = NavNotificationService.lastLyricWindow();
+        int lyricLines = ClusterStateStore.get().lyricLines(ctx);
+        scene.applyLyricWindow(lyr, lyricLines);
         String sTitle = NavNotificationService.lastSongTitle();
         String sArtist = NavNotificationService.lastSongArtist();
         scene.songTitle = sTitle != null ? sTitle : "";
@@ -745,7 +773,13 @@ public final class Cpv5Transport {
                 boolean streaming = (vos != null && displayEnabled);
                 boolean casting = scene.hasPip();
                 boolean animating = isAnimating(now);
-                long minInterval = animating ? 66L : (streaming ? (casting ? 33L : 45L) : 100L);
+                int targetFps = 30;
+                Context rctx = appCtx;
+                if (rctx != null) targetFps = ClusterStateStore.get().targetFps(rctx);
+                long castInterval = Math.max(16L, 1000L / Math.max(10, targetFps));
+                if (!casting) adaptiveExtraMs = 0L;
+                long baseInterval = animating ? 66L : (streaming ? (casting ? castInterval + adaptiveExtraMs : 45L) : 100L);
+                long minInterval = baseInterval;
                 long sinceRender = now - lastRenderMs;
                 boolean due = dirty || animating || (streaming && sinceRender >= 400L) || sinceRender >= 1500L;
                 if (!due) {
@@ -803,9 +837,16 @@ public final class Cpv5Transport {
                 }
 
                 if (streaming) {
-                    if (encodeFrame(bm, baos, casting)) {
+                    long encStart = SystemClock.elapsedRealtime();
+                    boolean encodedOk = encodeFrame(bm, baos, casting);
+                    long encEnd = SystemClock.elapsedRealtime();
+                    lastEncodeMs = encEnd - encStart;
+                    avgEncodeMs = avgEncodeMs <= 0f ? lastEncodeMs : (avgEncodeMs * 0.85f + lastEncodeMs * 0.15f);
+                    if (encodedOk) {
                         long sentAt = SystemClock.elapsedRealtime();
                         boolean ok = sendEncoded(vos, txHdr, encodedRaw, encodedLen, sentAt);
+                        long sendEnd = SystemClock.elapsedRealtime();
+                        lastSendMs = sendEnd - sentAt;
                         if (ok) {
                             byte[] lb = lastJpegBuf;
                             if (lb.length < encodedLen) {
@@ -822,6 +863,16 @@ public final class Cpv5Transport {
                             lastSentMs = sentAt;
                             fpsCount++;
                         }
+                        // Adaptive backpressure: if encode+send exceeds the frame budget,
+                        // stretch the interval gradually (up to +120 ms) and recover slowly.
+                        long workMs = lastEncodeMs + lastSendMs;
+                        if (workMs > Math.max(8L, castInterval - 2L) && casting) {
+                            adaptiveExtraMs = Math.min(120L, adaptiveExtraMs + Math.max(2L, workMs / 4L));
+                        } else if (adaptiveExtraMs > 0L) {
+                            adaptiveExtraMs = Math.max(0L, adaptiveExtraMs - 4L);
+                        }
+                    } else {
+                        jpegBudget.onFailure();
                     }
                 }
 
@@ -870,20 +921,27 @@ public final class Cpv5Transport {
      *  - uses WP7 native 4:2:2/4:4:4 encoder when available, else Bitmap.compress 4:2:0.
      */
     private boolean encodeFrame(Bitmap bm, DirectBaos baos, boolean casting) {
-        int[] qualities = casting ? new int[]{ 90, 86, 82, 78, 74 } : new int[]{ 92, 86, 78 };
+        int targetQ = 92;
+        Context ctx = appCtx;
+        if (ctx != null) targetQ = ClusterStateStore.get().jpegQuality(ctx);
+        jpegBudget.syncBaseQuality(targetQ);
+        int[] qualities = jpegBudget.qualityLadder(casting ? 5 : 3);
         int targetKb = casting ? 235 : 245;
         boolean useNative = NativeJpeg.available() && !nativeJpegDisabled && isJpegNativeEnabled();
         if (useNative) {
             int chroma = getJpegChromaMode();
-            int bestLen = -1;
+            int bestLen = -1, bestQ = qualities[0];
             for (int q : qualities) {
                 int n = NativeJpeg.encode(bm, q, chroma, nativeOut);
                 if (n <= 0) { bestLen = -1; break; }
                 bestLen = n;
+                bestQ = q;
                 if (n <= targetKb * 1024 || q == qualities[qualities.length - 1]) {
                     encodedRaw = nativeOut;
                     encodedLen = n;
                     encodedNative = true;
+                    lastJpegQuality = q;
+                    if (n > targetKb * 1024) jpegBudget.onOverflow(q); else jpegBudget.onSuccess(q, n);
                     return n <= Cpv5Protocol.MAX_PAYLOAD;
                 }
             }
@@ -891,21 +949,29 @@ public final class Cpv5Transport {
                 encodedRaw = nativeOut;
                 encodedLen = bestLen;
                 encodedNative = true;
+                lastJpegQuality = bestQ;
+                if (bestLen > targetKb * 1024) jpegBudget.onOverflow(bestQ); else jpegBudget.onSuccess(bestQ, bestLen);
                 return true;
             }
         }
-        int chosenLen = 0;
+        int chosenLen = 0, chosenQ = qualities[0];
         for (int q : qualities) {
             baos.reset();
             bm.compress(Bitmap.CompressFormat.JPEG, q, baos);
             int n = baos.size();
             chosenLen = n;
+            chosenQ = q;
             if (n <= targetKb * 1024 || q == qualities[qualities.length - 1]) break;
         }
-        if (chosenLen <= 0 || chosenLen > Cpv5Protocol.MAX_PAYLOAD) return false;
+        if (chosenLen <= 0 || chosenLen > Cpv5Protocol.MAX_PAYLOAD) {
+            jpegBudget.onFailure();
+            return false;
+        }
         encodedRaw = baos.rawBuf();
         encodedLen = chosenLen;
         encodedNative = false;
+        lastJpegQuality = chosenQ;
+        if (chosenLen > targetKb * 1024) jpegBudget.onOverflow(chosenQ); else jpegBudget.onSuccess(chosenQ, chosenLen);
         return true;
     }
 

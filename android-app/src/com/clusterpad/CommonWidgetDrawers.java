@@ -150,7 +150,8 @@ public final class CommonWidgetDrawers {
         if (sig.hasLamp(VehicleSignals.LAMP_CHRG_LINE))        addLabel(n++, "已插枪", pal.accent);
         if (sig.hasLamp(VehicleSignals.LAMP_BATT_HEAT))        addLabel(n++, "加热", pal.warn);
         if (sig.hasLamp(VehicleSignals.LAMP_BRAKE_RED) || sig.hasLamp(VehicleSignals.LAMP_BRAKE_EBD)) addLabel(n++, "制动故障", pal.danger);
-        if (n == 0) return;
+        if (sig.hasLamp(VehicleSignals.LAMP_LAM_OFF))            addLabel(n++, "车道辅助关", pal.warn);
+        if (n == 0 && (sig.assist == null || !sig.assist.hasAnyVisual())) return;
 
         float size = 14.5f;
         for (int i = 0; i < n; i++) {
@@ -162,7 +163,13 @@ public final class CommonWidgetDrawers {
         // Centered warning capsule cluster (bounded so it never touches the turn arrows)
         float maxTotal = 760f;
         float cx = 640f - Math.min(totalW, maxTotal) * 0.5f;
-        float endX = cx + maxTotal;
+        // ADAS / cruise cluster anchored after the left turn arrow; warnings start after it.
+        float adasEnd = drawDriverAssist(ctx, r, cx - 10f);
+        if (adasEnd > 0f && n > 0 && adasEnd + 8f > cx) {
+            cx = adasEnd + 8f;
+        }
+        if (n == 0) return;
+        float endX = Math.min(1000f, cx + maxTotal);
         for (int i = 0; i < n; i++) {
             float pw = wBuf[i];
             if (cx + pw > endX) break;
@@ -181,6 +188,96 @@ public final class CommonWidgetDrawers {
         if (idx >= lblBuf.length) return;
         lblBuf[idx] = s;
         colBuf[idx] = col;
+    }
+
+    /**
+     * Cruise / ADAS indicator cluster decoded from pkt10+0x60/+0x64 (DriverAssistState):
+     * working indicator (blinking/solid cruise or steering-wheel states), set speed,
+     * following-gap bars, lane-departure warning and road speed-limit code.
+     * Returns the right edge x used (0 when nothing is drawn).
+     */
+    private float drawDriverAssist(RenderCtx ctx, WidgetRect r, float limitRight) {
+        VehicleSignals sig = ctx.st.signals;
+        DriverAssistState da = sig != null ? sig.assist : null;
+        if (da == null || !da.hasAnyVisual()) return 0f;
+        ClusterCanvas c = ctx.c;
+        ClusterPalette pal = ctx.pal;
+        float cy = r.y + r.h * 0.5f;
+        float x = 58f;
+        float maxRight = Math.min(limitRight, 420f);
+        // Working indicator glyph (22px)
+        if (da.hasWorkingIndicator()) {
+            int col;
+            switch (da.workingIndicator) {
+                case 1: case 2: col = pal.isNight ? 0xFF7DD3FC : 0xFF0369A1; break;
+                case 3: col = pal.isNight ? 0xFF94A3B8 : 0xFF64748B; break;
+                case 4: col = pal.isNight ? 0xFF60A5FA : 0xFF2563EB; break;
+                default: col = pal.isNight ? 0xFF34D399 : 0xFF059669; break;
+            }
+            boolean on = da.indicatorOnAt(ctx.timeMs);
+            if (on) {
+                c.drawCircle(x + 12f, cy, 14f, f(ClusterPalette.withAlpha(col, pal.isNight ? 0.22f : 0.16f)));
+                if (da.workingIndicator == 1 || da.workingIndicator == 2) {
+                    // Cruise control: gauge arc + needle
+                    c.drawArc(x + 3f, cy - 9f, x + 21f, cy + 9f, 200f, 140f, false, s(col, 2.2f));
+                    c.drawLine(x + 12f, cy + 2f, x + 17f, cy - 4f, s(col, 2.0f));
+                    c.drawCircle(x + 12f, cy + 2f, 2.0f, f(col));
+                } else {
+                    // Steering wheel / pilot states (P gray, B blue, G green)
+                    c.drawCircle(x + 12f, cy, 8.5f, s(col, 2.0f));
+                    c.drawLine(x + 3.5f, cy - 1f, x + 20.5f, cy - 1f, s(col, 2.0f));
+                    c.drawLine(x + 12f, cy - 1f, x + 12f, cy + 8f, s(col, 2.0f));
+                }
+            }
+            x += 30f;
+        }
+        // Set speed + gap bars
+        int setKmh = da.setSpeedKmh();
+        if (setKmh > 0) {
+            int style = da.setSpeedStyle();
+            int col = style == 2 ? (pal.isNight ? 0xFF94A3B8 : 0xFF64748B)
+                    : (style == 3 ? (pal.isNight ? 0xFF60A5FA : 0xFF1D4ED8) : (pal.isNight ? 0xFF7DD3FC : 0xFF0369A1));
+            String num = String.valueOf(setKmh);
+            ClusterPaint np = t(16f, col, ClusterPaint.TF_DIGIT, ClusterPaint.ALIGN_LEFT);
+            float nw = c.measureText(num, np);
+            if (x + nw + 30f > maxRight) return x;
+            c.drawText(num, x, cy + 5.5f, np);
+            ClusterPaint up = t(10f, col, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
+            c.drawText("km/h", x + nw + 3f, cy + 4.5f, up);
+            x += nw + 34f;
+            int gapN = da.followingGap();
+            if (gapN > 0) {
+                for (int i = 0; i < 4; i++) {
+                    int bc = i < gapN ? col : ClusterPalette.withAlpha(col, 0.28f);
+                    c.drawRoundRect(x + i * 5.5f, cy + 4f - (i + 1) * 2.2f, x + i * 5.5f + 3.5f,
+                            cy + 5f, 1.4f, 1.4f, f(bc));
+                }
+                x += 26f;
+            }
+        }
+        // Road speed-limit code (ADAS sign recognition)
+        int limit = da.speedLimitKmh();
+        if (limit > 0 && x + 30f <= maxRight) {
+            c.drawCircle(x + 11f, cy, 11f, f(0xFFFFFFFF));
+            c.drawCircle(x + 11f, cy, 10f, s(0xFFE11D48, 2.2f));
+            c.drawText(String.valueOf(limit), x + 11f, cy + 4.2f,
+                    t(11.5f, 0xFF0F172A, ClusterPaint.TF_DIGIT, ClusterPaint.ALIGN_CENTER));
+            x += 28f;
+        }
+        // Lane departure warning
+        if (da.laneDeparture != 0 && x + 70f <= maxRight) {
+            int col = da.laneDeparture == 1 ? pal.danger : pal.warn;
+            String txt = "车道偏离";
+            ClusterPaint lp = t(13f, col, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_CENTER);
+            float tw = c.measureText(txt, lp) + 16f;
+            if (x + tw <= maxRight) {
+                c.drawRoundRect(x, cy - 11f, x + tw, cy + 11f, 11f, 11f,
+                        f(ClusterPalette.withAlpha(col, pal.isNight ? 0.22f : 0.14f)));
+                c.drawText(txt, x + tw * 0.5f, cy + 4.5f, lp);
+                x += tw + 6f;
+            }
+        }
+        return x;
     }
 
     public void turnChevron(ClusterCanvas c, float cx, float cy, boolean left, boolean on, ClusterPalette pal) {
@@ -470,11 +567,148 @@ public final class CommonWidgetDrawers {
         float roadMax = large ? maxW : Math.max(50f, maxW - Math.min(dw, maxW * 0.55f));
         c.drawText(ClusterTypography.ellipsize(c, rp, st.navNextRoad, roadMax), roadX, roadY, rp);
 
-        float bottomY = r.y + r.h - (large ? 22f : 16f);
+        boolean hasLanes = st.laneActive && st.laneIcons != null && st.laneIcons.length > 0;
+        float lanesH = hasLanes ? (large ? 36f : 26f) : 0f;
+        float bottomY = r.y + r.h - (large ? 22f : 16f) - lanesH;
         ClusterPaint rp2 = t(large ? 19f : 15f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
         c.drawText(ClusterTypography.ellipsize(c, rp2, st.navRemain, r.w * 0.52f), tx, bottomY, rp2);
         ClusterPaint ep = t(large ? 20f : 16f, pal.accent, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_RIGHT);
         c.drawText(st.navEta, r.x + r.w - 18f, bottomY, ep);
+        drawLaneStrip(ctx, r, lanesH, large);
+        drawCameraPill(ctx, r, large);
+        drawTmcBar(ctx, r);
+    }
+
+    /** Lane guidance row rendered at the bottom of the nav card. */
+    private void drawLaneStrip(RenderCtx ctx, WidgetRect r, float lanesH, boolean large) {
+        ClusterSceneState st = ctx.st;
+        if (!st.laneActive || st.laneIcons == null || st.laneIcons.length == 0) return;
+        ClusterCanvas c = ctx.c;
+        ClusterPalette pal = ctx.pal;
+        int n = Math.min(st.laneIcons.length, 8);
+        float boxW = large ? 32f : 25f;
+        float totalW = n * boxW;
+        float startX = r.x + (r.w - totalW) * 0.5f;
+        float top = r.y + r.h - lanesH - (large ? 12f : 10f);
+        float h = lanesH;
+        for (int i = 0; i < n; i++) {
+            int icon = st.laneIcons[i];
+            if (icon == 255) continue;
+            boolean advised = i == st.laneRecommended;
+            int type = (st.laneTypes != null && i < st.laneTypes.length) ? st.laneTypes[i] : 0;
+            if (type <= 0 || type > 6) type = laneTypeForIcon(icon);
+            float cx = startX + i * boxW + boxW * 0.5f;
+            if (advised) {
+                c.drawRoundRect(cx - boxW * 0.5f + 2f, top - 2f, cx + boxW * 0.5f - 2f, top + h - 2f,
+                        7f, 7f, f(ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.22f : 0.14f)));
+            }
+            int col = advised ? pal.accent : (pal.isNight ? 0x99CBD5E1 : 0xAA475569);
+            drawLaneArrow(c, cx, top + h * 0.5f, Math.min(boxW - 8f, h - 8f), type, col, advised);
+        }
+    }
+
+    private static int laneTypeForIcon(int icon) {
+        switch (icon) {
+            case 21: return 1;
+            case 25: return 2;
+            case 23: return 3;
+            case 24: return 5;
+            case 22: return 6;
+            default: return 1;
+        }
+    }
+
+    /** Minimal lane-direction arrow: 1 straight, 2 left, 3 right, 4 left+straight, 5 right+straight, 6 u-turn. */
+    private void drawLaneArrow(ClusterCanvas c, float cx, float cy, float size, int type, int col, boolean advised) {
+        float k = size / 16f;
+        ClusterPaint p = s(col, advised ? 2.4f : 1.8f);
+        float topY = cy - 8f * k, botY = cy + 8f * k;
+        switch (type) {
+            case 2: { // left
+                c.drawLine(cx + 3f * k, botY, cx + 3f * k, cy - 1f * k, p);
+                c.drawLine(cx + 3f * k, cy - 1f * k, cx - 4f * k, cy - 1f * k, p);
+                c.drawLine(cx - 4f * k, cy - 1f * k, cx - 0.5f * k, cy - 5f * k, p);
+                c.drawLine(cx - 4f * k, cy - 1f * k, cx - 0.5f * k, cy + 3f * k, p);
+                break;
+            }
+            case 3: { // right
+                c.drawLine(cx - 3f * k, botY, cx - 3f * k, cy - 1f * k, p);
+                c.drawLine(cx - 3f * k, cy - 1f * k, cx + 4f * k, cy - 1f * k, p);
+                c.drawLine(cx + 4f * k, cy - 1f * k, cx + 0.5f * k, cy - 5f * k, p);
+                c.drawLine(cx + 4f * k, cy - 1f * k, cx + 0.5f * k, cy + 3f * k, p);
+                break;
+            }
+            case 4: // left + straight
+                c.drawLine(cx, botY, cx, topY, p);
+                c.drawLine(cx, topY, cx - 4f * k, topY + 4f * k, p);
+                c.drawLine(cx, topY, cx + 4f * k, topY + 4f * k, p);
+                c.drawLine(cx, cy + 2f * k, cx - 5f * k, cy + 2f * k, p);
+                c.drawLine(cx - 5f * k, cy + 2f * k, cx - 2f * k, cy - 1f * k, p);
+                break;
+            case 5: // right + straight
+                c.drawLine(cx, botY, cx, topY, p);
+                c.drawLine(cx, topY, cx - 4f * k, topY + 4f * k, p);
+                c.drawLine(cx, topY, cx + 4f * k, topY + 4f * k, p);
+                c.drawLine(cx, cy + 2f * k, cx + 5f * k, cy + 2f * k, p);
+                c.drawLine(cx + 5f * k, cy + 2f * k, cx + 2f * k, cy - 1f * k, p);
+                break;
+            case 6: { // u-turn
+                c.drawLine(cx + 4f * k, botY, cx + 4f * k, cy - 2f * k, p);
+                c.drawArc(cx - 4f * k, cy - 8f * k, cx + 4f * k, cy + 2f * k, 0f, 180f, false, p);
+                c.drawLine(cx - 4f * k, cy - 2f * k, cx - 4f * k, cy + 2f * k, p);
+                c.drawLine(cx - 4f * k, cy + 2f * k, cx - 7f * k, cy - 1f * k, p);
+                break;
+            }
+            default: // straight
+                c.drawLine(cx, botY, cx, topY, p);
+                c.drawLine(cx, topY, cx - 4f * k, topY + 4f * k, p);
+                c.drawLine(cx, topY, cx + 4f * k, topY + 4f * k, p);
+                break;
+        }
+    }
+
+    /** Camera / interval-speed alert pill at the top-right of the nav card. */
+    private void drawCameraPill(RenderCtx ctx, WidgetRect r, boolean large) {
+        ClusterSceneState st = ctx.st;
+        if (!st.cameraActive || st.cameraText == null || st.cameraText.isEmpty()) return;
+        ClusterCanvas c = ctx.c;
+        ClusterPalette pal = ctx.pal;
+        ClusterPaint cp = t(large ? 15f : 12.5f, pal.warn, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_RIGHT);
+        String txt = ClusterTypography.ellipsize(c, cp, st.cameraText, r.w * 0.48f);
+        float tw = c.measureText(txt, cp);
+        float px = r.x + r.w - 14f;
+        float py = r.y + (large ? 14f : 10f);
+        float ph = large ? 24f : 20f;
+        c.drawRoundRect(px - tw - 12f, py, px + 2f, py + ph, 10f, 10f,
+                f(ClusterPalette.withAlpha(pal.warn, pal.isNight ? 0.20f : 0.14f)));
+        c.drawText(txt, px - 5f, py + (large ? 17f : 14.5f), cp);
+    }
+
+    /** Segmented TMC traffic bar along the bottom edge of the nav card. */
+    private void drawTmcBar(RenderCtx ctx, WidgetRect r) {
+        ClusterSceneState st = ctx.st;
+        if (!st.tmcActive || st.tmcStatus == null || st.tmcStatus.length == 0) return;
+        ClusterCanvas c = ctx.c;
+        ClusterPalette pal = ctx.pal;
+        float sum = 0f;
+        for (int i = 0; i < st.tmcFrac.length; i++) sum += Math.max(0f, st.tmcFrac[i]);
+        if (sum <= 0f) return;
+        float x = r.x + 16f, w = r.w - 32f, y = r.y + r.h - 7f, h = 4f;
+        float cur = x;
+        for (int i = 0; i < st.tmcStatus.length && i < st.tmcFrac.length; i++) {
+            float frac = Math.max(0f, st.tmcFrac[i]) / sum;
+            float seg = Math.max(1f, w * frac);
+            int col;
+            switch (st.tmcStatus[i]) {
+                case 0: case 1: col = pal.regen; break;
+                case 2: col = pal.warn; break;
+                case 3: col = 0xFFF97316; break;
+                case 4: case 5: col = pal.danger; break;
+                default: col = pal.textMuted; break;
+            }
+            c.drawRoundRect(cur, y, Math.min(x + w, cur + seg - 1f), y + h, 2f, 2f, f(col));
+            cur += seg;
+        }
     }
 
     /** Full 8-code navigation turn vector glyphs: 0 straight,1 left,2 right,3 slightL,4 slightR,5 u-turn,6 roundabout,7 arrive. */

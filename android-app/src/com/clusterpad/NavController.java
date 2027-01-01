@@ -56,6 +56,21 @@ public class NavController {
     }
 
     public static final long NAV_TIMEOUT_MS = 120_000L;
+    /** A displayed source silent for this long yields to any other live source. */
+    static final long STALE_SOURCE_MS = 4_000L;
+    static final long LANE_TTL_MS = 12_000L;
+    static final long CAMERA_TTL_MS = 10_000L;
+    static final long TMC_TTL_MS = 15_000L;
+    public static final int MAX_LANES = 8;
+
+    /** Test seam: host JVM tests supply a virtual clock instead of android.os.SystemClock. */
+    public interface Clock { long elapsedRealtime(); }
+    private static volatile Clock testClock = null;
+    static void setClockForTest(Clock c) { testClock = c; }
+    private static long nowMs() {
+        Clock c = testClock;
+        return c != null ? c.elapsedRealtime() : SystemClock.elapsedRealtime();
+    }
     private static volatile String lastBcastSig = "";
     private static volatile long lastBcastAt = 0;
 
@@ -86,11 +101,39 @@ public class NavController {
     // Last card content actually pushed, for the live preview / diagnostics.
     private static volatile String lastIcon = "NavTurn_Straight", lastTurn = "", lastRoad = "", lastRemain = "", lastEta = "";
     private static volatile long lastNavShownAt = 0;
+
+    // Lane guidance (psmap NavigationInfo/Widget callbacks or Amap 30424)
+    private static volatile boolean laneActive = false;
+    private static volatile int laneRecommended = -1;
+    private static volatile int[] laneIcons = new int[0];
+    private static volatile int[] laneTypes = new int[0];
+    private static volatile long laneAt = 0;
+    // Camera / interval-speed alert (Amap 80105 / guide camera fields)
+    private static volatile boolean cameraActive = false;
+    private static volatile String cameraText = "";
+    private static volatile int cameraLimit = 0;
+    private static volatile long cameraAt = 0;
+    // Segmented traffic (TMC 30435/30436 or psmap traffic callback)
+    private static volatile boolean tmcActive = false;
+    private static volatile int[] tmcStatus = new int[0];
+    private static volatile float[] tmcFrac = new float[0];
+    private static volatile long tmcAt = 0;
+
     public static String[] lastNavState() {
         return new String[]{lastIcon, lastTurn, lastRoad, lastRemain, lastEta};
     }
     public static long lastNavShownAt() { return lastNavShownAt; }
     public static boolean isCardVisible() { return cardVisible; }
+    public static boolean isLaneActive() { return laneActive && laneIcons.length > 0; }
+    public static int lastLaneRecommended() { return laneRecommended; }
+    public static int[] lastLaneIcons() { return laneIcons; }
+    public static int[] lastLaneTypes() { return laneTypes; }
+    public static boolean isCameraActive() { return cameraActive; }
+    public static String lastCameraText() { return cameraText; }
+    public static int lastCameraLimit() { return cameraLimit; }
+    public static boolean isTmcActive() { return tmcActive && tmcStatus.length > 0; }
+    public static int[] lastTmcStatus() { return tmcStatus; }
+    public static float[] lastTmcFrac() { return tmcFrac; }
 
     private static final Pattern DIST_PATTERN =
             Pattern.compile("(\\d+(?:\\.\\d+)?\\s*(?:公里|千米|米|km|m))", Pattern.CASE_INSENSITIVE);
@@ -274,7 +317,7 @@ public class NavController {
 
     /** One-line live status of which nav source is currently winning, for the UI. */
     public static String sourceSummary() {
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         Map<String, Long> snap;
         String cur;
         synchronized (NavController.class) {
@@ -304,18 +347,24 @@ public class NavController {
         return sb.toString();
     }
 
-    /** Package/test-visible arbiter: higher priority or expired current wins; equal priority never steals! */
+    /**
+     * Package/test-visible arbiter: higher priority wins; an expired or stale (silent > 4s)
+     * current source yields to any live source; equal-priority fresh sources keep the current
+     * one to avoid flapping between dual navigation apps.
+     */
     static synchronized boolean acceptSource(String source, long now) {
         SOURCE_AT.put(source, now);
         String cur = displayedSource;
-        boolean curActive = false;
+        boolean curActive = false, curFresh = false;
         if (cur != null && !cur.isEmpty()) {
             Long ct = SOURCE_AT.get(cur);
             curActive = ct != null && now - ct < NAV_TIMEOUT_MS;
+            curFresh = ct != null && now - ct < STALE_SOURCE_MS;
         }
         int ps = PRIORITY.containsKey(source) ? PRIORITY.get(source) : 0;
         int pc = cur != null && PRIORITY.containsKey(cur) ? PRIORITY.get(cur) : -1;
-        if (cur == null || cur.isEmpty() || cur.equals(source) || !curActive || ps > pc) {
+        if (cur == null || cur.isEmpty() || cur.equals(source) || !curActive
+                || (ps > pc) || (!curFresh && ps >= pc)) {
             displayedSource = source;
             lastAnyNavAt = now;
             return true;
@@ -323,11 +372,31 @@ public class NavController {
         return false;
     }
 
+    private static synchronized String pickBestActiveSource(long now) {
+        String best = "";
+        int bestPrio = -1;
+        long bestAt = -1;
+        for (Map.Entry<String, Long> e : SOURCE_AT.entrySet()) {
+            long age = now - e.getValue();
+            if (age >= NAV_TIMEOUT_MS || age >= STALE_SOURCE_MS) continue;
+            int p = PRIORITY.containsKey(e.getKey()) ? PRIORITY.get(e.getKey()) : 0;
+            if (p > bestPrio || (p == bestPrio && e.getValue() > bestAt)) {
+                best = e.getKey();
+                bestPrio = p;
+                bestAt = e.getValue();
+            }
+        }
+        return best;
+    }
+
     static synchronized void resetArbiterForTest() {
         SOURCE_AT.clear();
         displayedSource = "";
         lastAnyNavAt = 0;
         cardVisible = false;
+        clearLanes();
+        clearCamera();
+        clearTmc();
     }
 
     static synchronized String currentDisplayedSource() {
@@ -338,6 +407,14 @@ public class NavController {
         if (source == null) return;
         SOURCE_AT.remove(source);
         if (source.equals(displayedSource)) {
+            long now = nowMs();
+            String fallback = pickBestActiveSource(now);
+            if (!fallback.isEmpty()) {
+                displayedSource = fallback;
+                lastAnyNavAt = now;
+                AppLog.log(ctx, "NAV", "导航源结束(" + source + "): " + reason + " -> 切换到备选源 " + fallback);
+                return;
+            }
             displayedSource = "";
             AppLog.log(ctx, "NAV", "导航源结束(" + source + "): " + reason + " -> 隐藏导航卡");
             hideCard(ctx);
@@ -351,7 +428,7 @@ public class NavController {
         if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
         if (distNext < 0 && remainDist <= 0 && (nextRoad == null || nextRoad.isEmpty())) return;
 
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         boolean show = acceptSource(SRC_PSMAP, now);
         lastStructuredNavAt = now;
         if (!show) return;
@@ -399,7 +476,7 @@ public class NavController {
     public static void handleBroadcast(Context ctx, Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         String sig = broadcastSig(intent);
         synchronized (NavController.class) {
             if (sig.equals(lastBcastSig) && now - lastBcastAt < 80L) return;
@@ -434,7 +511,7 @@ public class NavController {
 
         JSONObject dj = parseDataJson(intent);
         int type = intExtra(intent, dj, -1, "KEY_TYPE", "TYPE");
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         dumpRaw(ctx, intent, type, now);
 
         if (type == 10019) {
@@ -526,7 +603,7 @@ public class NavController {
         if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return;
         String action = intent.getAction() == null ? "" : intent.getAction();
         Map<String, Object> m = collect(intent);
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         dumpRaw(ctx, intent, -2, now);
 
         Object active = m.get("active");
@@ -848,7 +925,7 @@ public class NavController {
         if (!sp.getBoolean(ThemeState.KEY_AMAP_NAV, true)) return false;
         A11yParse p = parseAccessibilityTexts(texts);
         if (p == null) return false;
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         boolean show = acceptSource(SRC_A11Y, now);
         lastStructuredNavAt = now;
         if (!show) return true;
@@ -911,7 +988,7 @@ public class NavController {
                 || msg.contains("高架") || msg.contains("辅路") || msg.contains("目的地");
         if (turnDist.isEmpty() && remain.isEmpty() && !hasManeuverWord) return;
 
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         if (now - lastStructuredNavAt < 5000) return;
         if (msg.equals(lastNotification) && cardVisible) {
             if (SRC_NOTIF.equals(displayedSource)) lastAnyNavAt = now;
@@ -966,8 +1043,8 @@ public class NavController {
         f.add(Protocol.setText(Protocol.ID_NAV_ETA, eta));
         f.add(Protocol.setVisible(Protocol.ID_NAV_CARD, true));
         lastIcon = iconRes; lastTurn = turn; lastRoad = road; lastRemain = remain; lastEta = eta;
-        lastNavShownAt = SystemClock.elapsedRealtime();
-        long now = SystemClock.elapsedRealtime();
+        lastNavShownAt = nowMs();
+        long now = nowMs();
         boolean force = !cardVisible || (now - lastNavForceAt >= 15_000L);
         if (force) {
             lastNavForceAt = now;
@@ -1002,28 +1079,46 @@ public class NavController {
                 return;
             }
             if (pid == 80189) {
-                // RspTrafficLightsCountdownInfoModel: per-direction red/green countdown
-                int dir = data.optInt("dir", 1);
-                int state = data.optInt("trafficLightStatus", 0);
-                int red = data.optInt("redLightCountDownSeconds", 0);
-                int green = data.optInt("greenLightLastSecond", 0);
-                int sec = red > 0 ? red : green;
-                if (state >= 1 && state <= 3 && sec >= 0) {
-                    List<TrafficLights.DirLight> lights = new ArrayList<>();
-                    lights.add(new TrafficLights.DirLight(dir, state, sec));
-                    DynInfo.updateTraffic(ctx, lights);
-                }
+                // RspTrafficLightsCountdownInfoModel: Amap 9.5 raw statuses
+                // 1=red, 4=green (countdown in redLightCountDownSeconds), -1=yellow/transition.
+                List<TrafficLights.DirLight> lights = parseTrafficLightPayload(data);
+                if (!lights.isEmpty()) DynInfo.updateTraffic(ctx, lights);
+                return;
+            }
+            if (pid == 30424) {
+                applyAmapLanes(data);
+                return;
+            }
+            if (pid == 30435 || pid == 30436) {
+                applyAmapTmc(data);
+                return;
+            }
+            if (pid == 80105) {
+                applyAmapCamera(data, true);
+                return;
+            }
+            if (pid == 30200 || pid == 30425 || pid == 30426 || pid == 30005) {
+                // state/maneuver-vector/overview packets: handled by dedicated fields if present
+                applyAmapCamera(data, false);
+                applyAmapLanes(data);
                 return;
             }
             // Only accept known guide/TBT/traffic protocolIds (or legacy payloads without protocolId)
             boolean allowedPid = (pid == -1 || pid == 10001 || pid == 10029 || pid == 10054
-                    || pid == 80001 || pid == 80189 || (pid >= 30400 && pid <= 30440));
+                    || pid == 80001 || pid == 80189 || pid == 80105 || pid == 30424
+                    || pid == 30435 || pid == 30436 || (pid >= 30400 && pid <= 30440));
             if (!allowedPid) return;
             String lightsRaw = data.optString("lightsData", data.optString("trafficLightInfos", ""));
             if (!lightsRaw.isEmpty()) {
                 List<TrafficLights.DirLight> lights = TrafficLights.parse(lightsRaw);
                 if (!lights.isEmpty()) DynInfo.updateTraffic(ctx, lights);
+            } else if (data.has("trafficLightInfos") || data.has("lights")) {
+                List<TrafficLights.DirLight> lights = parseTrafficLightPayload(data);
+                if (!lights.isEmpty()) DynInfo.updateTraffic(ctx, lights);
             }
+            applyAmapLanes(data);
+            applyAmapCamera(data, false);
+            applyAmapTmc(data);
             int limit = data.optInt("limitedSpeed", data.optInt("LIMITED_SPEED", data.optInt("cameraSpeed", 0)));
             int curSpd = data.optInt("curSpeed", data.optInt("CUR_SPEED", -1));
             if (limit > 0 || curSpd > 0) DynInfo.updateSpeed(ctx, limit, curSpd);
@@ -1044,7 +1139,7 @@ public class NavController {
             String etaText = firstNonEmpty(data, "etaText", "ETA_TEXT", "eta");
             if (segDis < 0 && routeDis < 0 && nextRoad.isEmpty() && icon < 0) return;
 
-            long now = SystemClock.elapsedRealtime();
+            long now = nowMs();
             boolean show = acceptSource(SRC_AMAP, now);
             lastStructuredNavAt = now;
             if (!show) return;
@@ -1138,12 +1233,353 @@ public class NavController {
         handleAmap(ctx, i);
     }
 
+    // ------------------------------------------------------------ lane / camera / TMC parsing
+    /** Parse Amap 80189 traffic-light JSON (single object or trafficLightInfos/lights array). */
+    private static List<TrafficLights.DirLight> parseTrafficLightPayload(JSONObject data) {
+        List<TrafficLights.DirLight> out = new ArrayList<>();
+        if (data == null) return out;
+        org.json.JSONArray arr = data.optJSONArray("trafficLightInfos");
+        if (arr == null) arr = data.optJSONArray("lights");
+        if (arr != null) {
+            for (int i = 0; i < arr.length() && out.size() < 8; i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                addTrafficLightItem(out, o);
+            }
+            return out;
+        }
+        addTrafficLightItem(out, data);
+        return out;
+    }
+
+    private static void addTrafficLightItem(List<TrafficLights.DirLight> out, JSONObject o) {
+        int dir = o.optInt("dir", o.optInt("direction", 0));
+        if (dir < 0 || dir > 4) dir = 0;
+        int rawStatus = o.optInt("trafficLightStatus", o.optInt("status", 0));
+        int red = o.optInt("redLightCountDownSeconds", o.optInt("redCountDownSec", 0));
+        int green = o.optInt("greenLightLastSecond", o.optInt("greenLastSec", 0));
+        int[] dec = TrafficLights.decodeRawStatus(rawStatus, red, green);
+        if (dec[0] >= 1 && dec[0] <= 3) {
+            out.add(new TrafficLights.DirLight(dir, dec[0], Math.max(0, dec[1])));
+        }
+    }
+
+    /** psmap NavigationInfo callback code 5: integer lane codes (0..89 / 255). */
+    public static void handlePsmapLaneCodes(Context ctx, int[] codes) {
+        if (codes == null || codes.length == 0) { clearLanes(); markDirtySafe(); return; }
+        if (codes.length > MAX_LANES) return;
+        int n = codes.length;
+        int[] icons = new int[n];
+        int[] types = new int[n];
+        int recommended = -1;
+        boolean any = false;
+        for (int i = 0; i < n; i++) {
+            int raw = codes[i];
+            int icon = normalizeLaneIcon(raw);
+            boolean advised = (raw >= 15 && raw <= 29) || (raw >= 56 && raw <= 62)
+                    || (raw >= 30 && raw <= 48) || (raw >= 63 && raw <= 70) || (raw >= 71 && raw <= 83);
+            icons[i] = icon;
+            types[i] = defaultLaneType(icon);
+            if (advised && recommended < 0) recommended = i;
+            if (icon != 255) any = true;
+        }
+        if (!any) { clearLanes(); markDirtySafe(); return; }
+        synchronized (NavController.class) {
+            laneIcons = icons; laneTypes = types; laneRecommended = recommended;
+            laneActive = true; laneAt = nowMs();
+        }
+        markDirtySafe();
+    }
+
+    /** psmap NaviWidgetInfoCallback code 3: LaneModelWrapper JSON. */
+    public static void handlePsmapLane(Context ctx, String rawJson) {
+        if (rawJson == null || rawJson.trim().isEmpty()) return;
+        Map<String, Object> obj = JsonLite.object(rawJson);
+        if (obj == null) return;
+        Object enabled = JsonLite.opt(obj, "trafficLaneEnabled");
+        if (enabled != null && !JsonLite.optBoolean(obj, true, "trafficLaneEnabled")) {
+            clearLanes(); markDirtySafe(); return;
+        }
+        List<Object> back = JsonLite.optArray(obj, "amapBackLane", "backLane");
+        List<Object> front = JsonLite.optArray(obj, "amapFrontLane", "frontLane");
+        List<Object> types = JsonLite.optArray(obj, "frontLaneType");
+        List<Object> primary = back != null ? back : front;
+        if (primary == null) return;
+        int size = primary.size();
+        if (size <= 0 || size > MAX_LANES) return;
+        if (front != null && front.size() != size) return;
+        int[] icons = new int[size];
+        int[] outTypes = new int[size];
+        int recommended = -1;
+        boolean any = false;
+        for (int i = 0; i < size; i++) {
+            int icon = JsonLite.toInt(primary.get(i), 255);
+            if (icon < 0 || (icon > 25 && icon != 255)) return;
+            int f = front != null ? JsonLite.toInt(front.get(i), 255) : 255;
+            if (f < 0 || (f > 25 && f != 255)) return;
+            boolean advised = f != 255 && f != 15 && f != 22;
+            int type = types != null && i < types.size() ? JsonLite.toInt(types.get(i), 0) : 0;
+            if (type < 1 || type > 6) type = defaultLaneType(icon);
+            icons[i] = icon;
+            outTypes[i] = type;
+            if (advised && recommended < 0) recommended = i;
+            if (icon != 255) any = true;
+        }
+        if (!any) { clearLanes(); markDirtySafe(); return; }
+        synchronized (NavController.class) {
+            laneIcons = icons; laneTypes = outTypes; laneRecommended = recommended;
+            laneActive = true; laneAt = nowMs();
+        }
+        markDirtySafe();
+    }
+
+    static void applyAmapLanes(JSONObject data) {
+        if (data != null) applyAmapLanes(data.toString());
+    }
+
+    /** Amap 30424 / guide lane payload (JSON string, host-testable). */
+    static void applyAmapLanes(String rawJson) {
+        Map<String, Object> data = JsonLite.object(rawJson);
+        if (data == null) return;
+        List<Object> arr = JsonLite.optArray(data, "trafficLaneInfos", "laneInfos", "lanes");
+        boolean enabled = true;
+        if (JsonLite.has(data, "trafficLaneEnabled", "enabled", "drive_way_enabled")) {
+            enabled = JsonLite.optBoolean(data, true, "trafficLaneEnabled", "enabled", "drive_way_enabled");
+        }
+        if (!enabled) { clearLanes(); markDirtySafe(); return; }
+        if (arr == null) return;
+        if (arr.isEmpty()) { clearLanes(); markDirtySafe(); return; }
+        int n = Math.min(arr.size(), MAX_LANES);
+        int[] icons = new int[n];
+        int[] types = new int[n];
+        int recommended = -1;
+        boolean any = false;
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> o = JsonLite.asObject(arr.get(i));
+            if (o == null) { icons[i] = 255; continue; }
+            int raw = JsonLite.optInt(o, 255, "trafficLaneIcon", "laneIcon", "trafficLaneBackIcon", "icon");
+            int icon = normalizeLaneIcon(raw);
+            boolean explicit = JsonLite.has(o, "trafficLaneAdvised", "advised", "isAdvised", "recommend");
+            boolean advised = explicit
+                    ? JsonLite.optBoolean(o, false, "trafficLaneAdvised", "advised", "isAdvised", "recommend")
+                    : ((raw >= 30 && raw <= 48) || (raw >= 63 && raw <= 70) || (raw >= 71 && raw <= 83));
+            int type = JsonLite.optInt(o, 0, "trafficLaneType", "laneType");
+            if (type < 1 || type > 6) type = defaultLaneType(icon);
+            icons[i] = icon;
+            types[i] = type;
+            if (advised && recommended < 0) recommended = i;
+            if (icon != 255) any = true;
+        }
+        if (!any) { clearLanes(); markDirtySafe(); return; }
+        synchronized (NavController.class) {
+            laneIcons = icons; laneTypes = types; laneRecommended = recommended;
+            laneActive = true; laneAt = nowMs();
+        }
+        markDirtySafe();
+    }
+
+    /** Simplified 0..89 Amap lane-icon normalisation (matches the Amap 9.5 icon table). */
+    static int normalizeLaneIcon(int raw) {
+        if (raw < 0) return 255;
+        if (raw <= 14) return raw;
+        if (raw <= 29) return raw - 15;
+        if (raw <= 48) {
+            switch (raw) {
+                case 30: case 31: return 2;
+                case 32: case 33: return 4;
+                case 34: case 35: return 6;
+                case 36: case 37: case 38: return 7;
+                case 39: case 40: return 9;
+                case 41: case 42: return 10;
+                case 43: case 44: return 11;
+                case 45: case 46: return 12;
+                default: return 14;
+            }
+        }
+        if (raw <= 53) return raw - 33;
+        if (raw == 54 || raw == 61) return 21;
+        if (raw == 55 || raw == 62) return 23;
+        if (raw <= 60) return raw - 40;
+        if (raw <= 70) {
+            switch (raw) {
+                case 63: return 0;
+                case 64: return 1;
+                case 65: return 3;
+                case 66: return 5;
+                case 67: return 8;
+                case 68: return 13;
+                case 69: return 21;
+                default: return 23;
+            }
+        }
+        if (raw <= 83) {
+            if (raw <= 73) return 16;
+            if (raw <= 75) return 17;
+            if (raw <= 78) return 18;
+            if (raw <= 81) return 19;
+            return 20;
+        }
+        if (raw == 85) return 25;
+        if (raw == 88) return 24;
+        if (raw == 89) return 22;
+        if (raw == 84 || raw == 86 || raw == 87) return 255;
+        return raw;
+    }
+
+    static int defaultLaneType(int icon) {
+        switch (icon) {
+            case 21: return 1; // straight
+            case 25: return 2; // left
+            case 23: return 3; // right
+            case 24: return 5;
+            case 22: return 6; // u-turn
+            default: return 0;
+        }
+    }
+
+    static void applyAmapCamera(JSONObject data, boolean dedicated) {
+        if (data != null) applyAmapCamera(data.toString(), dedicated);
+    }
+
+    /** Amap 80105 / guide cameraInfo: speed camera & interval-speed remaining distance. */
+    static void applyAmapCamera(String rawJson, boolean dedicated) {
+        Map<String, Object> data = JsonLite.object(rawJson);
+        if (data == null) return;
+        Map<String, Object> nested = JsonLite.optObject(data, "cameraInfo", "camera");
+        Map<String, Object> src = nested != null ? nested : data;
+        boolean hasAny = JsonLite.has(src, "cameraType", "cameraDist", "cameraDistance",
+                "intervalDistance", "intervalDis", "cameraShow", "isCameraShow", "cameraActive");
+        if (!hasAny && !dedicated) return;
+        int type = JsonLite.optInt(src, -1, "cameraType", "type");
+        int dist = JsonLite.optInt(src, -1, "cameraDist", "cameraDistance", "distance", "dist");
+        int limit = JsonLite.optInt(src, 0, "cameraSpeed", "limitSpeed", "speed");
+        int interval = JsonLite.optInt(src, 0, "intervalDistance", "intervalDis", "intervalCameraDis");
+        boolean hidden = false;
+        if (JsonLite.has(src, "cameraShow", "isCameraShow", "cameraActive", "active")) {
+            hidden = !JsonLite.optBoolean(src, true, "cameraShow", "isCameraShow", "cameraActive", "active");
+        }
+        if (hidden) { clearCamera(); markDirtySafe(); return; }
+        boolean intervalMode = interval > 0 || (type >= 7 && type <= 9);
+        boolean active = dedicated ? (intervalMode || dist > 0 || type >= 0) : (intervalMode || dist > 0);
+        if (!active) { clearCamera(); markDirtySafe(); return; }
+        // intervalDistance is the total interval length; remaining distance prefers cameraDist.
+        int remain = dist > 0 ? dist : 0;
+        String name = JsonLite.optString(src, "", "breakRuleSubTypeName", "cameraSubTypeName", "cameraName",
+                "cameraTypeName", "breakRuleName");
+        StringBuilder sb = new StringBuilder();
+        if (intervalMode) {
+            sb.append("区间测速");
+            if (remain > 0) sb.append(" 剩").append(fmtDist(remain));
+        } else {
+            if (name.isEmpty()) name = (type == 1 ? "闯红灯拍照" : "测速拍照");
+            sb.append(name);
+            if (dist >= 0) sb.append(" ").append(fmtDist(dist));
+        }
+        if (limit > 0) sb.append(" 限速").append(limit);
+        synchronized (NavController.class) {
+            cameraActive = true;
+            cameraText = sb.toString();
+            cameraLimit = Math.max(0, limit);
+            cameraAt = nowMs();
+        }
+        markDirtySafe();
+    }
+
+    static void applyAmapTmc(JSONObject data) {
+        if (data != null) applyAmapTmc(data.toString());
+    }
+
+    /** Amap 30435/30436 TMC segmented traffic. */
+    static void applyAmapTmc(String rawJson) {
+        Map<String, Object> data = JsonLite.object(rawJson);
+        if (data == null) return;
+        List<Object> arr = JsonLite.optArray(data, "tmcInfoList", "tmcInfo", "items", "segments", "lightBarItems");
+        boolean enabled = true;
+        if (JsonLite.has(data, "tmcEnabled", "enabled")) {
+            enabled = JsonLite.optBoolean(data, true, "tmcEnabled", "enabled");
+        }
+        if (!enabled) { clearTmc(); markDirtySafe(); return; }
+        if (arr == null) return;
+        if (arr.isEmpty()) { clearTmc(); markDirtySafe(); return; }
+        int cap = Math.min(arr.size(), 16);
+        int[] status = new int[cap];
+        double[] weight = new double[cap];
+        double sum = 0;
+        int m = 0;
+        for (int i = 0; i < cap; i++) {
+            Map<String, Object> o = JsonLite.asObject(arr.get(i));
+            if (o == null) continue;
+            int st = JsonLite.optInt(o, -1, "status", "tmcStatus");
+            if (st < 0 || st > 5) continue;
+            int dist = JsonLite.optInt(o, 0, "length", "distance", "tmcDistance");
+            double pct = JsonLite.toDouble(JsonLite.opt(o, "percent"), 0);
+            double w = pct > 0 ? pct : dist;
+            if (w <= 0) continue;
+            status[m] = st;
+            weight[m] = w;
+            sum += w;
+            m++;
+        }
+        if (m == 0) { clearTmc(); markDirtySafe(); return; }
+        int[] outSt = new int[m];
+        float[] outFr = new float[m];
+        for (int i = 0; i < m; i++) {
+            outSt[i] = status[i];
+            outFr[i] = (float) (weight[i] / sum);
+        }
+        synchronized (NavController.class) {
+            tmcStatus = outSt;
+            tmcFrac = outFr;
+            tmcActive = true;
+            tmcAt = nowMs();
+        }
+        markDirtySafe();
+    }
+
+    /** psmap NavigationInfo callback code 13: traffic JSON + remaining distance. */
+    public static void handlePsmapTraffic(Context ctx, String rawJson, long remaining) {
+        if (rawJson == null || rawJson.trim().isEmpty()) return;
+        Map<String, Object> obj = JsonLite.object(rawJson);
+        if (obj != null && JsonLite.has(obj, "tmcEnabled", "enabled")) applyAmapTmc(rawJson);
+        else applyAmapTmc("{\"tmcInfoList\":" + rawJson + "}");
+    }
+
+    private static int optIntFlex(JSONObject o, int def, String... keys) {
+        for (String k : keys) {
+            if (!o.has(k) || o.isNull(k)) continue;
+            Object v = o.opt(k);
+            if (v instanceof Number) return ((Number) v).intValue();
+            if (v instanceof String) {
+                try { return Integer.parseInt(((String) v).trim()); } catch (Exception ignored) {}
+            }
+        }
+        return def;
+    }
+
+    /** psmap start-navigation callback: make the nav card visible before the first TBT update. */
+    public static synchronized void handlePsmapStart(Context ctx) {
+        long now = nowMs();
+        if (acceptSource(SRC_PSMAP, now)) {
+            lastAnyNavAt = now;
+            cardVisible = true;
+            markDirtySafe();
+            AppLog.log(ctx, "NAV", "psmap 开始导航");
+        }
+    }
+
+    private static void markDirtySafe() {
+        try { Cpv5Transport.get().markDirty(); } catch (Throwable ignored) {}
+    }
+
     /** Multi-line navigation diagnostics for the in-app "导航诊断" dialog. */
     public static String diagnostics(Context ctx) {
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         StringBuilder sb = new StringBuilder();
         sb.append("导航卡: ").append(cardVisible ? "显示" : "隐藏")
           .append(" · ").append(sourceSummary()).append('\n');
+        sb.append("车道/电子眼/路况: ").append(isLaneActive() ? ("车道" + laneIcons.length + "条" + (laneRecommended >= 0 ? " 推荐" + (laneRecommended + 1) : "")) : "无车道")
+          .append(" · ").append(cameraActive ? cameraText : "无电子眼")
+          .append(" · ").append(isTmcActive() ? ("路况" + tmcStatus.length + "段") : "无路况").append('\n');
         synchronized (NavController.class) {
             if (SOURCE_AT.isEmpty()) sb.append("各源最近更新: (无)\n");
             for (Map.Entry<String, Long> e : SOURCE_AT.entrySet()) {
@@ -1168,7 +1604,7 @@ public class NavController {
     }
 
     public static void checkTimeout(Context ctx) {
-        long now = SystemClock.elapsedRealtime();
+        long now = nowMs();
         synchronized (NavController.class) {
             List<String> stale = new ArrayList<>();
             for (Map.Entry<String, Long> e : SOURCE_AT.entrySet()) {
@@ -1181,6 +1617,13 @@ public class NavController {
             AppLog.log(ctx, "NAV", "导航超时无更新，自动隐藏导航卡");
             hideCard(ctx);
         }
+        boolean dirty = false;
+        synchronized (NavController.class) {
+            if (laneAt > 0 && now - laneAt > LANE_TTL_MS) { clearLanes(); dirty = true; }
+            if (cameraAt > 0 && now - cameraAt > CAMERA_TTL_MS) { clearCamera(); dirty = true; }
+            if (tmcAt > 0 && now - tmcAt > TMC_TTL_MS) { clearTmc(); dirty = true; }
+        }
+        if (dirty) { try { Cpv5Transport.get().markDirty(); } catch (Throwable ignored) {} }
     }
 
     public static synchronized void hideCard(Context ctx) {
@@ -1190,7 +1633,22 @@ public class NavController {
         lastLogKey = "";
         lastIcon = "NavTurn_Straight"; lastTurn = ""; lastRoad = ""; lastRemain = ""; lastEta = "";
         lastNavShownAt = 0;
+        clearLanes();
+        clearCamera();
+        clearTmc();
         Protocol.fromPrefs(ctx).send(Protocol.setVisible(Protocol.ID_NAV_CARD, false));
+        try { Cpv5Transport.get().markDirty(); } catch (Throwable ignored) {}
+    }
+
+    // ------------------------------------------------------------ lane / camera / TMC helpers
+    static synchronized void clearLanes() {
+        laneActive = false; laneRecommended = -1; laneIcons = new int[0]; laneTypes = new int[0]; laneAt = 0;
+    }
+    static synchronized void clearCamera() {
+        cameraActive = false; cameraText = ""; cameraLimit = 0; cameraAt = 0;
+    }
+    static synchronized void clearTmc() {
+        tmcActive = false; tmcStatus = new int[0]; tmcFrac = new float[0]; tmcAt = 0;
     }
 
     public static String iconName(int icon, int segDis, String road) {

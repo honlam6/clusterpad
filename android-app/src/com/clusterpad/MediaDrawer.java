@@ -26,7 +26,8 @@ public final class MediaDrawer {
         ClusterPalette pal = ctx.pal;
         common.glass(ctx, r, 22f);
         boolean compact = r.h < 120;
-        boolean showArt = st.showAlbum;
+        boolean multi = !compact && st.lyricLineCount >= 5;
+        boolean showArt = st.showAlbum && !multi;
         float artSize = compact ? Math.min(54f, r.h - 24f) : Math.min(56f, Math.min(r.w * 0.20f, r.h * 0.30f));
         float ax = r.x + 16f, ay = r.y + (compact ? (r.h - artSize) * 0.5f : 16f);
         float tx;
@@ -49,22 +50,18 @@ public final class MediaDrawer {
             ClusterPaint lp = common.t(ClusterTypography.navMainSize(16f * lf, 1f), pal.accent, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
             c.drawText(ClusterTypography.ellipsize(c, lp, line, maxW), tx, ay + Math.min(48f, artSize * 0.9f), lp);
         } else {
+            float ty = multi ? (r.y + 24f) : (ay + 22f);
+            float tyArtist = multi ? (r.y + 42f) : (ay + 44f);
             ClusterPaint tp = common.t(19f, pal.textPrimary, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_LEFT);
-            c.drawText(ClusterTypography.ellipsize(c, tp, title, maxW), tx, ay + 22f, tp);
+            c.drawText(ClusterTypography.ellipsize(c, tp, title, maxW), tx, ty, tp);
             ClusterPaint ap = common.t(15f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
-            c.drawText(ClusterTypography.ellipsize(c, ap, st.songArtist, maxW), tx, ay + 44f, ap);
+            c.drawText(ClusterTypography.ellipsize(c, ap, st.songArtist, maxW), tx, tyArtist, ap);
 
             float fullW = r.w - 32f;
-            float ly = showArt ? (ay + artSize + 24f) : (r.y + 66f);
-            float lineGap = Math.max(21f, Math.min(28f, (r.y + r.h - 34f - ly) / 3f));
-            ClusterPaint prev = common.t(15f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
-            c.drawText(ClusterTypography.ellipsize(c, prev, st.lyricPrev, fullW), r.x + 16f, ly, prev);
-            ClusterPaint curr = common.t(ClusterTypography.navMainSize(20f * lf, 1f), pal.textPrimary, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_LEFT);
-            if (common.hasWallpaper(ctx)) curr.shadow(10f, 0f, 2f, 0xAA000000);
-            c.drawText(ClusterTypography.ellipsize(c, curr, st.lyricCurr, fullW), r.x + 16f, ly + lineGap, curr);
-            curr.noShadow();
-            ClusterPaint next = common.t(15f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
-            c.drawText(ClusterTypography.ellipsize(c, next, st.lyricNext, fullW), r.x + 16f, ly + lineGap * 2f, next);
+            float ly = showArt ? (ay + artSize + 18f) : (multi ? (r.y + 58f) : (r.y + 64f));
+            float areaH = Math.max(40f, (r.y + r.h - 30f) - ly);
+            drawLyricStack(ctx, r.x + 16f, ly, fullW, areaH,
+                    ClusterTypography.navMainSize(20f * lf, 1f), 15f, 13f, ClusterPaint.ALIGN_LEFT);
 
             float py = r.y + r.h - 16f;
             drawProgress(c, pal, r.x + 16f, py, fullW, 6f, st.lyricProgressPermille / 1000f);
@@ -92,6 +89,15 @@ public final class MediaDrawer {
         String title = st.songTitle != null && !st.songTitle.isEmpty() ? st.songTitle : "未在播放音乐";
         String line = st.lyricCurr != null && !st.lyricCurr.isEmpty() ? st.lyricCurr : st.songArtist;
         boolean twoLine = r.h >= 76f;
+        if (twoLine && st.lyricLineCount >= 5) {
+            // User asked for 5/7/9 lines: compact styles show a 3-line stack instead of title+line.
+            float areaH = Math.max(30f, r.h - 16f);
+            drawLyricStack(ctx, tx, r.y + 6f, maxW, areaH,
+                    ClusterTypography.navMainSize(15.5f * lf, 1f), 12.5f, 11.5f, ClusterPaint.ALIGN_LEFT);
+            float py = r.y + r.h - 7f;
+            drawProgress(c, pal, tx, py, maxW, 4f, st.lyricProgressPermille / 1000f);
+            return;
+        }
         if (twoLine) {
             ClusterPaint tp = common.t(16f, pal.textPrimary, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_LEFT);
             c.drawText(ClusterTypography.ellipsize(c, tp, title, maxW), tx, r.y + r.h * 0.40f, tp);
@@ -166,8 +172,8 @@ public final class MediaDrawer {
 
         // Tonearm: drops onto the record while playing, lifts when paused
         float px = vx + vr * 0.86f, py = vy - vr * 0.88f;
-        float ex = playing ? (vx + vr * 0.30f) : (vx + vr * 0.78f);
-        float ey = playing ? (vy - vr * 0.14f) : (vy - vr * 0.48f);
+        float ex = playing ? (vx + vr * 0.58f) : (vx + vr * 0.78f);
+        float ey = playing ? (vy - vr * 0.30f) : (vy - vr * 0.48f);
         c.drawCircle(px, py, 11f, fill.fill(pal.isNight ? 0xFF1E293B : 0xFFCBD5E1));
         c.drawCircle(px, py, 11f, stroke.stroke(pal.isNight ? 0x66E2E8F0 : 0x6664748B, 2.2f));
         ClusterPaint arm = stroke.stroke(pal.isNight ? 0xFFDCE6F2 : 0xFF475569, 5f);
@@ -185,22 +191,72 @@ public final class MediaDrawer {
         ClusterPaint ap = common.t(17f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
         c.drawText(ClusterTypography.ellipsize(c, ap, st.songArtist, maxW), lx, r.y + 90f, ap);
 
-        float gap = Math.max(34f, Math.min(42f, (r.h - 152f) / 3f));
-        float ly = r.y + 142f;
-        ClusterPaint prev = common.t(17f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
-        c.drawText(ClusterTypography.ellipsize(c, prev, st.lyricPrev, maxW), lx, ly, prev);
-        ClusterPaint curr = common.t(ClusterTypography.navMainSize(27f * lf, 1f), pal.textPrimary, ClusterPaint.TF_BOLD, ClusterPaint.ALIGN_LEFT);
-        c.drawText(ClusterTypography.ellipsize(c, curr, st.lyricCurr, maxW), lx, ly + gap, curr);
-        ClusterPaint next = common.t(17f, pal.textMuted, ClusterPaint.TF_NORMAL, ClusterPaint.ALIGN_LEFT);
-        c.drawText(ClusterTypography.ellipsize(c, next, st.lyricNext, maxW), lx, ly + gap * 2f, next);
-
         float py2 = r.y + r.h - 30f;
+        float lyTop = r.y + 118f;
+        float lyArea = Math.max(50f, py2 - 16f - lyTop);
+        drawLyricStack(ctx, lx, lyTop, maxW, lyArea,
+                ClusterTypography.navMainSize(27f * lf, 1f), 17f, 14f, ClusterPaint.ALIGN_LEFT);
         drawProgress(c, pal, lx, py2, maxW, 6f, st.lyricProgressPermille / 1000f);
         if (st.lyricTimeElapsed != null && !st.lyricTimeElapsed.isEmpty()) {
             c.drawText(st.lyricTimeElapsed, lx, py2 + 22f, common.t(15f, pal.textMuted, ClusterPaint.TF_DIGIT, ClusterPaint.ALIGN_LEFT));
             if (st.lyricTimeTotal != null && !st.lyricTimeTotal.isEmpty()) {
                 c.drawText(st.lyricTimeTotal, lx + maxW, py2 + 22f, common.t(15f, pal.textMuted, ClusterPaint.TF_DIGIT, ClusterPaint.ALIGN_RIGHT));
             }
+        }
+    }
+
+    /**
+     * Draw a configurable stack of synced lyric lines around the current line:
+     * 1 / 3 / 5 / 7 / 9 lines (ClusterSceneState.lyricLineCount). The current line is bold
+     * and primary-coloured, neighbouring lines are muted, outer lines fade further.
+     */
+    private void drawLyricStack(RenderCtx ctx, float x, float y, float w, float h,
+                                float curSize, float sideSize, float farSize, int align) {
+        ClusterCanvas c = ctx.c;
+        ClusterSceneState st = ctx.st;
+        ClusterPalette pal = ctx.pal;
+        int count = ClusterSceneState.normalizeLyricLines(st.lyricLineCount);
+        int half = (count - 1) / 2;
+        boolean centered = align == ClusterPaint.ALIGN_CENTER;
+        float tx = centered ? x + w * 0.5f : x;
+        // Fit the requested line count inside the available height: scale fonts down to
+        // ~62% when needed, then drop outer lines only if the card is still too short.
+        float cur = curSize, side = sideSize, far = farSize;
+        float gap = (h - cur) / Math.max(1, count - 1);
+        if (gap < side * 0.95f) {
+            float scale = Math.max(0.62f, gap / Math.max(1f, side));
+            cur = Math.max(12f, cur * scale);
+            side = Math.max(9.5f, side * scale);
+            far = Math.max(8.5f, far * scale);
+            gap = (h - cur) / Math.max(1, count - 1);
+        }
+        gap = Math.min(gap, side * 1.7f);
+        while (half > 0 && (gap * (half * 2) + cur > h + 1f || gap < 10f)) {
+            half--;
+            gap = Math.min(side * 1.7f, (h - cur) / Math.max(1, half * 2));
+        }
+        int lines = half * 2 + 1;
+        float blockH = gap * (lines - 1) + cur;
+        // Baseline of the CURRENT line (offset 0) sits at the vertical centre of the block.
+        float curBaseline = y + Math.max(0f, (h - blockH) * 0.5f) + half * gap + cur * 0.82f;
+        for (int off = -half; off <= half; off++) {
+            String text = st.lyricAtOffset(off);
+            if (text == null || text.isEmpty()) continue;
+            float size; int col; int tf; float alpha;
+            if (off == 0) {
+                size = cur; col = pal.textPrimary; tf = ClusterPaint.TF_BOLD; alpha = 1f;
+            } else if (Math.abs(off) == 1) {
+                size = side; col = pal.textMuted; tf = ClusterPaint.TF_NORMAL; alpha = 1f;
+            } else {
+                size = far; col = pal.textMuted; tf = ClusterPaint.TF_NORMAL;
+                alpha = Math.abs(off) == 2 ? 0.66f : 0.44f;
+            }
+            ClusterPaint p = common.t(size, ClusterPalette.withAlpha(col, alpha), tf, align);
+            String disp = ClusterTypography.ellipsize(c, p, text, w);
+            if (off == 0 && common.hasWallpaper(ctx)) p.shadow(10f, 0f, 2f, 0xAA000000);
+            float by = curBaseline + off * gap;
+            c.drawText(disp, tx, by, p);
+            if (off == 0) p.noShadow();
         }
     }
 

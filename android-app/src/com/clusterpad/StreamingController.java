@@ -237,7 +237,7 @@ public final class StreamingController {
         optScaleMode = SCALE_CONTAIN.equals(sm) ? SCALE_CONTAIN : SCALE_COVER;
         optSwapRb = p.getBoolean(KEY_SWAP_RB, false);
         optPip = p.getBoolean(KEY_PIP_MODE, true);
-        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 20), 2, 30);
+        optFps = PixelOps.clamp(p.getInt(KEY_FPS, 20), 2, 60);
         optPipW = PixelOps.clamp(p.getInt(KEY_PIP_W, BEST_PIP_W), 220, 960);
         optPipH = PixelOps.clamp(p.getInt(KEY_PIP_H, BEST_PIP_H), 140, 440);
         optPipX = PixelOps.clamp(p.getInt(KEY_PIP_X, BEST_PIP_X), 0, Math.max(0, 1280 - optPipW));
@@ -382,7 +382,7 @@ public final class StreamingController {
     }
 
     public static void setFps(Context ctx, int fps) {
-        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 30)).apply();
+        sp(ctx).edit().putInt(KEY_FPS, PixelOps.clamp(fps, 2, 60)).apply();
         reloadOptions(ctx);
     }
 

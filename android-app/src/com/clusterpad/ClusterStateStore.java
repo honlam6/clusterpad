@@ -19,6 +19,9 @@ public final class ClusterStateStore {
     public static final String KEY_BT_LYRICS = ThemeState.KEY_BT_LYRICS;
     public static final String KEY_AMAP_NAV = ThemeState.KEY_AMAP_NAV;
     public static final String KEY_SHOW_DATE = "v6_show_date";
+    public static final String KEY_LYRIC_LINES = "v6_lyric_lines";
+    public static final String KEY_JPEG_QUALITY = "v6_jpeg_quality";
+    public static final String KEY_TARGET_FPS = "v6_target_fps";
 
     public interface Listener {
         void onStateChanged(String what);
@@ -137,6 +140,51 @@ public final class ClusterStateStore {
         notifyChanged("lyric");
     }
 
+    /** Configurable synced lyric line count: 1, 3, 5, 7 or 9 (default 3). */
+    public int lyricLines(Context ctx) {
+        SharedPreferences p = sp(ctx);
+        int n;
+        if (p.contains(KEY_LYRIC_LINES)) n = p.getInt(KEY_LYRIC_LINES, 3);
+        else n = p.getBoolean(UiStyle.KEY_LYRIC_FIVE, false) ? 5 : 3;
+        return ClusterSceneState.normalizeLyricLines(n);
+    }
+
+    public void setLyricLines(Context ctx, int n) {
+        int v = ClusterSceneState.normalizeLyricLines(n);
+        if (ctx != null) {
+            sp(ctx).edit().putInt(KEY_LYRIC_LINES, v)
+                    .putBoolean(UiStyle.KEY_LYRIC_FIVE, v == 5).apply();
+        }
+        Cpv5Transport.get().markDirty();
+        notifyChanged("lyric");
+    }
+
+    /** Remembered JPEG target quality for the v5 stream (60..95, default 92). */
+    public int jpegQuality(Context ctx) {
+        int q = sp(ctx).getInt(KEY_JPEG_QUALITY, 92);
+        return Math.max(60, Math.min(95, q));
+    }
+
+    public void setJpegQuality(Context ctx, int q) {
+        int v = Math.max(60, Math.min(95, q));
+        if (ctx != null) sp(ctx).edit().putInt(KEY_JPEG_QUALITY, v).apply();
+        Cpv5Transport.get().markDirty();
+        notifyChanged("cast");
+    }
+
+    /** Target frame rate for the v5 render/cast loop (10..60, default 30). */
+    public int targetFps(Context ctx) {
+        int f = sp(ctx).getInt(KEY_TARGET_FPS, 30);
+        return Math.max(10, Math.min(60, f));
+    }
+
+    public void setTargetFps(Context ctx, int fps) {
+        int v = Math.max(10, Math.min(60, fps));
+        if (ctx != null) sp(ctx).edit().putInt(KEY_TARGET_FPS, v).apply();
+        Cpv5Transport.get().markDirty();
+        notifyChanged("cast");
+    }
+
     public int lyricOffsetMs(Context ctx) {
         return sp(ctx).getInt(KEY_LYRIC_OFFSET_MS, 0);
     }
@@ -198,6 +246,7 @@ public final class ClusterStateStore {
         st.lyricScale = lyricScale(ctx);
         st.showAlbum = showAlbum(ctx);
         st.showDate = showDate(ctx);
+        st.lyricLineCount = lyricLines(ctx);
         WallpaperManager.applyToScene(ctx, st);
         try {
             st.pipMode = StreamingController.pipStyle(ctx);
@@ -216,8 +265,11 @@ public final class ClusterStateStore {
             j.put("themeMode", themeMode(ctx));
             j.put("displayEnabled", displayEnabled(ctx));
             j.put("lyricScale", lyricScale(ctx));
+            j.put("lyricLines", lyricLines(ctx));
             j.put("showAlbum", showAlbum(ctx));
             j.put("showDate", showDate(ctx));
+            j.put("jpegQuality", jpegQuality(ctx));
+            j.put("targetFps", targetFps(ctx));
             j.put("btLyrics", btLyrics(ctx));
             j.put("amapNav", amapNav(ctx));
             j.put("lyricOffsetMs", lyricOffsetMs(ctx));

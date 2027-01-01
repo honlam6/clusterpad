@@ -565,6 +565,9 @@ public final class LanLogServer {
             j.put("wpSettings", WallpaperManager.toJson(ctx));
             j.put("wpSyncDayNight", WallpaperManager.syncDayNight(ctx));
             j.put("lyricScale", ClusterStateStore.get().lyricScale(ctx));
+            j.put("lyricLines", ClusterStateStore.get().lyricLines(ctx));
+            j.put("jpegQuality", ClusterStateStore.get().jpegQuality(ctx));
+            j.put("targetFps", ClusterStateStore.get().targetFps(ctx));
             j.put("v5ShowAlbum", ClusterStateStore.get().showAlbum(ctx));
             j.put("showDate", ClusterStateStore.get().showDate(ctx));
             j.put("castPipStyle", StreamingController.pipStyle(ctx));
@@ -575,7 +578,10 @@ public final class LanLogServer {
             j.put("stats", stats);
             j.put("liveMetrics", new JSONObject().put("fps", sc.liveFps)
                     .put("decoded", v5.getClusterDecodedFrames()).put("errors", v5.getClusterErrFrames())
-                    .put("speedKmh", sc.signals.speedKmh).put("socPct", sc.signals.socPct));
+                    .put("speedKmh", sc.signals.speedKmh).put("socPct", sc.signals.socPct)
+                    .put("encodeMs", v5.getLastEncodeMs()).put("avgEncodeMs", v5.getAvgEncodeMs())
+                    .put("sendMs", v5.getLastSendMs()).put("jpegQuality", v5.getLastJpegQuality())
+                    .put("targetFps", v5.getTargetFps()));
         } catch (Throwable ignored) {}
         return j;
     }
@@ -642,6 +648,13 @@ public final class LanLogServer {
                 WallpaperManager.applyJson(ctx, wp);
             }
             if (j.has("lyricScale")) ClusterStateStore.get().setLyricScale(ctx, j.optInt("lyricScale", 100));
+            if (j.has("lyricLines")) ClusterStateStore.get().setLyricLines(ctx, j.optInt("lyricLines", 3));
+            if (j.has("jpegQuality")) ClusterStateStore.get().setJpegQuality(ctx, j.optInt("jpegQuality", 92));
+            if (j.has("targetFps")) {
+                int tf = j.optInt("targetFps", 30);
+                ClusterStateStore.get().setTargetFps(ctx, tf);
+                StreamingController.setFps(ctx, tf);
+            }
             if (j.has("showAlbum")) ClusterStateStore.get().setShowAlbum(ctx, j.optBoolean("showAlbum", true));
             if (j.has("showDate")) ClusterStateStore.get().setShowDate(ctx, j.optBoolean("showDate", false));
             if (j.has("pipStyle")) StreamingController.setPipStyle(ctx, j.optInt("pipStyle", 0));

@@ -30,7 +30,113 @@ public class TestPureModules {
         testClusterLayoutConfig();
         testV6StylesAndOptics();
         testDriveModeAsciiAndChargingGuard();
+        testDriverAssistDecode();
+        testLyricWindowMapping();
+        testJpegBudget();
         System.out.println("ALL PURE MODULE TESTS OK");
+    }
+
+    private static void testDriverAssistDecode() {
+        // Build pkt10 with OEM-verified word60/word64 fields:
+        // accState=1 (bits 5..6), level1=false, set speed 80 (bits 8..15),
+        // timeGap=3 (bits 16..18), workingIndicator=4 (bits 19..21), speedLimitCode=13 (bits 24..28).
+        long w60 = (1L << 5) | (80L << 8) | (3L << 16) | (4L << 19) | (13L << 24);
+        // laneDeparture=1 (bits 28..29), rightLineType=5 (bits 8..10), leftLineColor=2 (bits 5..7).
+        long w64 = (1L << 28) | (5L << 8) | (2L << 5);
+        byte[] p10 = new byte[112];
+        p10[0x60] = (byte) w60; p10[0x61] = (byte) (w60 >> 8);
+        p10[0x62] = (byte) (w60 >> 16); p10[0x63] = (byte) (w60 >> 24);
+        p10[0x64] = (byte) w64; p10[0x65] = (byte) (w64 >> 8);
+        p10[0x66] = (byte) (w64 >> 16); p10[0x67] = (byte) (w64 >> 24);
+        DriverAssistState da = VehicleSignals.parse(p10, new byte[56], 1, 0).assist;
+        check(da.accState == 1, "accState");
+        check(da.setSpeedStyle() == 1 && da.setSpeedKmh() == 80, "setSpeed " + da.setSpeedKmh());
+        check(da.followingGap() == 3, "followingGap " + da.followingGap());
+        check(da.workingIndicator == 4 && da.indicatorOnAt(0) && da.hasWorkingIndicator(), "workingIndicator");
+        check(da.speedLimitKmh() == 60, "speedLimit " + da.speedLimitKmh());
+        check(da.laneDeparture == 1 && da.rightLineType == 5 && da.leftLineColor == 2, "word64 fields");
+        // Blink state 1 at 0..499ms on, 500..999ms off
+        long blink = (1L << 19);
+        DriverAssistState b = DriverAssistState.ofWords(blink, 0);
+        check(b.workingIndicator == 1 && b.indicatorOnAt(0) && !b.indicatorOnAt(500) && b.indicatorOnAt(1000),
+                "blink phase");
+        // level1Speed fallback -> style 3; invalid set speed 0/255 hidden
+        DriverAssistState lv1 = DriverAssistState.ofWords((1L << 7) | (255L << 8), 0);
+        check(lv1.setSpeedStyle() == 3 && lv1.setSpeedKmh() == 0, "level1 invalid speed");
+        DriverAssistState lv2 = DriverAssistState.ofWords((1L << 7) | (45L << 8), 0);
+        check(lv2.setSpeedStyle() == 3 && lv2.setSpeedKmh() == 45, "level1 valid speed");
+        // Standby accState=2 gray
+        DriverAssistState stby = DriverAssistState.ofWords((2L << 5) | (60L << 8), 0);
+        check(stby.setSpeedStyle() == 2 && stby.setSpeedKmh() == 60, "standby style");
+        check(!DriverAssistState.EMPTY.hasAnyVisual(), "empty assist");
+        // Blinking cruise indicator (workingIndicator=1): fingerprint must change with blink phase.
+        byte[] blinkP10 = new byte[112];
+        long blinkWord = (1L << 19);
+        blinkP10[0x60] = (byte) blinkWord; blinkP10[0x61] = (byte) (blinkWord >> 8);
+        blinkP10[0x62] = (byte) (blinkWord >> 16); blinkP10[0x63] = (byte) (blinkWord >> 24);
+        ClusterSceneState sa = new ClusterSceneState();
+        ClusterSceneState sb = new ClusterSceneState();
+        sa.signals = VehicleSignals.parse(blinkP10, new byte[56], 1, 0);
+        sb.signals = sa.signals;
+        sa.animMs = 400; sb.animMs = 900;
+        ClusterLayoutConfig lc = ClusterLayoutConfig.forPreset("horizon_pro");
+        check(SceneFingerprint.compute(sa, lc, 0) != SceneFingerprint.compute(sb, lc, 0),
+                "fingerprint must include 500ms blink phase");
+        System.out.println("[PASS] DriverAssistState E260S word60/word64 decode (cruise/set-speed/gap/limit/lane)");
+    }
+
+    private static void testLyricWindowMapping() {
+        ClusterSceneState st = new ClusterSceneState();
+        String[] win = {"-4", "-3", "-2", "-1", "CUR", "+1", "+2", "+3", "+4"};
+        st.applyLyricWindow(win, 5);
+        check(st.lyricLineCount == 5, "lineCount 5");
+        check("CUR".equals(st.lyricCurr) && "-1".equals(st.lyricPrev) && "+1".equals(st.lyricNext), "prev/cur/next mapping");
+        check("-2".equals(st.lyricPrev2) && "+2".equals(st.lyricNext2), "prev2/next2 mapping");
+        check("-4".equals(st.lyricAtOffset(-4)) && "+4".equals(st.lyricAtOffset(4)), "offset accessor");
+        st.applyLyricWindow(win, 9);
+        check(st.lyricLineCount == 9, "lineCount 9");
+        st.applyLyricWindow(win, 4);
+        check(st.lyricLineCount == 3, "normalize 4 -> 3");
+        check(ClusterSceneState.normalizeLyricLines(0) == 1 && ClusterSceneState.normalizeLyricLines(4) == 3 && ClusterSceneState.normalizeLyricLines(8) == 7, "normalize bounds");
+        // Fingerprint must change when line count or outer lyric lines change.
+        ClusterLayoutConfig cfg = ClusterLayoutConfig.forPreset("horizon_pro");
+        ClusterSceneState a = new ClusterSceneState();
+        ClusterSceneState b = new ClusterSceneState();
+        a.applyLyricWindow(win, 3);
+        b.applyLyricWindow(win, 5);
+        check(SceneFingerprint.compute(a, cfg, 0) != SceneFingerprint.compute(b, cfg, 0), "fingerprint lyricLineCount");
+        a.applyLyricWindow(win, 5);
+        check(SceneFingerprint.compute(a, cfg, 0) == SceneFingerprint.compute(b, cfg, 0), "fingerprint equal after sync");
+        System.out.println("[PASS] Lyric 9-line window mapping / normalization / fingerprint");
+    }
+
+    private static void testJpegBudget() {
+        JpegBudget jb = new JpegBudget(92);
+        check(jb.effectiveQuality() == 92, "initial quality");
+        jb.syncBaseQuality(95);
+        check(jb.effectiveQuality() == 95, "raise target lifts effective");
+        jb.onOverflow(95);
+        check(jb.effectiveQuality() == 83, "overflow drops 12 -> " + jb.effectiveQuality());
+        check(jb.totalOverflows() == 1, "overflow count");
+        // 15 safe frames recover +4 once
+        for (int i = 0; i < 15; i++) jb.onSuccess(83, 200 * 1024);
+        check(jb.effectiveQuality() == 87, "recovery +4 -> " + jb.effectiveQuality());
+        // Large frames do not advance the recovery streak
+        for (int i = 0; i < 15; i++) jb.onSuccess(87, 350 * 1024);
+        check(jb.effectiveQuality() == 87, "unsafe frames no recovery");
+        // Ladder starts at effective and descends to >= 60
+        int[] ladder = jb.qualityLadder(5);
+        check(ladder[0] == 87 && ladder.length == 5, "ladder start " + ladder[0]);
+        for (int i = 1; i < ladder.length; i++) {
+            check(ladder[i] <= ladder[i - 1] && ladder[i] >= JpegBudget.MIN_QUALITY, "ladder monotonic");
+        }
+        jb.onFailure(); jb.onFailure();
+        check(jb.consecutiveFailures() == 2, "failure count");
+        jb.onSuccess(87, 100 * 1024);
+        check(jb.consecutiveFailures() == 0, "success resets failures");
+        jb.syncBaseQuality(60);
+        check(jb.effectiveQuality() == 60, "lower target applies immediately");
+        System.out.println("[PASS] JpegBudget overflow / recovery / ladder / failure accounting");
     }
 
     private static void testPng() {

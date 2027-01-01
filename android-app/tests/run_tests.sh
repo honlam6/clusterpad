@@ -50,6 +50,8 @@ javac -d "$OUT" -encoding UTF-8 \
   "$SRC/QrCode.java" \
   "$SRC/Cpv5Protocol.java" \
   "$SRC/VehicleSignals.java" \
+  "$SRC/DriverAssistState.java" \
+  "$SRC/JpegBudget.java" \
   "$SRC/TripComputer.java" \
   "$SRC/ClusterWidgetId.java" \
   "$SRC/WidgetRect.java" \

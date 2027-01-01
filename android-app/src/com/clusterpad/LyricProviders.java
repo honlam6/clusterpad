@@ -62,7 +62,10 @@ public class LyricProviders {
 
     public static String cleanSongTitle(String s) {
         if (s == null) return "";
-        return s.replace("\uD83C\uDD74", "").trim();
+        String t = s.replace("\uD83C\uDD74", "").trim();
+        t = t.replaceFirst("^\\s*\\d{1,3}\\s*[.、\\-_)]\\s*", "");
+        t = t.replaceFirst("(?i)\\.(mp3|flac|m4a|aac|ogg|wav|ape|wma|opus|mp4)$", "");
+        return t.trim();
     }
 
     public static String stripParen(String s) {
@@ -70,22 +73,81 @@ public class LyricProviders {
         return s.replaceAll("\\s*[(（\\[【].*?[)）\\]】]", "").trim();
     }
 
-    public static String norm(String s) {
-        if (s == null) return "";
-        StringBuilder b = new StringBuilder();
+    private static final String[] VARIANT_MARKERS = {
+            "live", "dj", "remix", "cover", "inst", "karaoke",
+            "伴奏", "翻唱", "现场", "片段", "铃声", "纯音乐", "加速", "降速", "变调",
+            "串烧", "混音", "舞曲", "电音", "改编", "女声版", "男声版", "钢琴版", "吉他版", "架子鼓"
+    };
+
+    private static final String T2S_TRAD = "張學愛聽說這個們來時間會對過還開關實現電聲樂詞為與從無風雲夢淚遠記憶選擇讓請謝誰麼樣點線頭長門馬鳥魚車東見覺視親戀願陽陰氣體麗華國語讀書畫寫詩戲劇場館園島嶼峽嶺橋鐵銀錢賣買費貴價輛輪轉運達進邊裡裏後內舊壞變換給帶幫應該夠沒嗎妳雖卻總經將著處蓋吳宮衛計賁黃譚鍾溫榮薊莊呼習諸項荊蒼喬閻蔣養況單強歸孫鄧欒闕蘆稅顧閔韓鬱蕭滿酈簡羅鄭貝紅帥於龍豐傑龔湯賴連顏鄔鬥竇鄒蘭烏厙緱壽許鞏嚴晉別區祿談葉魯暢聶婁勞終廣鈄鈕紀寧龐繆蘇叢陸齊懷萬駱雙藺闞倫農盧歐郟鮑聞楊藍權黨須劉師畢儲馮趙貢遲賈賀陳韋饒厲";
+    private static final String T2S_SIMP = "张学爱听说这个们来时间会对过还开关实现电声乐词为与从无风云梦泪远记忆选择让请谢谁么样点线头长门马鸟鱼车东见觉视亲恋愿阳阴气体丽华国语读书画写诗戏剧场馆园岛屿峡岭桥铁银钱卖买费贵价辆轮转运达进边里里后内旧坏变换给带帮应该够没吗你虽却总经将着处盖吴宫卫计贲黄谭钟温荣蓟庄延习诸项荆苍乔阎蒋养况单强归孙邓栾阙芦税顾闵韩郁萧满郦简罗郑贝红帅于龙丰杰龚汤赖连颜邬斗窦邹兰乌厍缑寿许巩严晋别区禄谈叶鲁畅聂娄劳终广钭钮纪宁庞缪苏丛陆齐怀万骆双蔺阚伦农卢欧郏鲍闻杨蓝权党须刘师毕储冯赵贡迟贾贺陈韦饶厉";
+
+    private static String toSimplified(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder out = null;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (Character.isLetterOrDigit(c)) b.append(Character.toLowerCase(c));
+            int idx = T2S_TRAD.indexOf(c);
+            char mapped = idx >= 0 ? T2S_SIMP.charAt(idx) : c;
+            if (out == null) {
+                if (mapped != c) {
+                    out = new StringBuilder(s.length());
+                    out.append(s, 0, i);
+                    out.append(mapped);
+                }
+            } else {
+                out.append(mapped);
+            }
+        }
+        return out == null ? s : out.toString();
+    }
+
+    public static String norm(String s) {
+        if (s == null) return "";
+        String folded = java.text.Normalizer.normalize(toSimplified(s), java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT);
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < folded.length(); i++) {
+            char c = folded.charAt(i);
+            if (Character.isLetterOrDigit(c)) b.append(c);
             else if (c > 0x2E7F) b.append(c);
         }
         return b.toString();
     }
 
+    private static final Pattern[] VARIANT_PATTERNS = buildVariantPatterns();
+
+    private static Pattern[] buildVariantPatterns() {
+        java.util.List<Pattern> out = new java.util.ArrayList<>();
+        for (String marker : VARIANT_MARKERS) {
+            if (marker.codePoints().allMatch(cp -> cp < 128)) {
+                out.add(Pattern.compile("(?<![a-z0-9])" + Pattern.quote(marker) + "(?![a-z0-9])"));
+            }
+        }
+        return out.toArray(new Pattern[0]);
+    }
+
+    private static boolean hasVariantMarker(String s) {
+        if (s == null) return false;
+        String low = s.toLowerCase(java.util.Locale.ROOT);
+        for (Pattern p : VARIANT_PATTERNS) if (p.matcher(low).find()) return true;
+        for (String marker : VARIANT_MARKERS) {
+            if (!marker.codePoints().allMatch(cp -> cp < 128) && low.contains(marker)) return true;
+        }
+        return false;
+    }
+
+    /** Conservative recording matcher: rejects wrong-duration / variant / wrong-artist lyrics. */
     public static int score(String wantTitle, String wantArtist, long wantDurMs,
                             String candTitle, String candArtist, long candDurMs) {
         String wt = norm(stripParen(wantTitle));
         String ct = norm(stripParen(candTitle));
         if (wt.isEmpty() || ct.isEmpty()) return 0;
+        // A live/DJ/remix/cover version has different line timings; never let it win unless
+        // the observed title explicitly carries the same kind of marker.
+        boolean wantVariant = hasVariantMarker(wantTitle);
+        boolean candVariant = hasVariantMarker(candTitle);
+        if (wantVariant != candVariant) return 0;
         int score = 0;
         if (ct.equals(wt)) score += 100;
         else if (ct.contains(wt) || wt.contains(ct)) {
@@ -96,9 +158,17 @@ public class LyricProviders {
         if (score == 0) return 0;
         if (wantArtist != null && !wantArtist.isEmpty()) {
             String wa = norm(wantArtist), ca = norm(candArtist == null ? "" : candArtist);
-            if (!ca.isEmpty() && (wa.contains(ca) || ca.contains(wa))) score += 40;
+            if (!ca.isEmpty()) {
+                if (!(wa.contains(ca) || ca.contains(wa))) return 0;
+                score += 40;
+            }
         }
-        if (wantDurMs > 2000 && candDurMs > 2000 && Math.abs(wantDurMs - candDurMs) <= 2200) score += 25;
+        if (wantDurMs > 2000 && candDurMs > 2000) {
+            long diff = Math.abs(wantDurMs - candDurMs);
+            if (diff > 6000) return 0; // different recording/edit -> timing would drift
+            if (diff <= 2200) score += 25;
+            else score += 8;
+        }
         return score;
     }
 

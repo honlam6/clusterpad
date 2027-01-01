@@ -31,6 +31,10 @@ public final class SceneFingerprint {
         h = mix(h, s.doorMask);
         h = mix(h, s.lightMask);
         h = mix(h, s.lampMask);
+        DriverAssistState da = s.assist != null ? s.assist : DriverAssistState.EMPTY;
+        h = mix(h, da.word60);
+        h = mix(h, da.word64);
+        if (da.workingIndicator == 1) h = mix(h, (st.animMs / 500L) & 1L);
         for (int i = 0; i < s.tpms.length; i++) {
             VehicleSignals.TpmsWheel w = s.tpms[i];
             if (w == null) continue;
@@ -50,10 +54,35 @@ public final class SceneFingerprint {
         h = mix(h, st.trafficLightSec);
         h = mixS(h, st.songTitle);
         h = mixS(h, st.songArtist);
+        h = mixS(h, st.lyricPrev4);
+        h = mixS(h, st.lyricPrev3);
+        h = mixS(h, st.lyricPrev2);
         h = mixS(h, st.lyricPrev);
         h = mixS(h, st.lyricCurr);
         h = mixS(h, st.lyricNext);
+        h = mixS(h, st.lyricNext2);
+        h = mixS(h, st.lyricNext3);
+        h = mixS(h, st.lyricNext4);
+        h = mix(h, st.lyricLineCount);
         h = mix(h, st.lyricProgressPermille / 10);
+        h = mix(h, st.laneActive ? 1 : 0);
+        h = mix(h, st.laneRecommended);
+        if (st.laneIcons != null) {
+            for (int i = 0; i < st.laneIcons.length; i++) {
+                h = mix(h, st.laneIcons[i]);
+                h = mix(h, i < st.laneTypes.length ? st.laneTypes[i] : 0);
+            }
+        }
+        h = mix(h, st.cameraActive ? 1 : 0);
+        h = mixS(h, st.cameraText);
+        h = mix(h, st.cameraLimit);
+        h = mix(h, st.tmcActive ? 1 : 0);
+        if (st.tmcStatus != null) {
+            for (int i = 0; i < st.tmcStatus.length; i++) {
+                h = mix(h, st.tmcStatus[i]);
+                h = mix(h, Math.round((i < st.tmcFrac.length ? st.tmcFrac[i] : 0f) * 100f));
+            }
+        }
         h = mix(h, st.lyricScale);
         h = mix(h, st.showAlbum ? 1 : 0);
         h = mix(h, st.albumArt != null ? System.identityHashCode(st.albumArt.impl) : 0);

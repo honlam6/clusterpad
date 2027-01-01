@@ -42,6 +42,8 @@ public class TestSecurityAndProtocol {
         testNavArbiterAndIcons();
         testA11yNavParser();
         testMultiTimestampLrc();
+        testLyricDriftAndMatching();
+        testNavArbitrationAndGuidance();
         testFirmwareUpdaterMockServer();
         testQrCodeEncoder();
         testSsrfFilter();
@@ -287,6 +289,88 @@ public class TestSecurityAndProtocol {
         }
         in.readFully(w); // TAIL
         return cmd;
+    }
+
+    private static void testLyricDriftAndMatching() {
+        String sample = "[offset:500]\n[00:01.00]第一句\n[00:02.5]第二句\n[00:03.125]第三句\n[00:04:25]<b>第四句</b>\n[00:99.00]坏行\n";
+        NavNotificationService.LrcData d = NavNotificationService.parseLrc(sample);
+        check(d.lines.length == 4, "offset lrc lines=" + d.lines.length);
+        check(d.times[0] == 500L && "第一句".equals(d.lines[0]), "offset 500ms: " + d.times[0]);
+        check(d.times[1] == 2000L && "第二句".equals(d.lines[1]), "1-digit fraction: " + d.times[1]);
+        check(d.times[2] == 2625L && "第三句".equals(d.lines[2]), "3-digit fraction: " + d.times[2]);
+        check(d.times[3] == 3750L && "第四句".equals(d.lines[3]), "colon fraction/html strip: " + d.times[3] + "/" + d.lines[3]);
+        // Wrong-version / live / artist-mismatch lyrics must be rejected to prevent timing drift.
+        check(LyricProviders.score("晴天", "周杰伦", 269000, "晴天", "周杰伦", 268000) > 0, "exact match accepted");
+        check(LyricProviders.score("晴天", "周杰伦", 269000, "晴天 (Live)", "周杰伦", 269000) == 0, "live variant rejected");
+        check(LyricProviders.score("晴天", "周杰伦", 269000, "晴天", "周杰伦", 300000) == 0, "duration mismatch rejected");
+        check(LyricProviders.score("晴天", "周杰伦", 269000, "晴天", "翻唱歌手", 269000) == 0, "artist mismatch rejected");
+        check(LyricProviders.score("晴天 (Live)", "周杰伦", 269000, "晴天 (Live)", "周杰伦", 269000) > 0, "explicit live accepted");
+        check(LyricProviders.score("說好的幸福呢", "周杰倫", 269000, "说好的幸福呢", "周杰伦", 269000) > 0, "traditional/simplified fold");
+        System.out.println("[PASS] LRC [offset]/fraction/html parsing + strict lyric matching (anti-drift)");
+    }
+
+    private static void testNavArbitrationAndGuidance() throws Exception {
+        final long[] fakeNow = {1000L};
+        NavController.setClockForTest(() -> fakeNow[0]);
+        NavController.resetArbiterForTest();
+        long t = 1000L;
+        check(NavController.acceptSource(NavController.SRC_AMAP, t), "AMAP acquire");
+        check(!NavController.acceptSource(NavController.SRC_PSMAP, t + 1000L), "fresh equal priority keeps current");
+        check(!NavController.acceptSource(NavController.SRC_OTHER, t + 5000L), "lower priority cannot steal stale higher priority");
+        check(NavController.acceptSource(NavController.SRC_PSMAP, t + 5000L), "stale AMAP yields to equal-priority psmap");
+        check(NavController.SRC_PSMAP.equals(NavController.currentDisplayedSource()), "psmap displayed");
+        // clearSource falls back to another still-active source instead of hiding the card.
+        NavController.resetArbiterForTest();
+        check(NavController.acceptSource(NavController.SRC_AMAP, 20000L), "AMAP acquire 2");
+        check(!NavController.acceptSource(NavController.SRC_PSMAP, 21000L), "psmap recorded but not displayed");
+        NavController.clearSource(null, NavController.SRC_AMAP, "test end");
+        check(NavController.SRC_PSMAP.equals(NavController.currentDisplayedSource()), "fallback to psmap: " + NavController.currentDisplayedSource());
+        // Lane JSON from psmap widget callback
+        fakeNow[0] = 60000L;
+        NavController.handlePsmapLane(null, "{\"trafficLaneEnabled\":1,\"amapBackLane\":[21,21,25,23],\"amapFrontLane\":[255,255,21,255],\"frontLaneType\":[1,1,2,3]}");
+        check(NavController.isLaneActive() && NavController.lastLaneIcons().length == 4, "lane json parsed");
+        check(NavController.lastLaneRecommended() == 2 && NavController.lastLaneTypes()[2] == 2, "lane recommended/type");
+        fakeNow[0] = 60000L;
+        NavController.handlePsmapLane(null, "{\"trafficLaneEnabled\":0}");
+        check(!NavController.isLaneActive(), "lane disable clears");
+        NavController.handlePsmapLaneCodes(null, new int[]{15, 16, 30});
+        check(NavController.isLaneActive() && NavController.lastLaneRecommended() == 0, "lane codes advised");
+        check(NavController.lastLaneIcons()[0] == 0 && NavController.lastLaneIcons()[1] == 1 && NavController.lastLaneIcons()[2] == 2, "lane codes normalize");
+        // Camera / interval speed
+        NavController.applyAmapCamera("{\"cameraType\":9,\"cameraDist\":300,\"intervalDistance\":1000,\"cameraSpeed\":80}", true);
+        check(NavController.isCameraActive() && NavController.lastCameraText().contains("区间测速")
+                && NavController.lastCameraText().contains("300") && NavController.lastCameraLimit() == 80, "interval camera: " + NavController.lastCameraText());
+        NavController.applyAmapCamera("{\"cameraType\":1,\"cameraDist\":200,\"cameraSpeed\":60,\"cameraName\":\"闯红灯拍照\"}", true);
+        check(NavController.lastCameraText().contains("200") && NavController.lastCameraLimit() == 60, "camera: " + NavController.lastCameraText());
+        // TMC segments
+        NavController.applyAmapTmc("{\"tmcEnabled\":1,\"tmcInfoList\":[{\"status\":1,\"percent\":30},{\"status\":2,\"percent\":10}]}");
+        check(NavController.isTmcActive() && NavController.lastTmcStatus().length == 2, "tmc parsed");
+        check(Math.abs(NavController.lastTmcFrac()[0] - 0.75f) < 0.001f, "tmc normalized " + NavController.lastTmcFrac()[0]);
+        NavController.applyAmapTmc("{\"tmcEnabled\":0}");
+        check(!NavController.isTmcActive(), "tmc clear");
+        // Amap 9.5 traffic light raw statuses
+        int[] d = TrafficLights.decodeRawStatus(1, 23, 0);
+        check(d[0] == 1 && d[1] == 23, "red status");
+        d = TrafficLights.decodeRawStatus(4, 45, 3);
+        check(d[0] == 2 && d[1] == 45, "green countdown in red field: " + d[0] + "/" + d[1]);
+        d = TrafficLights.decodeRawStatus(4, 0, 2);
+        check(d[0] == 3, "green tail -> yellow");
+        d = TrafficLights.decodeRawStatus(-1, 5, 0);
+        check(d[0] == 3, "transition -> yellow");
+        d = TrafficLights.decodeRawStatus(0, 0, 0);
+        check(d[0] == 0, "off");
+        java.util.List<TrafficLights.DirLight> ls = TrafficLights.parse("[{\"dir\":1,\"trafficLightStatus\":4,\"redLightCountDownSeconds\":31,\"greenLightLastSecond\":3}]");
+        check(ls.size() == 1 && ls.get(0).state == 2 && ls.get(0).countdownS == 31, "embedded 80189 light parse");
+        // Legacy broadcast enum (no 9.5 keys): 2 must remain green, not yellow.
+        java.util.List<TrafficLights.DirLight> legacy = TrafficLights.parse("{\"dir\":1,\"status\":2,\"countdown\":12}");
+        check(legacy.size() == 1 && legacy.get(0).state == 2 && legacy.get(0).countdownS == 12,
+                "legacy numeric 2=green: " + (legacy.isEmpty() ? "none" : legacy.get(0).state + "/" + legacy.get(0).countdownS));
+        // Modern 9.5 enum without countdown keys: status 2 is the yellow family.
+        java.util.List<TrafficLights.DirLight> modernY = TrafficLights.parse("{\"dir\":1,\"trafficLightStatus\":2}");
+        check(modernY.size() == 1 && modernY.get(0).state == 3, "modern status 2=yellow");
+        NavController.resetArbiterForTest();
+        NavController.setClockForTest(null);
+        System.out.println("[PASS] Nav stale-source stealing, fallback, lanes/camera/TMC & Amap 9.5 lights");
     }
 
     private static void testFirmwareUpdaterMockServer() throws Exception {
@@ -917,7 +1001,7 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("6.4".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 64, "AppConfig v6.4/fw v5.0");
+        check("6.5".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 65, "AppConfig v6.5/fw v5.0");
         check("v6_jpeg_native_exp".equals(Cpv5Transport.KEY_JPEG_NATIVE), "v6.3 migrated native JPEG pref key");
         check(!Cpv5Transport.get().isNativeJpegActive(), "native 4:2:2 JPEG must default OFF for AMT630HV100 YUV420 NV12 LCD");
         String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);

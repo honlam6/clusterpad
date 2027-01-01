@@ -134,9 +134,17 @@ public class NavNotificationService extends NotificationListenerService {
 
     /** Last lyric lines pushed to the cluster, for the live preview. */
     private static volatile String lastPrev2 = "", lastPrev = "", lastCur = "", lastNext = "", lastNext2 = "";
+    /** 9-line window: indices 0..8 = offsets -4..+4 around the current line. */
+    private static volatile String[] lastWindow = new String[]{"", "", "", "", "", "", "", "", ""};
     private static volatile long lastLyricAt = 0;
+    /** Legacy 5-line view: [prev2, prev, cur, next, next2]. */
     public static String[] lastLyricLines() {
         return new String[]{lastPrev2, lastPrev, lastCur, lastNext, lastNext2};
+    }
+    /** Full 9-line window: [prev4, prev3, prev2, prev, cur, next, next2, next3, next4]. */
+    public static String[] lastLyricWindow() {
+        String[] w = lastWindow;
+        return w == null ? new String[]{"", "", "", "", "", "", "", "", ""} : w.clone();
     }
     public static long lastLyricAt() { return lastLyricAt; }
 
@@ -560,6 +568,7 @@ public class NavNotificationService extends NotificationListenerService {
             String sig = "||" + line + "||";
             if (!sig.equals(lastShownKey) || !lyricBoxShown || styleDirty) {
                 lastShownKey = sig;
+                lastWindow = new String[]{"", "", "", "", line, "", "", "", ""};
                 showLyrics("", "", line, "", "");
             }
         } else {
@@ -581,6 +590,13 @@ public class NavNotificationService extends NotificationListenerService {
             String sig = prev2 + "|" + prev + "|" + cur + "|" + next + "|" + next2;
             if (!sig.equals(lastShownKey) || !lyricBoxShown || styleDirty) {
                 lastShownKey = sig;
+                String[] win = new String[9];
+                for (int k = 0; k < 9; k++) {
+                    int j = idx + k - 4;
+                    win[k] = (j >= 0 && j < data.lines.length) ? data.lines[j] : "";
+                }
+                if (!metaLyric.isEmpty()) win[4] = metaLyric;
+                lastWindow = win;
                 showLyrics(prev2, prev, cur, next, next2);
             }
         }
@@ -731,6 +747,7 @@ public class NavNotificationService extends NotificationListenerService {
         curLineShown = "";
         lastMarqueeDisp = "";
         lastPrev2 = lastPrev = lastCur = lastNext = lastNext2 = "";
+        lastWindow = new String[]{"", "", "", "", "", "", "", "", ""};
         lastLyricAt = 0;
         Protocol.fromPrefs(this).send(Protocol.setVisible(Protocol.ID_LYRIC_BOX, false));
     }
@@ -757,6 +774,7 @@ public class NavNotificationService extends NotificationListenerService {
         f.add(Protocol.setText(Protocol.ID_LYRIC5, s[4]));
         f.add(Protocol.setVisible(Protocol.ID_LYRIC_BOX, true));
         lastPrev2 = s[0]; lastPrev = s[1]; lastCur = s[2]; lastNext = s[3]; lastNext2 = s[4];
+        lastWindow = new String[]{"", "", s[0], s[1], s[2], s[3], s[4], "", ""};
         lastLyricAt = SystemClock.elapsedRealtime();
         Protocol.fromPrefs(ctx).sendAllForce(f);
     }
@@ -961,14 +979,23 @@ public class NavNotificationService extends NotificationListenerService {
         });
     }
 
-    private static final Pattern LRC_TAG = Pattern.compile("\\[(\\d+):(\\d+(?:[.:]\\d+)?)\\]");
+    private static final Pattern LRC_TAG = Pattern.compile("\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]");
+    private static final Pattern LRC_OFFSET_TAG = Pattern.compile("\\[offset:\\s*([+-]?\\d+)\\s*\\]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LRC_HTML_TAG = Pattern.compile("<[^>]{1,32}>");
+    private static final int LRC_MAX_LINES = 240;
 
-    /** Pure-Java multi-timestamp LRC parser (handles [00:12.00][00:45.00]Chorus cleanly). */
+    /** Pure-Java multi-timestamp LRC parser (handles [00:12.00][00:45.00]Chorus and [offset:±ms]). */
     public static LrcData parseLrc(String text) {
         if (text == null || text.isEmpty()) return new LrcData(new long[0], new String[0]);
+        String src = text.replace("\uFEFF", "");
+        long offsetMs = 0L;
+        Matcher om = LRC_OFFSET_TAG.matcher(src);
+        if (om.find()) {
+            try { offsetMs = Long.parseLong(om.group(1)); } catch (Exception ignored) {}
+        }
         List<long[]> ts = new ArrayList<>();
         List<String> ls = new ArrayList<>();
-        for (String raw : text.split("\\r?\\n")) {
+        for (String raw : src.split("\\r?\\n")) {
             String line = raw.trim();
             if (line.isEmpty()) continue;
             Matcher m = LRC_TAG.matcher(line);
@@ -978,13 +1005,26 @@ public class NavNotificationService extends NotificationListenerService {
                 if (m.start() > lastEnd && !line.substring(lastEnd, m.start()).trim().isEmpty()) {
                     break;
                 }
-                long ms = Long.parseLong(m.group(1)) * 60000L
-                        + (long) (Double.parseDouble(m.group(2).replace(':', '.')) * 1000);
+                long minutes = Long.parseLong(m.group(1));
+                long seconds = Long.parseLong(m.group(2));
+                if (seconds < 0 || seconds > 59) { lastEnd = m.end(); continue; }
+                String frac = m.group(3);
+                long millis = 0L;
+                if (frac != null && !frac.isEmpty()) {
+                    long f = Long.parseLong(frac);
+                    if (frac.length() == 1) millis = f * 100L;
+                    else if (frac.length() == 2) millis = f * 10L;
+                    else millis = Long.parseLong(frac.substring(0, 3));
+                }
+                long ms = Math.max(0L, minutes * 60000L + seconds * 1000L + millis - offsetMs);
                 times.add(ms);
                 lastEnd = m.end();
             }
             if (times.isEmpty()) continue;
             String body = line.substring(lastEnd).trim();
+            body = LRC_HTML_TAG.matcher(body).replaceAll("");
+            body = decodeLrcEntities(body).replaceAll("\\s+", " ").trim();
+            if (body.length() > 96) body = body.substring(0, 96);
             if (body.isEmpty() || isCreditLine(body)) continue;
             for (long ms : times) {
                 ts.add(new long[]{ms});
@@ -994,14 +1034,23 @@ public class NavNotificationService extends NotificationListenerService {
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < ts.size(); i++) order.add(i);
         Collections.sort(order, (x, y) -> Long.compare(ts.get(x)[0], ts.get(y)[0]));
-        long[] tt = new long[order.size()];
-        String[] ss = new String[order.size()];
-        for (int i = 0; i < order.size(); i++) {
+        int n = Math.min(order.size(), LRC_MAX_LINES);
+        long[] tt = new long[n];
+        String[] ss = new String[n];
+        for (int i = 0; i < n; i++) {
             int j = order.get(i);
             tt[i] = ts.get(j)[0];
             ss[i] = ls.get(j);
         }
         return new LrcData(tt, ss);
+    }
+
+    private static String decodeLrcEntities(String s) {
+        if (s == null || s.indexOf('&') < 0) return s == null ? "" : s;
+        return s.replace("&apos;", "'").replace("&#39;", "'")
+                .replace("&quot;", "\"").replace("&#34;", "\"")
+                .replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&nbsp;", " ").replace("&amp;", "&");
     }
 
     // ------------------------------------------------------------ universal navigation notifications
