@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v6.6 / 硬解显示引擎固件 v5.0）
+# ClusterPad 交接文档（App v6.7 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,15 +6,15 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2027-01-01（**v6.6：彻底根治 FOTA 刷写错误码 7121（`0x1BD1` / `/sd` 满盘）——固定远端文件名 `instrument.zip` + 首次 7121/7111 自动触发仪表内置 `FF_SDDiskFormatRemount("/sd")` 清理重挂；修复 Gitee 同步超时（精简二进制资产 + 3 次重试）与 Gitee 滞后导致 App 不显示更新（并行比较 Gitee 与 Worker 取最新版）；修复 GitHub API 嵌套 `uploader:{}` 资产解析、刷写期间暂停 v5 视频推流与导航空数组 NPE**）
+> 最后更新：2027-01-02（**v6.7：8 套风格底部控件全部延伸至 480px 消除底部留白 + 旧布局自动迁移 `v6_layout_bottom_fill_v66`；修复 Gitee Release 大附件上传超时（上传超时 180s→900s、独立重试、已存在附件跳过避免重复）**）
 
 ---
 
-## 1. 当前交付状态（v6.6 App / v5.0 硬解显示引擎固件）
+## 1. 当前交付状态（v6.7 App / v5.0 硬解显示引擎固件）
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | **v6.6**（`versionCode=66`，`versionName="6.6"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
+| 分支与版本 | **v6.7**（`versionCode=67`，`versionName="6.7"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
@@ -34,6 +34,12 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0o v6.7 8 套风格底部铺满 480px、旧布局自动迁移与 Gitee 大附件上传修复（2027-01-02）
+- **仪表盘底部未铺满（硬编码底部留白）**：8 套风格默认布局底部控件原先全部结束于 y=456~464，导致 480px 屏幕底部残留 16~24px 空带。现将每列最下方控件高度延伸至 y=480：Horizon Pro（BATTERY_RANGE 144 / CAR_STAGE 252 / TRIP_TPMS_CARD 210）、Taycan Chrono（102×3）、Aurora Wing（118 / 232 / 182）、Vinyl Stage（NAV_CARD 122 / TRIP_TPMS_CARD 120）、Cyber Track（BATTERY_RANGE 174 / CAR_STAGE 150 / MEDIA_LYRIC 96）、Minimalist Zen（218 / 240 / 240）、Aero HUD（BATTERY_RANGE 242 / NAV_CARD 136 / MEDIA_LYRIC 210）、Retro Pixel（BATTERY_RANGE 126 / CAR_STAGE 266 / TRIP_TPMS_CARD 212）；零重叠/越界校验通过并重生成 `docs/previews/v6/` 19 张预览图。
+- **旧用户布局迁移**：新增 `ClusterLayoutConfig.extendBottomToCanvas()`（把底边落在 440..479px 的旧预设控件延伸到 480，保留 x/y/w/scale/alpha/visible），`Cpv5Transport.start()` 读取 `v5_layout_json` 后按 `v6_layout_bottom_fill_v66` 一次性迁移并回写，避免老车保存的旧预设继续留白。
+- **CI 修复（Gitee Release 大附件上传超时）**：v6.6 `sync-gitee` 失败根因是 `scripts/gitee_release.py` 对 11MB 固件 zip 使用 180s 上传超时，跨境写超时后直接判失败。现将 API/上传超时分离（JSON 300s、文件上传 900s）、上传独立 4 次退避重试、上传前查询 Gitee 已有附件并跳过同名已上传项（避免重复附件），并在日志中输出耗时与字节数。
+- **测试/构建**：`bash android-app/tests/run_tests.sh` 全部通过（含 8 套预设可见底边=480、旧布局迁移测试、FirmwareUpdater 规范文件名与 7121 /sd 清理重挂测试、UpdateChecker 多源选新测试）；`build_apk.sh` 构建 **v6.7 / code 67** APK。**待实车验证**：v6.7 刷写 v5.0 包自动触发 `/sd` 清理重挂是否成功、底部铺满效果。
 
 ### 2.0n v6.6 刷写拒绝码 7121 根因修复、Gitee 发版超时与更新滞后修复（2027-01-01）
 - **实车 P0 根因 ①：刷写 `cmd=113/2, errorCode=7121 (0x1BD1)` 仪表明确拒绝**：

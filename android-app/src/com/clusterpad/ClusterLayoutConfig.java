@@ -146,13 +146,13 @@ public final class ClusterLayoutConfig {
         topBar(c);
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(28, 62, 336, 156));
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(28, 232, 336, 90));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 336, 336, 122));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 336, 336, 144));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(392, 60, 240, 42));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(640, 60, 248, 42));
         c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(392, 114, 496, 102));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(392, 228, 496, 234));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(392, 228, 496, 252));
         c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(916, 60, 336, 196));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(916, 270, 336, 188));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(916, 270, 336, 210));
         return c;
     }
 
@@ -161,14 +161,14 @@ public final class ClusterLayoutConfig {
         ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_TAYCAN_CHRONO);
         topBar(c);
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(24, 58, 352, 306));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(36, 378, 328, 82));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(36, 378, 328, 102));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(396, 58, 250, 38));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(652, 58, 232, 38));
         c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(396, 106, 488, 92));
         c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(396, 208, 488, 158));
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(396, 378, 488, 82));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(396, 378, 488, 102));
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(904, 58, 352, 306));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(916, 378, 328, 82));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(916, 378, 328, 102));
         return c;
     }
 
@@ -178,13 +178,13 @@ public final class ClusterLayoutConfig {
         topBar(c);
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(28, 158, 340, 86));
         c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 254, 340, 98));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(28, 362, 340, 102));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(28, 362, 340, 118));
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(396, 52, 488, 136));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(396, 198, 250, 40));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(654, 198, 230, 40));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(396, 248, 488, 216));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(396, 248, 488, 232));
         c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(912, 158, 340, 130));
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(912, 298, 340, 166));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(912, 298, 340, 182));
         return c;
     }
 
@@ -193,13 +193,13 @@ public final class ClusterLayoutConfig {
         ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_VINYL_STAGE);
         topBar(c);
         c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(28, 62, 742, 280));
-        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(28, 358, 742, 102));
+        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(28, 358, 742, 122));
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(806, 58, 446, 140));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(806, 208, 222, 40));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(1036, 208, 216, 40));
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(806, 260, 216, 90));
         c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(1036, 260, 216, 90));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(806, 360, 446, 100));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(806, 360, 446, 120));
         c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(28, 62, 742, 280, 1f, 1f, false));
         return c;
     }
@@ -209,14 +209,14 @@ public final class ClusterLayoutConfig {
         ClusterLayoutConfig c = new ClusterLayoutConfig(PRESET_CYBER_TRACK);
         topBar(c);
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(28, 104, 372, 186));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 306, 372, 156));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(28, 306, 372, 174));
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(424, 104, 436, 160));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(424, 272, 214, 44));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(648, 272, 212, 44));
         c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(884, 104, 368, 188));
         c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(884, 302, 368, 74));
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(884, 384, 368, 78));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(424, 330, 436, 130, 1f, 1f, false));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(884, 384, 368, 96));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(424, 330, 436, 150, 1f, 1f, false));
         return c;
     }
 
@@ -228,11 +228,11 @@ public final class ClusterLayoutConfig {
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(24, 58, 260, 126));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(292, 58, 152, 126));
         c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(24, 194, 420, 58));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(24, 262, 420, 200));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(24, 262, 420, 218));
         c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(468, 58, 640, 166));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(1120, 58, 136, 166));
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(468, 240, 396, 222));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(880, 240, 376, 222));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(468, 240, 396, 240));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(880, 240, 376, 240));
         return c;
     }
 
@@ -242,13 +242,13 @@ public final class ClusterLayoutConfig {
         topBar(c);
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(24, 72, 84, 372));
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(124, 72, 266, 152));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(124, 238, 266, 218));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(124, 238, 266, 242));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(408, 58, 230, 44));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(642, 58, 230, 44));
         c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(408, 114, 464, 218));
-        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(408, 344, 464, 112));
+        c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(408, 344, 464, 136));
         c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(890, 72, 266, 184));
-        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(890, 270, 266, 186));
+        c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(890, 270, 266, 210));
         return c;
     }
 
@@ -258,14 +258,36 @@ public final class ClusterLayoutConfig {
         topBar(c);
         c.set(ClusterWidgetId.SPEED_CLUSTER,  new WidgetRect(36, 68, 352, 162));
         c.set(ClusterWidgetId.POWER_GAUGE,    new WidgetRect(36, 246, 352, 94));
-        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(36, 354, 352, 102));
+        c.set(ClusterWidgetId.BATTERY_RANGE,  new WidgetRect(36, 354, 352, 126));
         c.set(ClusterWidgetId.GEAR_STRIP,     new WidgetRect(412, 64, 216, 40));
         c.set(ClusterWidgetId.TRAFFIC_LIMIT,  new WidgetRect(636, 64, 232, 40));
         c.set(ClusterWidgetId.NAV_CARD,       new WidgetRect(412, 112, 456, 90));
-        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(412, 214, 456, 246));
+        c.set(ClusterWidgetId.CAR_STAGE,      new WidgetRect(412, 214, 456, 266));
         c.set(ClusterWidgetId.MEDIA_LYRIC,    new WidgetRect(884, 64, 368, 190));
-        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(884, 268, 368, 188));
+        c.set(ClusterWidgetId.TRIP_TPMS_CARD, new WidgetRect(884, 268, 368, 212));
         return c;
+    }
+
+    /**
+     * v6.6 one-time migration for layouts saved before presets filled the screen:
+     * any widget whose bottom edge sits in the old 440..479px bottom-margin band is extended
+     * down to the 480px canvas edge, preserving x/y/w/scale/alpha/visibility.
+     */
+    public synchronized ClusterLayoutConfig extendBottomToCanvas() {
+        ClusterLayoutConfig out = copy();
+        for (ClusterWidgetId id : ClusterWidgetId.values()) {
+            if (id == ClusterWidgetId.BG_PIP_LAYER) continue;
+            WidgetRect r = out.get(id);
+            if (r == null) continue;
+            int bottom = r.y + r.h;
+            if (bottom >= 440 && bottom < WidgetRect.CANVAS_H) {
+                int newH = WidgetRect.CANVAS_H - r.y;
+                if (newH > r.h) {
+                    out.set(id, new WidgetRect(r.x, r.y, r.w, newH, r.scale, r.alpha, r.visible));
+                }
+            }
+        }
+        return out;
     }
 
     public synchronized String toJson() {

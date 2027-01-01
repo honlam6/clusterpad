@@ -1101,7 +1101,7 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("6.6".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 66, "AppConfig v6.6/fw v5.0");
+        check("6.7".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 67, "AppConfig v6.7/fw v5.0");
         check("v6_jpeg_native_exp".equals(Cpv5Transport.KEY_JPEG_NATIVE), "v6.3 migrated native JPEG pref key");
         check(!Cpv5Transport.get().isNativeJpegActive(), "native 4:2:2 JPEG must default OFF for AMT630HV100 YUV420 NV12 LCD");
         String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);

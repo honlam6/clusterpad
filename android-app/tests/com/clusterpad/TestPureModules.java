@@ -480,6 +480,26 @@ public class TestPureModules {
         check(ClusterStyleRegistry.size() == 8, "registry 8 styles");
         check(ClusterStyleRegistry.get("dual_arc").id().equals("taycan_chrono"), "registry alias dual_arc");
         check(ClusterStyleRegistry.get("starlight").id().equals("horizon_pro"), "registry alias starlight");
+        // v6.6: every preset fills down to the 480px bottom edge
+        for (String p : ClusterLayoutConfig.ALL_PRESETS) {
+            ClusterLayoutConfig pc = ClusterLayoutConfig.forPreset(p);
+            int maxBottom = 0;
+            for (ClusterWidgetId id : ClusterWidgetId.values()) {
+                if (id == ClusterWidgetId.BG_PIP_LAYER) continue;
+                WidgetRect r = pc.get(id);
+                if (r != null && r.visible) maxBottom = Math.max(maxBottom, r.y + r.h);
+            }
+            check(maxBottom == 480, p + " visible bottom must reach 480, got " + maxBottom);
+        }
+        // v6.6: one-time migration extends old 440..479 bottom-margin widgets
+        ClusterLayoutConfig oldCfg = ClusterLayoutConfig.forPreset(ClusterLayoutConfig.PRESET_HORIZON_PRO);
+        WidgetRect oldBat = oldCfg.get(ClusterWidgetId.BATTERY_RANGE);
+        oldCfg.set(ClusterWidgetId.BATTERY_RANGE, new WidgetRect(oldBat.x, oldBat.y, oldBat.w, 122));
+        oldCfg.set(ClusterWidgetId.CAR_STAGE, new WidgetRect(392, 228, 496, 234));
+        ClusterLayoutConfig mig = oldCfg.extendBottomToCanvas();
+        check(mig.get(ClusterWidgetId.BATTERY_RANGE).y + mig.get(ClusterWidgetId.BATTERY_RANGE).h == 480, "migrate battery to bottom");
+        check(mig.get(ClusterWidgetId.CAR_STAGE).y + mig.get(ClusterWidgetId.CAR_STAGE).h == 480, "migrate car stage to bottom");
+        check(mig.get(ClusterWidgetId.NAV_CARD).h == oldCfg.get(ClusterWidgetId.NAV_CARD).h, "migration must not touch non-bottom widgets");
         // Corrupted JSON & out-of-bounds clamping
         ClusterLayoutConfig bad = ClusterLayoutConfig.fromJson("{not valid json!!");
         check(bad.get(ClusterWidgetId.SPEED_CLUSTER) != null, "corrupt json fallback");

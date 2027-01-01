@@ -4,7 +4,7 @@
 Env:
   GITEE_TOKEN   Gitee personal access token (required)
   GITEE_REPO    owner/repo (default honlam6/clusterpad)
-  TAG           release tag (e.g. v6.1)
+  TAG           release tag (e.g. v6.7)
   NOTES_FILE    path to release notes markdown
   APK_FILE      path to APK file to upload
   SUMS_FILE     path to SHA256SUMS.txt
@@ -14,17 +14,18 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
 
-def api_request(url, data=None, headers=None, method=None, retries=3):
+def api_request(url, data=None, headers=None, method=None, retries=3, timeout=300):
     last_err = None
     for attempt in range(1, retries + 1):
         req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 return resp.status, body
         except urllib.error.HTTPError as e:
@@ -43,36 +44,76 @@ def api_request(url, data=None, headers=None, method=None, retries=3):
     return 0, str(last_err)
 
 
-def upload_file(api, token, release_id, path, field_name="file"):
-    boundary = "----cp" + uuid.uuid4().hex
+def list_attachments(api, token, release_id):
+    """Return {name: size} of existing release attachments, or None if API unsupported."""
+    q = urllib.parse.urlencode({"access_token": token})
+    url = f"{api}/releases/{release_id}/attach_files?{q}"
+    status, resp = api_request(url, method="GET", retries=2, timeout=120)
+    if status != 200:
+        return None
+    try:
+        data = json.loads(resp)
+        if isinstance(data, list):
+            out = {}
+            for item in data:
+                if isinstance(item, dict) and item.get("name"):
+                    out[str(item["name"])] = item.get("size")
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def upload_file(api, token, release_id, path, field_name="file", timeout=900, retries=4):
     filename = os.path.basename(path)
     with open(path, "rb") as f:
         content = f.read()
-    parts = []
-    for name, value in (("access_token", token),):
-        parts.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
-        )
-    parts.append(
-        (
-            f"--{boundary}\r\n"
-            f"Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
-            f"Content-Type: application/octet-stream\r\n\r\n"
-        ).encode()
-        + content
-        + b"\r\n"
-    )
-    parts.append(f"--{boundary}--\r\n".encode())
-    body = b"".join(parts)
+    size = len(content)
     url = f"{api}/releases/{release_id}/attach_files"
-    status, resp = api_request(
-        url,
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
-    print(f"upload {filename}: HTTP {status} {resp[:200]}")
-    return 200 <= status < 300
+    last_status = 0
+    last_resp = ""
+    for attempt in range(1, retries + 1):
+        # If a previous attempt actually succeeded server-side before the socket timed out,
+        # avoid creating a duplicate attachment.
+        existing = list_attachments(api, token, release_id)
+        if existing is not None and filename in existing:
+            print(f"upload {filename}: already attached ({existing.get(filename)} B), skip")
+            return True
+        boundary = "----cp" + uuid.uuid4().hex
+        parts = []
+        for name, value in (("access_token", token),):
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
+            )
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: application/octet-stream\r\n\r\n"
+            ).encode()
+            + content
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(parts)
+        t0 = time.time()
+        status, resp = api_request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+            retries=1,
+            timeout=timeout,
+        )
+        dt = time.time() - t0
+        last_status, last_resp = status, resp
+        print(f"upload {filename} ({size} B) attempt {attempt}/{retries}: HTTP {status} in {dt:.1f}s {resp[:200]}")
+        if 200 <= status < 300:
+            return True
+        if attempt < retries:
+            time.sleep(attempt * 5)
+    print(f"upload {filename} failed after {retries} attempts: HTTP {last_status} {last_resp[:300]}", file=sys.stderr)
+    return False
 
 
 def main():
@@ -103,6 +144,8 @@ def main():
         data=payload,
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
+        retries=3,
+        timeout=600,
     )
     release_id = ""
     try:
@@ -111,7 +154,7 @@ def main():
         release_id = ""
     if not release_id:
         q = urllib.parse.urlencode({"access_token": token})
-        status, resp = api_request(f"{api}/releases/tags/{urllib.parse.quote(tag)}?{q}")
+        status, resp = api_request(f"{api}/releases/tags/{urllib.parse.quote(tag)}?{q}", retries=3, timeout=300)
         try:
             release_id = str(json.loads(resp).get("id", ""))
         except Exception:
@@ -121,23 +164,27 @@ def main():
         return 1
     print(f"Gitee release {tag} id={release_id}")
     ok = True
+    files = []
     if apk_file and os.path.isfile(apk_file):
-        ok = upload_file(api, token, release_id, apk_file) and ok
+        files.append(apk_file)
     else:
         print(f"APK file missing: {apk_file}", file=sys.stderr)
         ok = False
     if sums_file and os.path.isfile(sums_file):
-        ok = upload_file(api, token, release_id, sums_file) and ok
+        files.append(sums_file)
     else:
         print(f"SHA256SUMS file missing: {sums_file}", file=sys.stderr)
         ok = False
-    extra = os.environ.get("EXTRA_FILES", "").split()
-    for path in extra:
+    for path in os.environ.get("EXTRA_FILES", "").split():
         if os.path.isfile(path):
-            ok = upload_file(api, token, release_id, path) and ok
+            files.append(path)
         else:
             print(f"extra attachment missing: {path}", file=sys.stderr)
             ok = False
+    # Upload large firmware packages first; small files last.
+    files.sort(key=lambda p: os.path.getsize(p), reverse=True)
+    for path in files:
+        ok = upload_file(api, token, release_id, path) and ok
     return 0 if ok else 1
 
 

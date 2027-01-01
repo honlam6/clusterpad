@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/Cluster-AMT630HV100%20%7C%20FreeRTOS%20%2B%20AWTK-0e9f6e?style=flat-square)](#-系统架构)
 [![HeadUnit](https://img.shields.io/badge/HeadUnit-Android%209%20%7C%20Zero--Root%20FOTA-6366f1?style=flat-square)](#-快速上手)
 
-*为 1280×480 全液晶仪表打造：v6.5 极致瘦身（APK ≈ 0.63MB）宿主端单源渲染 + 仪表硬件 MFC JPEG 解码 · 8 套原创旗舰风格 · 5 层壁纸光学合成 · 11 个可调控件自由拖放 · 30 层车模灯位像素对齐 · 全量警示灯/胎压温度 · WP7 原生 4:2:2/4:4:4 JPEG 编码 · 车模壁纸免重刷秒生效*
+*为 1280×480 全液晶仪表打造：v6.7 极致瘦身（APK ≈ 0.63MB）宿主端单源渲染 + 仪表硬件 MFC JPEG 解码 · 8 套原创旗舰风格 · 5 层壁纸光学合成 · 11 个可调控件自由拖放 · 30 层车模灯位像素对齐 · 全量警示灯/胎压温度 · WP7 原生 4:2:2/4:4:4 JPEG 编码 · 车模壁纸免重刷秒生效*
 
 </div>
 
@@ -47,7 +47,7 @@
 
 ---
 
-## ✨ 核心功能（App v6.5 / 硬解显示引擎固件 v5.0）
+## ✨ 核心功能（App v6.7 / 硬解显示引擎固件 v5.0）
 
 | 模块 | 能力亮点 |
 | --- | --- |

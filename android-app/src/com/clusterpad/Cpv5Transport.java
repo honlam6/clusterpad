@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
  */
 public final class Cpv5Transport {
     public static final String KEY_V5_LAYOUT_JSON = "v5_layout_json";
+    public static final String KEY_LAYOUT_BOTTOM_FILL_MIGRATED = "v6_layout_bottom_fill_v66";
     public static final String KEY_V5_DISPLAY_ON  = "v5_display_enabled";
     public static final String KEY_JPEG_CHROMA    = "v6_jpeg_chroma";
     public static final String KEY_JPEG_NATIVE    = "v6_jpeg_native_exp";
@@ -246,8 +247,17 @@ public final class Cpv5Transport {
             ClusterStateStore.get().init(appCtx);
             SharedPreferences sp = appCtx.getSharedPreferences(ThemeState.PREFS, Context.MODE_PRIVATE);
             String saved = sp.getString(KEY_V5_LAYOUT_JSON, "");
-            if (!saved.isEmpty()) layout = ClusterLayoutConfig.fromJson(saved);
-            else layout = ClusterLayoutConfig.forPreset(ClusterStateStore.get().activeStyleId());
+            if (!saved.isEmpty()) {
+                layout = ClusterLayoutConfig.fromJson(saved);
+                if (!sp.getBoolean(KEY_LAYOUT_BOTTOM_FILL_MIGRATED, false)) {
+                    layout = layout.extendBottomToCanvas();
+                    sp.edit().putString(KEY_V5_LAYOUT_JSON, layout.toJson())
+                            .putBoolean(KEY_LAYOUT_BOTTOM_FILL_MIGRATED, true).apply();
+                }
+            } else {
+                layout = ClusterLayoutConfig.forPreset(ClusterStateStore.get().activeStyleId());
+                sp.edit().putBoolean(KEY_LAYOUT_BOTTOM_FILL_MIGRATED, true).apply();
+            }
             displayEnabled = sp.getBoolean(KEY_V5_DISPLAY_ON, true);
             applyThemeModeLocked(sp.getString(ThemeState.KEY_THEME_MODE, ThemeState.THEME_MODE_AUTO));
         }
