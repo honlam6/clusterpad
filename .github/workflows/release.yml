@@ -12,6 +12,14 @@ on:
         description: 'Release tag matching current commit (e.g. v3.3)'
         required: false
         type: string
+      gitee_firmware:
+        description: 'Also upload ~11MB firmware zips to Gitee (slow ~20KB/s; default served via Cloudflare Worker/GitHub mirrors)'
+        required: false
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: write
@@ -244,7 +252,11 @@ jobs:
           NOTES_FILE: release_notes.md
           APK_FILE: dist/ClusterPad-${{ inputs.tag || github.ref_name }}-full.apk
           SUMS_FILE: dist/SHA256SUMS.txt
-          EXTRA_FILES: dist/cluster_ICsystem_v5.zip dist/udisk_rollback_V1.13.zip
+          # Large firmware zips are NOT uploaded to Gitee by default: GitHub Actions (US) -> Gitee
+          # uploads at ~20KB/s (~70min for both 11MB zips). App FirmwareRepository already falls back
+          # Gitee -> Cloudflare Worker (/update/download/<asset>) -> GitHub mirrors, so only small
+          # APK + SHA256SUMS go to Gitee; set workflow_dispatch gitee_firmware=true to force upload.
+          EXTRA_FILES: ${{ inputs.gitee_firmware == 'true' && 'dist/cluster_ICsystem_v5.zip dist/udisk_rollback_V1.13.zip' || '' }}
         run: |
           set -euo pipefail
           if [ -z "${GITEE_TOKEN:-}" ]; then echo "GITEE_TOKEN not configured — skip Gitee release"; exit 0; fi
