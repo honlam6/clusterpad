@@ -325,11 +325,13 @@ public class UpgradeService extends Service {
             resultMsg = "升级失败: " + (t.getMessage() == null ? t.toString() : t.getMessage());
             if (t instanceof FirmwareUpdater.DeviceException) {
                 FirmwareUpdater.DeviceException de = (FirmwareUpdater.DeviceException) t;
+                String reason = FirmwareUpdater.describeErrorCode(de.errorCode);
                 resultMsg += " · 仪表拒绝码=" + de.errorCode + "（cmd=" + activeUpdaterCmd()
-                        + "/" + activeUpdaterSub()
-                        + "）· 请确认 P 档/手刹/供电稳定；若已运行同版本固件可先用 FAT32 U 盘官方回滚包恢复原厂再刷";
+                        + "/" + activeUpdaterSub() + "：" + reason
+                        + "）· 请确认 P 档/手刹/供电稳定后重试；若持续失败可用 FAT32 U 盘官方回滚包恢复原厂再刷";
                 AppLog.log(this, "UPGRADE", "deviceReject errorCode=" + de.errorCode
                         + " cmd=" + activeUpdaterCmd() + " sub=" + activeUpdaterSub()
+                        + " reason=" + reason
                         + " raw=" + activeUpdaterRaw());
             }
             AppLog.log(this, "UPGRADE", resultMsg);

@@ -675,7 +675,7 @@ public final class Cpv5Transport {
         scene.navActive = (navVis && nav != null && nav.length >= 5
                 && (!nav[1].isEmpty() || !nav[2].isEmpty() || !nav[3].isEmpty() || !nav[4].isEmpty()))
                 || scene.laneActive || scene.cameraActive || scene.tmcActive;
-        if (scene.navActive) {
+        if (scene.navActive && nav != null && nav.length >= 5) {
             String ic = nav[0] != null ? nav[0] : "";
             scene.navTurnCode = turnCodeForIcon(ic);
             scene.navTurnDist = nav[1] != null ? nav[1] : "";
@@ -770,7 +770,7 @@ public final class Cpv5Transport {
             try {
                 long now = SystemClock.elapsedRealtime();
                 OutputStream vos = vidOut;
-                boolean streaming = (vos != null && displayEnabled);
+                boolean streaming = (vos != null && displayEnabled && !UpgradeService.isRunning());
                 boolean casting = scene.hasPip();
                 boolean animating = isAnimating(now);
                 int targetFps = 30;

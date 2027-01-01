@@ -385,6 +385,7 @@ public class TestSecurityAndProtocol {
             int port = ss.getLocalPort();
             AtomicInteger acceptedBytes = new AtomicInteger(0);
             AtomicInteger dropCounter = new AtomicInteger(0);
+            final String[] seenRemoteName = { "" };
             Thread srv = new Thread(() -> {
                 try {
                     while (true) {
@@ -407,6 +408,9 @@ public class TestSecurityAndProtocol {
                                 if (cmd == 112) {
                                     sendFotaReply(out, 112, 1, false, 0);
                                 } else if (cmd == 113 && sub == 1) {
+                                    int z = 0;
+                                    while (z < Math.min(128, pay.length) && pay[z] != 0) z++;
+                                    seenRemoteName[0] = new String(pay, 0, z, StandardCharsets.UTF_8);
                                     sendFotaReply(out, 113, 1, false, acceptedBytes.get());
                                 } else if (cmd == 113 && sub == 2) {
                                     int chunkDataLen = arg - 140;
@@ -437,6 +441,8 @@ public class TestSecurityAndProtocol {
             FirmwareUpdater u = new FirmwareUpdater("127.0.0.1", port, "", null);
             u.upgrade(dummy);
             check(acceptedBytes.get() == data.length, "expected full transfer, got " + acceptedBytes.get());
+            check(FirmwareUpdater.REMOTE_FILENAME.equals(seenRemoteName[0]),
+                    "expected canonical remote filename instrument.zip, got " + seenRemoteName[0]);
         }
 
         // Case B: Device BREAK error code 42 -> MUST fail immediately with DeviceException (0 retries!)
@@ -472,11 +478,84 @@ public class TestSecurityAndProtocol {
                 gotDeviceEx = (de.errorCode == 42);
             }
             check(gotDeviceEx && tries.get() == 2, "DeviceException must abort immediately without retry");
+        }
+
+        // Case C: Error 7121 (0x1BD1 /sd full) on 113/2 -> triggers 4x 113/1 cleanup probes (7111), then succeeds!
+        try (ServerSocket ss = new ServerSocket(0)) {
+            int port = ss.getLocalPort();
+            AtomicInteger cleanProbes = new AtomicInteger(0);
+            AtomicInteger acceptedBytes = new AtomicInteger(0);
+            final boolean[] sdFormatted = { false };
+            Thread srv = new Thread(() -> {
+                try {
+                    while (true) {
+                        Socket s = ss.accept();
+                        try (DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
+                             OutputStream out = s.getOutputStream()) {
+                            while (true) {
+                                byte[] h = new byte[4]; in.readFully(h);
+                                byte[] cw = new byte[4]; in.readFully(cw);
+                                byte[] sw = new byte[4]; in.readFully(sw);
+                                byte[] aw = new byte[4]; in.readFully(aw);
+                                int cmd = (cw[0] & 0xFF) | ((cw[1] & 0xFF) << 8);
+                                int sub = (sw[0] & 0xFF) | ((sw[1] & 0xFF) << 8);
+                                int arg = (aw[0] & 0xFF) | ((aw[1] & 0xFF) << 8)
+                                        | ((aw[2] & 0xFF) << 16) | ((aw[3] & 0xFF) << 24);
+                                byte[] pay = new byte[Math.max(0, arg)];
+                                if (arg > 0) in.readFully(pay);
+                                byte[] t = new byte[4]; in.readFully(t);
+                                if (cmd == 112) {
+                                    sendFotaReply(out, 112, 1, false, 0);
+                                } else if (cmd == 113 && sub == 1) {
+                                    int z = 0;
+                                    while (z < Math.min(128, pay.length) && pay[z] != 0) z++;
+                                    String fn = new String(pay, 0, z, StandardCharsets.UTF_8);
+                                    if (fn.contains("?")) {
+                                        if (cleanProbes.incrementAndGet() >= 4) {
+                                            sdFormatted[0] = true;
+                                            acceptedBytes.set(0);
+                                        }
+                                        sendFotaReply(out, 113, 1, true, FirmwareUpdater.ERR_SD_MD5_CREATE_FAIL);
+                                    } else {
+                                        sendFotaReply(out, 113, 1, false, acceptedBytes.get());
+                                    }
+                                } else if (cmd == 113 && sub == 2) {
+                                    if (!sdFormatted[0]) {
+                                        sendFotaReply(out, 113, 2, true, FirmwareUpdater.ERR_SD_WRITE_FAIL);
+                                    } else {
+                                        acceptedBytes.addAndGet(arg - 140);
+                                        sendFotaReply(out, 113, 2, false, acceptedBytes.get());
+                                    }
+                                } else if (cmd == 113 && (sub == 3 || sub == 4)) {
+                                    sendFotaReply(out, 113, sub, false, 0);
+                                } else if (cmd == 115) {
+                                    sendFotaReply(out, 115, 1, false, 0);
+                                } else if (cmd == 116) {
+                                    sendFotaReply(out, 116, 1, false, 0);
+                                    s.close();
+                                    return;
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                } catch (Exception ignored) {}
+            });
+            srv.setDaemon(true);
+            srv.start();
+
+            FirmwareUpdater u = new FirmwareUpdater("127.0.0.1", port, "", null);
+            u.setSdFormatWaitMsForTest(10L);
+            u.upgrade(dummy);
+            check(cleanProbes.get() == 4 && sdFormatted[0], "7121 must trigger 4x /sd cleanup probes");
+            check(acceptedBytes.get() == data.length, "7121 recovery must complete full transfer");
+            check(FirmwareUpdater.describeErrorCode(7121).contains("/sd"), "describeErrorCode(7121)");
+            check(FirmwareUpdater.describeErrorCode(7301).contains("车速"), "describeErrorCode(7301)");
+            check(FirmwareUpdater.describeErrorCode(7302).contains("P 档"), "describeErrorCode(7302)");
         } finally {
             //noinspection ResultOfMethodCallIgnored
             dummy.delete();
         }
-        System.out.println("[PASS] FirmwareUpdater mock FOTA server (non-consecutive recovery + DeviceException abort)");
+        System.out.println("[PASS] FirmwareUpdater mock FOTA server (instrument.zip + 7121 /sd recovery + DeviceException abort)");
     }
 
     private static void testQrCodeEncoder() {
@@ -827,6 +906,27 @@ public class TestSecurityAndProtocol {
         check(w != null && w.hasUpdate && "ClusterPad-v6.2-full.apk".equals(w.apkName), "worker release json parse");
         check("honlam6/clusterpad".equals(AppConfig.DEFAULT_GITEE_REPO), "gitee repo constant");
         check(UpdateChecker.parseReleaseJsonPure("not json", "6.0", "x") == null, "invalid json -> null");
+        // v6.6: multi-source pickBestRelease (Worker v6.5 overrides lagging Gitee v6.4; equal keeps Gitee)
+        UpdateChecker.ReleaseInfo bestNewer = UpdateChecker.pickBestRelease(g, w);
+        check(bestNewer == w && "Cloudflare Worker".equals(bestNewer.sourceUsed), "newer Worker must beat lagging Gitee");
+        UpdateChecker.ReleaseInfo g62 = UpdateChecker.parseReleaseJsonPure(
+                giteeJson.replace("v6.1", "v6.2"), "6.1", "Gitee");
+        UpdateChecker.ReleaseInfo bestEq = UpdateChecker.pickBestRelease(g62, w);
+        check(bestEq == g62 && "Gitee".equals(bestEq.sourceUsed), "equal version keeps faster domestic Gitee");
+        // v6.6: nested GitHub API asset object with uploader:{} before browser_download_url
+        String ghNestedJson = "{\"tag_name\":\"v6.6\",\"name\":\"v6.6\",\"body\":\"ok\",\"html_url\":\"https://github.com/honlam6/clusterpad/releases/tag/v6.6\","
+                + "\"assets\":[{\"name\":\"ClusterPad-v6.6-full.apk\",\"uploader\":{\"login\":\"bot\",\"id\":1},"
+                + "\"browser_download_url\":\"https://github.com/honlam6/clusterpad/releases/download/v6.6/ClusterPad-v6.6-full.apk\"},"
+                + "{\"name\":\"SHA256SUMS.txt\",\"uploader\":{\"login\":\"bot\"},"
+                + "\"browser_download_url\":\"https://github.com/honlam6/clusterpad/releases/download/v6.6/SHA256SUMS.txt\"}]}";
+        UpdateChecker.ReleaseInfo ghParsed = UpdateChecker.parseReleaseJsonPure(ghNestedJson, "6.5", "GitHub API");
+        check(ghParsed != null && ghParsed.hasUpdate
+                && "ClusterPad-v6.6-full.apk".equals(ghParsed.apkName)
+                && ghParsed.apkUrl.endsWith("ClusterPad-v6.6-full.apk")
+                && ghParsed.sumsUrl.endsWith("SHA256SUMS.txt"), "nested GitHub uploader JSON parse");
+        Map<String, String> ghMap = UpdateChecker.parseAssetUrls(ghNestedJson);
+        check(ghMap.containsKey("ClusterPad-v6.6-full.apk") && ghMap.containsKey("SHA256SUMS.txt"),
+                "parseAssetUrls handles nested uploader objects");
         System.out.println("v6.1 Gitee/Worker release JSON parser OK");
         System.out.println("v6 wallpaper/stats/nav/render tests OK");
     }
@@ -1001,7 +1101,7 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("6.5".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 65, "AppConfig v6.5/fw v5.0");
+        check("6.6".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 66, "AppConfig v6.6/fw v5.0");
         check("v6_jpeg_native_exp".equals(Cpv5Transport.KEY_JPEG_NATIVE), "v6.3 migrated native JPEG pref key");
         check(!Cpv5Transport.get().isNativeJpegActive(), "native 4:2:2 JPEG must default OFF for AMT630HV100 YUV420 NV12 LCD");
         String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);

@@ -46,6 +46,39 @@ public class FirmwareUpdater {
     private static final byte[] BREAK = {0, 0, 0, 0};
     private static final int CHUNK = 1024000;
 
+    /**
+     * Canonical OEM remote filename on cluster /sd/.
+     * E260S cmd=116/1 never deletes /sd/<name> after flashing; only cmd=113/1 deletes an
+     * existing /sd/<name> when the same filename is re-uploaded with a different MD5.
+     * Always sending "instrument.zip" prevents /sd/ from filling up across flashes.
+     */
+    public static final String REMOTE_FILENAME = "instrument.zip";
+    private static final String SD_FORMAT_TRIGGER_NAME = "__cp_sd_clean__?.zip";
+
+    // Disassembly-verified E260S FOTA error codes (analysis/app.asm 0x2008e3b0..0x2008f800)
+    public static final int ERR_SD_MD5_CREATE_FAIL = 7111; // 0x1BC7 (cmd 113/1)
+    public static final int ERR_SD_WRITE_FAIL      = 7121; // 0x1BD1 (cmd 113/2 fopen/fwrite fail, usually /sd full)
+    public static final int ERR_INVALID_LEN        = 7122; // 0x1BD2 (cmd 113/2 invalid packet length/state)
+    public static final int ERR_OFFSET_MISMATCH    = 7123; // 0x1BD3 (cmd 113/2 offset != saved length)
+    public static final int ERR_MD5_VERIFY_FAIL    = 7141; // 0x1BE5 (cmd 113/4 MD5 check failed)
+    public static final int ERR_SPEED_NOT_ZERO     = 7301; // 0x1C85 (cmd 115/1 vehicle moving)
+    public static final int ERR_NOT_IN_P_GEAR      = 7302; // 0x1C86 (cmd 115/1 not in P gear / ignition)
+    public static final int ERR_INSTALL_FAIL       = 7411; // 0x1CF3 (cmd 116/1 unzip/flash failed)
+
+    public static String describeErrorCode(int code) {
+        switch (code) {
+            case ERR_SD_MD5_CREATE_FAIL: return "仪表 /sd 分区创建校验文件失败（可能空间已满或文件系统异常）";
+            case ERR_SD_WRITE_FAIL:      return "仪表 /sd 缓存分区写入失败或空间已满（历史残留升级包占满 /sd）";
+            case ERR_INVALID_LEN:        return "传输分片长度或状态异常";
+            case ERR_OFFSET_MISMATCH:    return "断点偏移与仪表已接收长度不一致";
+            case ERR_MD5_VERIFY_FAIL:    return "仪表校验升级包 MD5 失败";
+            case ERR_SPEED_NOT_ZERO:     return "车辆未停稳（车速不为 0）";
+            case ERR_NOT_IN_P_GEAR:      return "未满足 P 档 / 上电安装条件";
+            case ERR_INSTALL_FAIL:       return "仪表解压或写入固件失败";
+            default:                     return "仪表拒绝（错误码 " + code + "）";
+        }
+    }
+
     private final String host, srcIp;
     private final int port;
     private final Listener listener;
@@ -56,12 +89,17 @@ public class FirmwareUpdater {
     private DataInputStream in;
     private OutputStream out;
     private List<byte[]> lastWords;
+    private long sdFormatWaitMs = 3000L;
 
     public FirmwareUpdater(String host, int port, String srcIp, Listener l) {
         this.host = host;
         this.port = port;
         this.srcIp = srcIp == null ? "" : srcIp.trim();
         this.listener = l;
+    }
+
+    void setSdFormatWaitMsForTest(long ms) {
+        this.sdFormatWaitMs = Math.max(0L, ms);
     }
 
     public void setStageListener(StageListener l) {
@@ -181,6 +219,9 @@ public class FirmwareUpdater {
     private List<byte[]> exchange(int cmd, int sub, int arg, byte[] payload, int timeoutMs) throws IOException {
         Socket s = sock;
         if (s == null || s.isClosed()) throw new IOException("socket closed");
+        lastRejectCmd = -1;
+        lastRejectSub = -1;
+        lastRejectCode = -1;
         s.setSoTimeout(timeoutMs);
         writeFrame(cmd, sub, arg, payload);
         List<byte[]> words = readResponse();
@@ -355,11 +396,51 @@ public class FirmwareUpdater {
         throw new IOException("116 安装结果等待超时(" + (timeoutMs / 1000) + "s)。若仪表黑屏重启或回到旧版本，请使用 FAT32 U 盘官方回滚包恢复。");
     }
 
+    /**
+     * Triggers the stock E260S cluster FOTA /sd cleanup & remount mechanism
+     * (analysis/app.asm 0x2008e658..0x2008e684): when fopen("/sd/<name>.md5", "wb") fails
+     * 4 consecutive times in cmd=113/1, the cluster calls FF_SDDiskFormatRemount("/sd")
+     * to clear stale FOTA files (e.g. historical staged_upgrade_*.zip leaks).
+     */
+    private void triggerSdFormatAndRemount() throws IOException {
+        byte[] badName = new byte[128];
+        byte[] nb = SD_FORMAT_TRIGGER_NAME.getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(nb, 0, badName, 0, Math.min(nb.length, 128));
+        byte[] dummyMd5 = "00000000000000000000000000000000".getBytes(StandardCharsets.US_ASCII);
+        byte[] probeHdr = merge(badName, le(16), dummyMd5);
+        log("检测到仪表 /sd 缓存空间已满或写入异常，触发仪表内置 /sd 清理重挂（4 次 113/1 探针）…");
+        for (int i = 1; i <= 4; i++) {
+            if (cancelled) throw new IOException("刷写已取消");
+            try {
+                if (sock == null || sock.isClosed()) connect();
+                exchange(113, 1, probeHdr.length, probeHdr, 15000);
+                log("清理探针 " + i + "/4 返回正常（跳过）");
+            } catch (DeviceException de) {
+                log("清理探针 " + i + "/4 已触发拒绝 (" + de.errorCode + ")");
+            } catch (IOException ioe) {
+                log("清理探针 " + i + "/4 连接断开(" + ioe.getMessage() + ")，重连继续");
+                connect();
+            }
+        }
+        if (sdFormatWaitMs > 0L) {
+            log("等待仪表完成 /sd 格式化与重挂 (" + (sdFormatWaitMs / 1000L) + "s)…");
+            try {
+                Thread.sleep(sdFormatWaitMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted");
+            }
+        }
+        connect();
+    }
+
     public void upgrade(File file) throws Exception {
         if (file == null || !file.isFile()) throw new IOException("固件文件不存在");
         if (file.length() <= 0 || file.length() > 40L * 1024 * 1024) throw new IOException("固件大小异常");
         final int size = (int) file.length();
-        final String name = file.getName();
+        // Always use canonical OEM filename "instrument.zip" so cmd=113/1 overwrites any previous
+        // /sd/instrument.zip instead of leaking staged_upgrade_<nanoTime>.zip files until /sd fills up.
+        final String name = REMOTE_FILENAME;
         byte[] nameBytes = new byte[128];
         byte[] nb = name.getBytes(StandardCharsets.UTF_8);
         System.arraycopy(nb, 0, nameBytes, 0, Math.min(nb.length, 128));
@@ -372,7 +453,19 @@ public class FirmwareUpdater {
             emitStage(Stage.CONNECT, 0, "连接仪表 " + host + ":" + port);
             log("连接 " + host + ":" + port + (srcIp.isEmpty() ? "" : " (源 " + srcIp + ")"));
             connect();
-            int offset = handshake(hdr, size);
+            boolean sdCleaned = false;
+            int offset;
+            try {
+                offset = handshake(hdr, size);
+            } catch (DeviceException de) {
+                if (de.errorCode == ERR_SD_MD5_CREATE_FAIL && !sdCleaned) {
+                    sdCleaned = true;
+                    triggerSdFormatAndRemount();
+                    offset = handshake(hdr, size);
+                } else {
+                    throw de;
+                }
+            }
             // Map upload transfer to 0..70% so verify/install have honest distinct stages
             int initPct = (int) (offset * 70L / size);
             progress(initPct);
@@ -393,7 +486,17 @@ public class FirmwareUpdater {
                     try {
                         exchange(113, 2, payload.length, payload, 130000);
                     } catch (DeviceException de) {
-                        // Explicit device rejection MUST NOT be blindly retried!
+                        // Error 7121 (0x1BD1): cluster /sd/ fopen/fwrite failed (usually /sd full from
+                        // legacy staged_upgrade_<nanoTime>.zip files). Trigger OEM /sd format-remount ONCE.
+                        if (de.errorCode == ERR_SD_WRITE_FAIL && !sdCleaned) {
+                            sdCleaned = true;
+                            emitStage(Stage.UPLOAD, 0, "仪表 /sd 缓存已满，正在自动清理并重试…");
+                            triggerSdFormatAndRemount();
+                            offset = handshake(hdr, size);
+                            consecutiveFailures = 0;
+                            continue;
+                        }
+                        // All other explicit device rejections MUST NOT be retried!
                         throw de;
                     } catch (IOException e) {
                         if (cancelled) throw e;

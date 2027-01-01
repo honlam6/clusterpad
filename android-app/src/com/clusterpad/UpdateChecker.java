@@ -181,6 +181,30 @@ public final class UpdateChecker {
         return httpGet(url, connMs, readMs, maxBytes, accept);
     }
 
+    /** Find the matching '}' for an opening '{' at openIdx, skipping quoted strings and nested objects. */
+    private static int findMatchingBrace(String s, int openIdx) {
+        if (s == null || openIdx < 0 || openIdx >= s.length() || s.charAt(openIdx) != '{') return -1;
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        for (int i = openIdx; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inStr) {
+                if (esc) { esc = false; continue; }
+                if (c == '\\') { esc = true; continue; }
+                if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) return i;
+            }
+        }
+        return -1;
+    }
+
     /** Pure helper: map every asset name to its download URL from Gitee/Worker/GitHub release JSON. */
     public static Map<String, String> parseAssetUrls(String json) {
         Map<String, String> out = new LinkedHashMap<>();
@@ -195,7 +219,7 @@ public final class UpdateChecker {
         while (true) {
             int s = arr.indexOf('{', pos);
             if (s < 0) break;
-            int e = arr.indexOf('}', s);
+            int e = findMatchingBrace(arr, s);
             if (e < 0) break;
             String obj = arr.substring(s + 1, e);
             String nm = firstStringField(obj, "name");
@@ -207,22 +231,43 @@ public final class UpdateChecker {
         return out;
     }
 
+    /**
+     * Pure helper: choose the fresher release between two sources.
+     * When both report the same version, keeps {@code current} (preserving domestic Gitee priority);
+     * when {@code candidate} has a strictly newer version (e.g. Gitee sync lagged behind Worker/GitHub),
+     * upgrades to {@code candidate}.
+     */
+    public static ReleaseInfo pickBestRelease(ReleaseInfo current, ReleaseInfo candidate) {
+        if (candidate == null) return current;
+        if (current == null) return candidate;
+        return compareVersions(candidate.version, current.version) > 0 ? candidate : current;
+    }
+
     public static CheckResult checkLatest(Context ctx) {
         List<String[]> candidates = releaseJsonCandidates(ctx);
 
         String lastErr = "";
         boolean saw404Or401 = false;
+        ReleaseInfo best = null;
         for (String[] cand : candidates) {
             String url = cand[0], label = cand[1];
+            boolean isPrimary = "Gitee".equals(label) || "Cloudflare Worker".equals(label);
+            // Once we have a result from our fast primary sources (Gitee + Worker), skip slow GitHub fallbacks.
+            if (best != null && !isPrimary) break;
             try {
                 byte[] data = httpGet(url, 8000, 12000, 1024 * 1024, "application/json");
                 String body = new String(data, StandardCharsets.UTF_8);
                 ReleaseInfo info = parseReleaseJsonPure(body, AppConfig.APP_VERSION, label);
                 if (info == null) info = parseReleaseJson(body, AppConfig.APP_VERSION, label);
                 if (info != null) {
-                    AppLog.log(ctx, "UPDATE", "检查更新成功 (" + info.sourceUsed + "): 最新 " + info.tag
-                            + " (当前 v" + AppConfig.APP_VERSION + ")");
-                    return new CheckResult(true, info, "");
+                    ReleaseInfo prev = best;
+                    best = pickBestRelease(best, info);
+                    if (prev != null && best == info) {
+                        AppLog.log(ctx, "UPDATE", label + " 版本更新 (" + info.tag
+                                + " > " + prev.tag + " from " + prev.sourceUsed + ")，优先采用");
+                    }
+                    // If a fallback (non-primary) succeeded when primaries failed, stop immediately.
+                    if (!isPrimary) break;
                 }
             } catch (HttpStatusException hse) {
                 if (hse.code == 404 || hse.code == 401 || hse.code == 403) saw404Or401 = true;
@@ -230,6 +275,11 @@ public final class UpdateChecker {
             } catch (Exception e) {
                 lastErr = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             }
+        }
+        if (best != null) {
+            AppLog.log(ctx, "UPDATE", "检查更新成功 (" + best.sourceUsed + "): 最新 " + best.tag
+                    + " (当前 v" + AppConfig.APP_VERSION + ")");
+            return new CheckResult(true, best, "");
         }
         String msg;
         if (saw404Or401) {
@@ -267,7 +317,7 @@ public final class UpdateChecker {
                     while (true) {
                         int s = arr.indexOf('{', pos);
                         if (s < 0) break;
-                        int e = arr.indexOf('}', s);
+                        int e = findMatchingBrace(arr, s);
                         if (e < 0) break;
                         String obj = arr.substring(s + 1, e);
                         String nm = firstStringField(obj, "name");

@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v6.5 / 硬解显示引擎固件 v5.0）
+# ClusterPad 交接文档（App v6.6 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,15 +6,15 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2027-01-01（**v6.5：修复实车歌词漂移（v5 渲染当前句错取上一句 + LRC `[offset]` / 错版本歌词误匹配）；歌词行数可配置 1/3/5/7/9 行；回归原厂定速巡航/ADAS 指示（pkt10+0x60/+0x64）；原厂 psmap 导航 Info 回调 / 车道 / 电子眼 / 区间测速 / 路况分段 / 高德 9.5 红绿灯解码与跨源仲裁；投屏目标帧率 60fps、JPEG 画质记忆与自适应背压；FOTA 拒绝码诊断增强**）
+> 最后更新：2027-01-01（**v6.6：彻底根治 FOTA 刷写错误码 7121（`0x1BD1` / `/sd` 满盘）——固定远端文件名 `instrument.zip` + 首次 7121/7111 自动触发仪表内置 `FF_SDDiskFormatRemount("/sd")` 清理重挂；修复 Gitee 同步超时（精简二进制资产 + 3 次重试）与 Gitee 滞后导致 App 不显示更新（并行比较 Gitee 与 Worker 取最新版）；修复 GitHub API 嵌套 `uploader:{}` 资产解析、刷写期间暂停 v5 视频推流与导航空数组 NPE**）
 
 ---
 
-## 1. 当前交付状态（v6.4 App / v5.0 硬解显示引擎固件）
+## 1. 当前交付状态（v6.6 App / v5.0 硬解显示引擎固件）
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | **v6.5**（`versionCode=65`，`versionName="6.5"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
+| 分支与版本 | **v6.6**（`versionCode=66`，`versionName="6.6"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
@@ -34,6 +34,27 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0n v6.6 刷写拒绝码 7121 根因修复、Gitee 发版超时与更新滞后修复（2027-01-01）
+- **实车 P0 根因 ①：刷写 `cmd=113/2, errorCode=7121 (0x1BD1)` 仪表明确拒绝**：
+  - **反汇编实证**（`analysis/app.asm` `0x2008e3b0..0x2008f800`）：`cmd=113/2` 打开 `/sd/<filename>`（`"a+"`）并 `fwrite`；若 `fopen` 失败（`create %s fail.`）或 `fwrite` 写入字节数不足（`error! rev data_length isn't equal to read data_length.`，即 `/sd/` 满盘 ENOSPC），仪表返回 `0x1BD1`（`7121`）。`cmd=116/1` 安装完成后**从不删除 `/sd/<filename>`**，仅在 `cmd=113/1` 收到**同名文件**且 MD5 不同时才删除旧文件。
+  - **泄漏来源**：`UpgradeService.stagePrivateZip()` 每次生成随机暂存名 `staged_upgrade_<System.nanoTime()>.zip`，`FirmwareUpdater.upgrade()` 直接把 `file.getName()` 发给仪表，导致历史每次刷写/重试都在仪表 `/sd/` 永久残留 11~15 MB 垃圾文件，数次后彻底塞满 `/sd/`。
+  - **完整错误码表**（反汇编核验）：`7111 (0x1BC7)` 113/1 创建 `.md5` 失败（连续 4 次自动触发 `FF_SDDiskFormatRemount("/sd")`）；`7121 (0x1BD1)` 113/2 `/sd` 写入失败/满盘；`7122 (0x1BD2)` 分片长度/状态非法；`7123 (0x1BD3)` 断点偏移不匹配；`7141 (0x1BE5)` 113/4 MD5 校验失败；`7301 (0x1C85)` 115/1 车速非 0；`7302 (0x1C86)` 115/1 未挂 P 档/上电条件不满足；`7411 (0x1CF3)` 116/1 解压安装失败。
+  - **修复**：
+    1. `FirmwareUpdater.upgrade()` 固定向仪表发送原厂规范文件名 `REMOTE_FILENAME = "instrument.zip"`，确保每次刷写自动覆盖复用 `/sd/instrument.zip` 空间、永不再泄漏。
+    2. 针对**已经满盘的历史车辆**：首次遇到 `7121`（113/2）或 `7111`（113/1）时，自动发送 4 次含非法 FAT 字符 `?` 的 `113/1` 探针触发仪表原厂内置的 `FF_SDDiskFormatRemount("/sd")`（仅格式化 FOTA 暂存分区，不触碰系统固件），等待 3s 重连后自动重新握手上传（单次升级最多触发一次，避免死循环）。
+    3. `FirmwareUpdater.exchange()` 每次命令前重置 `lastReject*`；新增 `describeErrorCode()` 并在 `UpgradeService` 失败提示中展示精准原因。
+    4. `Cpv5Transport.renderLoop()` 在 `UpgradeService.isRunning()` 时暂停 TCP `10006` 视频推流，避免与 FOTA TCP `10003` 争抢 USB 带宽与仪表 CPU。
+- **实车 P0 根因 ②：v6.5 Gitee 发版失败（CI `sync-gitee` exit code 124）且车机不显示更新**：
+  - **发版失败根因**：`sync-gitee` 虽过滤了 `>1M` 文件，但 `firmware/custom_assets/`、`preview_*.png`、`nomcar_default/`、`mcuapp.bin`、`lib/*.so` 等 `<1M` 二进制合计仍达 **11 MB**，跨境 `timeout 180 git push --force` 超时中断，后续 `gitee_release.py` 未执行，导致 Gitee Release 停留在 `v6.4`。
+  - **不显示更新根因**：`UpdateChecker.checkLatest()` 只要 Gitee 返回 HTTP 200（`v6.4`）就直接返回，从不继续查询已有 `v6.5` 的 Cloudflare Worker（`cluster.honlam.top/update/latest`）。
+  - **修复**：
+    1. `.github/workflows/release.yml` 彻底剔除镜像源码树中的图片/字体/二进制固件与 `.so`（镜像体积 11 MB → ~2.9 MB 纯源码，git pack < 500 KB），`git push` 增加 3 次退避重试并支持 `workflow_dispatch` 触发 `sync-gitee`；`scripts/gitee_release.py` 增加 3 次网络/5xx 重试。
+    2. `UpdateChecker.checkLatest()` 同时查询 `Gitee` 与 `Cloudflare Worker`，通过 `pickBestRelease()` 选取版本更高者（同版本优先保留国内直连更快的 Gitee），Gitee 滞后时不再阻断更新提示。
+- **审计顺带修复**：
+  - `UpdateChecker.parseReleaseJsonPure()` 与 `parseAssetUrls()` 用括号深度扫描 `findMatchingBrace()` 替代 `indexOf('}')`，修复直连 GitHub API 响应中资产对象含嵌套 `"uploader":{...}` 时漏解 `browser_download_url` 的 Bug。
+  - `Cpv5Transport.syncAppSourcesIntoScene()` 补齐 `nav != null && nav.length >= 5` 保护，防止仅车道/电子眼/路况激活且 `nav == null` 时空指针异常。
+- **测试/构建**：新增 `FirmwareUpdater` 规范文件名 `instrument.zip` + `7121` 触发 4 次 `/sd` 清理重挂续传单测、`UpdateChecker.pickBestRelease` 与嵌套 `uploader:{}` 解析单测；`bash android-app/tests/run_tests.sh` 全绿；`build_apk.sh` 构建 **v6.6 / code 66** APK。
 
 ### 2.0m v6.5 歌词漂移根因修复、多行歌词（1/3/5/7/9 行）、原厂巡航/ADAS 指示回归与导航增强（2027-01-01）
 - **实车反馈问题根因与修复**：

@@ -158,7 +158,7 @@ jobs:
           fi
 
       - name: Upload release assets for Gitee sync (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         uses: actions/upload-artifact@v4
         with:
           name: release-assets
@@ -170,7 +170,7 @@ jobs:
 
   sync-gitee:
     needs: verify-and-build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
@@ -185,9 +185,10 @@ jobs:
           path: dist
 
       - name: Generate Chinese categorized release notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
           PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
           RANGE="${PREV:+${PREV}..}${TAG}"
           python3 scripts/gen_release_notes.py "$RANGE" "$TAG" "$PREV" > release_notes.md
@@ -196,14 +197,21 @@ jobs:
       - name: Sync code and tag to Gitee
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           if [ -z "${GITEE_TOKEN:-}" ]; then echo "GITEE_TOKEN not configured — skip Gitee sync"; exit 0; fi
           TMP_MIRROR="$(mktemp -d)"
           trap 'rm -rf "$TMP_MIRROR"' EXIT
           git archive HEAD | tar -x -C "$TMP_MIRROR"
-          find "$TMP_MIRROR" -type f -size +1M -delete
-          rm -rf "$TMP_MIRROR/docs/previews" "$TMP_MIRROR/releases" "$TMP_MIRROR/firmware/udisk_packages"
+          # Strip binary assets/previews/fonts/firmware so the Gitee source mirror stays <500KB packed;
+          # compiled APK and firmware zips are published as Gitee Release attachments below.
+          rm -rf "$TMP_MIRROR/docs/previews" "$TMP_MIRROR/releases" "$TMP_MIRROR/firmware/udisk_packages" \
+                 "$TMP_MIRROR/firmware/custom_assets" "$TMP_MIRROR/android-app/assets/nomcar_default" \
+                 "$TMP_MIRROR/android-app/lib"
+          find "$TMP_MIRROR" -type f \( -size +1M \
+            -o -name "*.png" -o -name "*.jpg" -o -name "*.jpeg" -o -name "*.webp" \
+            -o -name "*.ttf" -o -name "*.bin" -o -name "*.so" -o -name "*.zip" -o -name "*.apk" \) -delete
           du -sh "$TMP_MIRROR"
           cd "$TMP_MIRROR"
           git init -q -b main
@@ -211,18 +219,30 @@ jobs:
           git config user.email "honlam627@gmail.com"
           git config http.version HTTP/1.1
           git config http.postBuffer 524288000
+          git config http.lowSpeedLimit 1000
+          git config http.lowSpeedTime 45
           git add -A
-          git commit -q -m "ClusterPad ${GITHUB_REF_NAME} release mirror"
-          git tag -f "${GITHUB_REF_NAME}"
-          GIT_TERMINAL_PROMPT=0 timeout 180 git push --force "https://honlam6:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" main "refs/tags/${GITHUB_REF_NAME}"
+          git commit -q -m "ClusterPad ${TAG} release mirror"
+          git tag -f "${TAG}"
+          for attempt in 1 2 3; do
+            echo "Gitee git push attempt ${attempt}/3..."
+            if GIT_TERMINAL_PROMPT=0 timeout 120 git push --force "https://honlam6:${GITEE_TOKEN}@gitee.com/honlam6/clusterpad.git" main "refs/tags/${TAG}"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "ERROR: Gitee git push failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
 
       - name: Create Gitee release and upload APK + SHA256SUMS
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_REPO: honlam6/clusterpad
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           NOTES_FILE: release_notes.md
-          APK_FILE: dist/ClusterPad-${{ github.ref_name }}-full.apk
+          APK_FILE: dist/ClusterPad-${{ inputs.tag || github.ref_name }}-full.apk
           SUMS_FILE: dist/SHA256SUMS.txt
           EXTRA_FILES: dist/cluster_ICsystem_v5.zip dist/udisk_rollback_V1.13.zip
         run: |

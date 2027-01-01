@@ -13,20 +13,34 @@ Env:
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 import uuid
 
 
-def api_request(url, data=None, headers=None, method=None):
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return resp.status, body
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        return e.code, body
+def api_request(url, data=None, headers=None, method=None, retries=3):
+    last_err = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                return resp.status, body
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            if e.code >= 500 and attempt < retries:
+                print(f"HTTP {e.code} on attempt {attempt}/{retries}, retrying...", file=sys.stderr)
+                time.sleep(attempt * 3)
+                continue
+            return e.code, body
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                print(f"Network error on attempt {attempt}/{retries}: {e}, retrying...", file=sys.stderr)
+                time.sleep(attempt * 3)
+                continue
+    return 0, str(last_err)
 
 
 def upload_file(api, token, release_id, path, field_name="file"):
