@@ -53,7 +53,9 @@ public class FirmwareUpdater {
      * Always sending "instrument.zip" prevents /sd/ from filling up across flashes.
      */
     public static final String REMOTE_FILENAME = "instrument.zip";
-    private static final String SD_FORMAT_TRIGGER_NAME = "__cp_sd_clean__?.zip";
+    // Use a non-existent subdirectory so FreeRTOS+FAT ff_fopen("/sd/__cp_sd_clean__/x.zip.md5", "wb")
+    // deterministically fails with "Path not found" (never relying on '?' wildcard rejection).
+    static final String SD_FORMAT_TRIGGER_NAME = "__cp_sd_clean__/x.zip";
 
     // Disassembly-verified E260S FOTA error codes (analysis/app.asm 0x2008e3b0..0x2008f800)
     public static final int ERR_SD_MD5_CREATE_FAIL = 7111; // 0x1BC7 (cmd 113/1)
@@ -89,7 +91,7 @@ public class FirmwareUpdater {
     private DataInputStream in;
     private OutputStream out;
     private List<byte[]> lastWords;
-    private long sdFormatWaitMs = 3000L;
+    private long sdFormatWaitMs = 5000L;
 
     public FirmwareUpdater(String host, int port, String srcIp, Listener l) {
         this.host = host;
@@ -431,7 +433,27 @@ public class FirmwareUpdater {
                 throw new IOException("interrupted");
             }
         }
-        connect();
+        // Wait until FOTA task finishes synchronous FF_SDDiskFormatRemount("/sd") and answers 112/1 again.
+        long retryDelay = sdFormatWaitMs > 100L ? 2000L : sdFormatWaitMs;
+        IOException lastReadyErr = null;
+        for (int attempt = 1; attempt <= 4; attempt++) {
+            try {
+                connect();
+                exchange(112, 1, 0, null, 8000);
+                log("仪表 /sd 清理重挂完成，恢复握手上传 (112 OK)");
+                return;
+            } catch (IOException e) {
+                lastReadyErr = e;
+                log("等待 /sd 重挂完成 (" + attempt + "/4): " + e.getMessage());
+                if (attempt < 4 && retryDelay > 0L) {
+                    try { Thread.sleep(retryDelay); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted");
+                    }
+                }
+            }
+        }
+        if (lastReadyErr != null) throw lastReadyErr;
     }
 
     public void upgrade(File file) throws Exception {

@@ -55,6 +55,8 @@ public class TestSecurityAndProtocol {
         testV6WallpaperStatsAndNav();
         testSlimApkAssetsAndCarModel();
         testOnDemandFirmwareCache();
+        testLocalAdbSyncAndOtaHelpers();
+        testRollbackUdiskDetection();
         System.out.println("ALL SECURITY & PROTOCOL JVM TESTS PASSED!");
     }
 
@@ -336,6 +338,20 @@ public class TestSecurityAndProtocol {
         NavController.handlePsmapLaneCodes(null, new int[]{15, 16, 30});
         check(NavController.isLaneActive() && NavController.lastLaneRecommended() == 0, "lane codes advised");
         check(NavController.lastLaneIcons()[0] == 0 && NavController.lastLaneIcons()[1] == 1 && NavController.lastLaneIcons()[2] == 2, "lane codes normalize");
+        check(NavController.lastLaneTypes()[0] == 1 && NavController.lastLaneTypes()[1] == 2 && NavController.lastLaneTypes()[2] == 4,
+                "lane codes map to straight/left/straight+left: " + Arrays.toString(NavController.lastLaneTypes()));
+        // Real Amap/psmap regression: attribute field (frontLaneType/trafficLaneType = 1) must NOT overwrite turn/U-turn arrows!
+        NavController.handlePsmapLane(null, "{\"trafficLaneEnabled\":1,\"amapBackLane\":[5,1,2,0,4,3],\"amapFrontLane\":[5,255,255,255,255,255],\"frontLaneType\":[1,1,1,1,1,1]}");
+        check(Arrays.equals(NavController.lastLaneTypes(), new int[]{6, 2, 4, 1, 5, 3}),
+                "psmap lane types ignore attribute=1: " + Arrays.toString(NavController.lastLaneTypes()));
+        NavController.applyAmapLanes("{\"trafficLaneInfos\":[{\"trafficLaneIcon\":5,\"trafficLaneType\":1},{\"trafficLaneIcon\":1,\"trafficLaneType\":1},{\"trafficLaneIcon\":3,\"trafficLaneType\":1},{\"trafficLaneIcon\":6,\"trafficLaneType\":1},{\"trafficLaneIcon\":7,\"trafficLaneType\":1},{\"trafficLaneIcon\":8,\"trafficLaneType\":1},{\"trafficLaneIcon\":9,\"trafficLaneType\":1}]}");
+        check(Arrays.equals(NavController.lastLaneTypes(), new int[]{6, 2, 3, 7, 8, 9, 10}),
+                "amap lane types ignore trafficLaneType=1: " + Arrays.toString(NavController.lastLaneTypes()));
+        // Ensure NavController.defaultLaneType matches CommonWidgetDrawers.laneTypeForIcon for all 0..25 & 255
+        for (int ic = 0; ic <= 25; ic++) {
+            check(NavController.defaultLaneType(ic) == CommonWidgetDrawers.laneTypeForIcon(ic), "laneType sync for icon " + ic);
+        }
+        check(NavController.defaultLaneType(255) == 0 && CommonWidgetDrawers.laneTypeForIcon(255) == 0, "laneType 255=0");
         // Camera / interval speed
         NavController.applyAmapCamera("{\"cameraType\":9,\"cameraDist\":300,\"intervalDistance\":1000,\"cameraSpeed\":80}", true);
         check(NavController.isCameraActive() && NavController.lastCameraText().contains("区间测速")
@@ -510,7 +526,7 @@ public class TestSecurityAndProtocol {
                                     int z = 0;
                                     while (z < Math.min(128, pay.length) && pay[z] != 0) z++;
                                     String fn = new String(pay, 0, z, StandardCharsets.UTF_8);
-                                    if (fn.contains("?")) {
+                                    if (fn.contains("/") && FirmwareUpdater.SD_FORMAT_TRIGGER_NAME.equals(fn)) {
                                         if (cleanProbes.incrementAndGet() >= 4) {
                                             sdFormatted[0] = true;
                                             acceptedBytes.set(0);
@@ -1101,7 +1117,7 @@ public class TestSecurityAndProtocol {
         check("歌词/封面".equals(TripHistoryStore.subpageKindLabel(3, 0))
                 && "行程/实时电耗".equals(TripHistoryStore.subpageKindLabel(4, 0))
                 && "充电监控".equals(TripHistoryStore.subpageKindLabel(0, 3)), "subpageKindLabel");
-        check("6.7".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 67, "AppConfig v6.7/fw v5.0");
+        check("6.8".equals(AppConfig.APP_VERSION) && "5.0".equals(AppConfig.BUNDLED_FW_VERSION) && AppConfig.APP_VERSION_CODE == 68, "AppConfig v6.8/fw v5.0");
         check("v6_jpeg_native_exp".equals(Cpv5Transport.KEY_JPEG_NATIVE), "v6.3 migrated native JPEG pref key");
         check(!Cpv5Transport.get().isNativeJpegActive(), "native 4:2:2 JPEG must default OFF for AMT630HV100 YUV420 NV12 LCD");
         String pingUrl = UsageStats.buildPingUrl("https://example.com/ping", "11111111-2222-3333-4444-555555555555", "4.6", 47);
@@ -1111,5 +1127,213 @@ public class TestSecurityAndProtocol {
         check(UsageStats.buildPingUrl("https://e.com/p?a=1", "id", "4.6", 47).contains("?a=1&id=id"),
                 "existing query separator");
         System.out.println("[PASS] v3.8/v3.9/v3.10/v4.0 helpers (VehicleIdentity E260S, UpdateChecker, OtaExtractor, PsmapAidlBridge, AppConfig, AssetOptions, sub26/27/28, TripHistoryStore, AssetSpec, split-map projection, AVRCP filter)");
+    }
+
+    private static int readLe32(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static void writeAdbPkt(OutputStream out, int cmd, int arg0, int arg1, byte[] data) throws Exception {
+        byte[] h = new byte[24];
+        int[] vals = {cmd, arg0, arg1, data.length, 0, ~cmd};
+        int sum = 0;
+        for (byte x : data) sum += (x & 0xFF);
+        vals[4] = sum;
+        for (int i = 0; i < 6; i++) {
+            int v = vals[i];
+            h[i * 4] = (byte) v;
+            h[i * 4 + 1] = (byte) (v >> 8);
+            h[i * 4 + 2] = (byte) (v >> 16);
+            h[i * 4 + 3] = (byte) (v >> 24);
+        }
+        out.write(h);
+        if (data.length > 0) out.write(data);
+        out.flush();
+    }
+
+    private static void testLocalAdbSyncAndOtaHelpers() throws Exception {
+        // 1. Sync framing helpers
+        byte[] sendPkt = LocalAdb.buildSyncSendPacket("/data/local/tmp/cp_upd.apk", 0100644);
+        String sendMagic = new String(sendPkt, 0, 4, StandardCharsets.US_ASCII);
+        String sendSpec = new String(sendPkt, 8, sendPkt.length - 8, StandardCharsets.UTF_8);
+        check("SEND".equals(sendMagic), "sync SEND magic");
+        check(readLe32(sendPkt, 4) == sendSpec.length(), "sync SEND len");
+        check("/data/local/tmp/cp_upd.apk,33188".equals(sendSpec), "sync SEND decimal mode 33188: " + sendSpec);
+        byte[] donePkt = LocalAdb.buildSyncDonePacket(1700000000);
+        check("DONE".equals(new String(donePkt, 0, 4, StandardCharsets.US_ASCII)) && readLe32(donePkt, 4) == 1700000000, "sync DONE pkt");
+        check(LocalAdb.parseSyncResponse(new byte[]{'O', 'K', 'A', 'Y', 0, 0, 0, 0}) == null, "sync OKAY");
+        String failMsg = "permission denied";
+        byte[] failResp = new byte[8 + failMsg.length()];
+        System.arraycopy("FAIL".getBytes(StandardCharsets.US_ASCII), 0, failResp, 0, 4);
+        failResp[4] = (byte) failMsg.length();
+        System.arraycopy(failMsg.getBytes(StandardCharsets.UTF_8), 0, failResp, 8, failMsg.length());
+        check(LocalAdb.parseSyncResponse(failResp).contains("permission denied"), "sync FAIL message");
+
+        // 2. Real loopback mock adbd verifying LocalAdb.pushFileOnPort with maxData=4096 multi-chunk transfer
+        byte[] payload = new byte[11500];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) ((i * 37 + 13) & 0xFF);
+        File tmpApk = File.createTempFile("cp-sync-test-", ".apk");
+        try (FileOutputStream fos = new FileOutputStream(tmpApk)) { fos.write(payload); }
+        final ByteArrayOutputStream receivedFile = new ByteArrayOutputStream();
+        final String[] gotSpec = {""};
+        final boolean[] serverOk = {false};
+        ServerSocket ss = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
+        int port = ss.getLocalPort();
+        Thread srv = new Thread(() -> {
+            try (Socket s = ss.accept()) {
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                OutputStream out = s.getOutputStream();
+                byte[] h = new byte[24];
+                ByteArrayOutputStream syncBuf = new ByteArrayOutputStream();
+                final int CNXN = 0x4e584e43, OPEN = 0x4e45504f, OKAY = 0x59414b4f, WRTE = 0x45545257, CLSE = 0x45534c43;
+                while (true) {
+                    in.readFully(h);
+                    int cmd = readLe32(h, 0), arg0 = readLe32(h, 4), len = readLe32(h, 12);
+                    byte[] data = new byte[len];
+                    if (len > 0) in.readFully(data);
+                    if (cmd == CNXN) {
+                        writeAdbPkt(out, CNXN, 0x01000000, 4096, "device::\0".getBytes(StandardCharsets.UTF_8));
+                    } else if (cmd == OPEN) {
+                        check("sync:\0".equals(new String(data, StandardCharsets.UTF_8)), "mock adbd expected sync:");
+                        writeAdbPkt(out, OKAY, 99, arg0, new byte[0]);
+                    } else if (cmd == WRTE) {
+                        syncBuf.write(data);
+                        writeAdbPkt(out, OKAY, 99, arg0, new byte[0]);
+                        // Parse completed sync packets from stream
+                        byte[] cur = syncBuf.toByteArray();
+                        int p = 0;
+                        boolean done = false;
+                        while (cur.length - p >= 8) {
+                            String id = new String(cur, p, 4, StandardCharsets.US_ASCII);
+                            int dlen = readLe32(cur, p + 4);
+                            if ("DONE".equals(id)) {
+                                done = true;
+                                p += 8;
+                                break;
+                            }
+                            if (cur.length - p < 8 + dlen) break;
+                            if ("SEND".equals(id)) {
+                                gotSpec[0] = new String(cur, p + 8, dlen, StandardCharsets.UTF_8);
+                            } else if ("DATA".equals(id)) {
+                                receivedFile.write(cur, p + 8, dlen);
+                            }
+                            p += 8 + dlen;
+                        }
+                        if (p > 0) {
+                            byte[] rem = Arrays.copyOfRange(cur, p, cur.length);
+                            syncBuf.reset();
+                            syncBuf.write(rem);
+                        }
+                        if (done) {
+                            writeAdbPkt(out, WRTE, 99, arg0, new byte[]{'O', 'K', 'A', 'Y', 0, 0, 0, 0});
+                            serverOk[0] = true;
+                        }
+                    } else if (cmd == CLSE) {
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
+            } finally {
+                try { ss.close(); } catch (Throwable ignored) {}
+            }
+        });
+        srv.start();
+        String pushErr = LocalAdb.pushFileOnPort(null, "127.0.0.1", port, tmpApk, "/data/local/tmp/cp_upd.apk", 10000);
+        srv.join(5000);
+        //noinspection ResultOfMethodCallIgnored
+        tmpApk.delete();
+        check(pushErr == null, "pushFileOnPort failed: " + pushErr);
+        check(serverOk[0], "mock adbd finished sync DONE");
+        check("/data/local/tmp/cp_upd.apk,33188".equals(gotSpec[0]), "mock adbd got spec: " + gotSpec[0]);
+        check(Arrays.equals(payload, receivedFile.toByteArray()), "pushed bytes match exactly (" + receivedFile.size() + ")");
+
+        // 3. OTA session install & detached relaunch helpers
+        check(UpdateChecker.parseInstallSessionId("Success: created install session [123456]\n") == 123456, "parseInstallSessionId");
+        check(UpdateChecker.parseInstallSessionId("Error: failed") == -1, "parseInstallSessionId invalid");
+        check(UpdateChecker.parseRemoteFileSize("  684005\n") == 684005L, "parseRemoteFileSize");
+        check(UpdateChecker.parseRemoteFileSize("No such file") == -1L, "parseRemoteFileSize invalid");
+        check(!UpdateChecker.needsDowngradeFlag(66, 67), "upgrade must NOT pass -d");
+        check(!UpdateChecker.needsDowngradeFlag(67, 67), "same version must NOT pass -d");
+        check(UpdateChecker.needsDowngradeFlag(67, 66), "downgrade MUST pass -d");
+        String detached = UpdateChecker.buildDetachedRelaunchCmd("/data/local/tmp/cp_upd.apk", "/data/local/tmp/cp_upd.log");
+        check(detached.contains("setsid") && detached.contains("</dev/null") && detached.contains("cp_upd.cancel"),
+                "detached cmd uses setsid + </dev/null + cancel guard");
+
+        // 4. Bracket-depth matching in parseAssetUrls when trailing JSON contains ']'
+        String jsonWithTrailingBracket = "{\"tag_name\":\"v6.8\",\"assets\":["
+                + "{\"name\":\"ClusterPad-v6.8-full.apk\",\"browser_download_url\":\"https://example.com/app.apk\"}"
+                + "],\"extra\":\"note [with] brackets\"}";
+        Map<String, String> parsed = UpdateChecker.parseAssetUrls(jsonWithTrailingBracket);
+        check(parsed.size() == 1 && "https://example.com/app.apk".equals(parsed.get("ClusterPad-v6.8-full.apk")),
+                "parseAssetUrls ignores trailing bracket outside assets array");
+        UpdateChecker.ReleaseInfo ri = UpdateChecker.parseReleaseJsonPure(jsonWithTrailingBracket, "6.7", "Test");
+        check(ri != null && "https://example.com/app.apk".equals(ri.apkUrl) && ri.hasUpdate,
+                "parseReleaseJsonPure ignores trailing bracket outside assets array");
+        System.out.println("[PASS] LocalAdb sync SEND loopback + OTA session helpers + bracket matching");
+    }
+
+    private static void testRollbackUdiskDetection() throws Exception {
+        // 1. Real udisk_rollback_V1.13.zip integrity + nested detection + extraction
+        File realRollback = new File("firmware/udisk_packages/udisk_rollback_V1.13.zip");
+        if (!realRollback.isFile()) realRollback = new File("../firmware/udisk_packages/udisk_rollback_V1.13.zip");
+        check(realRollback.isFile(), "real udisk_rollback_V1.13.zip present");
+        check(FirmwareRepository.isRollbackPackage(realRollback), "real rollback zip detected");
+        File tmpDir = new File(System.getProperty("java.io.tmpdir"), "cp-rb-test-" + System.nanoTime());
+        check(tmpDir.mkdirs(), "mk tmpDir");
+        try {
+            File inst = FirmwareRepository.extractInstrumentZipFromRollback(realRollback, tmpDir);
+            check(inst != null && inst.isFile() && inst.length() == 10988033L, "extracted real instrument.zip size");
+            // Validate extracted real stock zip structure & code SHA-256 against manifest
+            File manifestFile = new File("android-app/assets/firmware_manifest.properties");
+            if (!manifestFile.isFile()) manifestFile = new File("../android-app/assets/firmware_manifest.properties");
+            SafetyGuard.Manifest manifest;
+            try (FileInputStream mis = new FileInputStream(manifestFile)) {
+                manifest = SafetyGuard.Manifest.parse(mis);
+            }
+            SafetyGuard.setManifestForTest(manifest);
+            File updBin = new File(tmpDir, "update.bin");
+            check(FirmwareRepository.extractEntry(inst, "update.bin", updBin), "extract update.bin from real instrument.zip");
+            String stockErr = SafetyGuard.validateStockUpdateFile(updBin, manifest);
+            check(stockErr == null, "real rollback update.bin must validate as stock: " + stockErr);
+        } finally {
+            SafetyGuard.setManifestForTest(null);
+            deleteRecursive(tmpDir);
+        }
+
+        // 2. USB mount discovery skips emulated/self and builds <usb>/update scan dirs
+        File storageRoot = new File(System.getProperty("java.io.tmpdir"), "cp-usb-test-" + System.nanoTime());
+        File sEmu = new File(storageRoot, "emulated");
+        File sSelf = new File(storageRoot, "self");
+        File sUsb = new File(storageRoot, "1234-5678");
+        File mntUsb = new File(storageRoot, "usb_otg");
+        File mntOther = new File(storageRoot, "asec");
+        check(sEmu.mkdirs() && sSelf.mkdirs() && sUsb.mkdirs() && mntUsb.mkdirs() && mntOther.mkdirs(), "mk mock usb dirs");
+        try {
+            List<File> roots = FirmwareRepository.collectUsbRoots(
+                    new File[]{sEmu, sSelf, sUsb}, null, new File[]{mntUsb, mntOther});
+            check(roots.size() == 2 && roots.contains(sUsb) && roots.contains(mntUsb),
+                    "collectUsbRoots keeps only real USB drives: " + roots);
+            List<String> scanDirs = FirmwareRepository.buildLocalScanDirs(roots);
+            check(scanDirs.contains(sUsb.getAbsolutePath()) && scanDirs.contains(sUsb.getAbsolutePath() + "/update"),
+                    "scanDirs includes USB root and USB /update");
+            check(scanDirs.contains("/sdcard/Download/update") && scanDirs.contains("/sdcard/ClusterPad/update"),
+                    "scanDirs includes Download/update and ClusterPad/update");
+        } finally {
+            deleteRecursive(storageRoot);
+        }
+
+        // 3. parseOtadataPaths handles `ls -1d` full paths and skips bare filenames / unrelated lines
+        List<String> ota = FirmwareRepository.parseOtadataPaths(
+                "49def1b56610b7224544cd183f6e46d5\n"
+                        + "/otadata/49def1b56610b7224544cd183f6e46d5\n"
+                        + "/data/otadata/stock.zip\n"
+                        + "/otadata/bad name.zip\n"
+                        + "/otadata/49def1b56610b7224544cd183f6e46d5\n");
+        check(ota.size() == 2
+                && "/otadata/49def1b56610b7224544cd183f6e46d5".equals(ota.get(0))
+                && "/data/otadata/stock.zip".equals(ota.get(1)), "parseOtadataPaths: " + ota);
+        System.out.println("[PASS] Rollback U-disk package integrity, USB scan dirs & /otadata full-path parsing");
     }
 }

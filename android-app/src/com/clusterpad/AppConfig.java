@@ -11,8 +11,8 @@ import java.util.List;
  * legal disclaimer copy, and FAT32 USB official rollback guide.
  */
 public final class AppConfig {
-    public static final String APP_VERSION = "6.7";
-    public static final int APP_VERSION_CODE = 67;
+    public static final String APP_VERSION = "6.8";
+    public static final int APP_VERSION_CODE = 68;
     public static final String BUNDLED_FW_VERSION = "5.0";
 
     // Single source of truth: change here (or in Advanced Settings) when renaming repo / turning public.
@@ -56,7 +56,7 @@ public final class AppConfig {
             "如果仪表黑屏、卡死、刷写失败或想恢复纯原厂固件，可通过车机 USB 走官方升级流程回滚：\n\n"
             + "① 准备一个容量 ≤ 32GB 的空 U 盘，在电脑上格式化为【FAT32】文件系统（不要用 NTFS / exFAT）。\n"
             + "② 下载项目发布页的【udisk_rollback_V1.13.zip】（原厂回滚救砖包）并解压。\n"
-            + "③ 确保 U 盘根目录直接看到【update】文件夹，里面包含这 5 个文件：\n"
+            + "③ 确保 U 盘根目录直接看到【update】文件夹（不要多套一层 udisk_rollback_V1.13/update/，也不要直接放 .zip），里面包含这 5 个文件：\n"
             + "   • update/instrument.zip\n"
             + "   • update/instrument.zip.md5\n"
             + "   • update/instrument_versions.txt\n"
@@ -64,6 +64,9 @@ public final class AppConfig {
             + "   • update/update_config.txt\n"
             + "④ 车辆驻车挂 P 档、保持供电稳定，将 U 盘插入车机 USB 数据口。\n"
             + "⑤ 进入车机工程模式 / 离线升级界面触发仪表升级，等待进度完成并自动重启即可恢复原厂。\n\n"
+            + "⚠ 识别不到 U 盘回滚包常见原因：\n"
+            + "   • 未解压或解压多套了一层目录（必须是 U盘根目录/update/，且 U 盘为单分区 MBR + FAT32）。\n"
+            + "   • 当前仪表软件版本已显示 V1.13（v5.0 不改原厂版本号），普通离线升级可能跳过同版本号；可优先在本 App 点「恢复原厂」或「手动选择本地升级包」（已支持直接选 udisk_rollback_V1.13.zip 自动解压校验）。\n\n"
             + "💡 提示：v5.0 起壁纸、车模与风格均由车机端实时渲染，修改后毫秒级生效、无需再刷写仪表；仅首次使用需刷入一次 v5.0 硬解显示引擎固件。";
 
     private AppConfig() {}

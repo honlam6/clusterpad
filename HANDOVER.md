@@ -1,4 +1,4 @@
-# ClusterPad 交接文档（App v6.7 / 硬解显示引擎固件 v5.0）
+# ClusterPad 交接文档（App v6.8 / 硬解显示引擎固件 v5.0）
 
 > [!IMPORTANT]
 > **维护约定（强制）**：今后凡是有**重要变更**（包括但不限于：版本发布、功能新增/删减、Bug 根因与修复、固件偏移/协议/U 盘包规范变化、安全门禁调整、仓库地址/可见性变化、实车验证结论、未完成待办），**必须同步更新本文件**，保持“文档 = 仓库现状”，避免后续会话或贡献者踩旧信息坑。
@@ -6,15 +6,15 @@
 > 适用基准车型：**2024 款宝骏悦也 Plus 旗舰版（SGMW E260S / `HV10260P`）**
 > 组合仪表：AMT630HV100 / ARMv7 FreeRTOS + AWTK（1280×480）
 > 车机端：Android 9（实测 `spm8666p2_64_mce` / MT8666 平台，`1280×720@160dpi`，`usb1` = `192.168.2.99`，仪表 = `192.168.2.100`，`service.adb.tcp.port=5557`）
-> 最后更新：2027-01-02（**v6.7：8 套风格底部控件全部延伸至 480px 消除底部留白 + 旧布局自动迁移 `v6_layout_bottom_fill_v66`；修复 Gitee Release 大附件上传超时（上传超时 180s→900s、独立重试、已存在附件跳过避免重复）**）
+> 最后更新：2027-01-02（**v6.8：修复 OTA LocalAdb 静默覆盖安装（`sync: SEND` 直推 + 会话式 `pm install` + 自动重开）、修复车道方向全显示直行（含 14 种箭头与掉头弧线方向）、加固 113/1 `/sd` 清理重挂探针为不存在子目录 `__cp_sd_clean__/x.zip` 并轮询 112 就绪、修复 U 盘回滚包本地识别/自动解压/`/otadata` 全路径读取**）
 
 ---
 
-## 1. 当前交付状态（v6.7 App / v5.0 硬解显示引擎固件）
+## 1. 当前交付状态（v6.8 App / v5.0 硬解显示引擎固件）
 
 | 事项 | 状态 |
 |---|---|
-| 分支与版本 | **v6.7**（`versionCode=67`，`versionName="6.7"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
+| 分支与版本 | **v6.8**（`versionCode=68`，`versionName="6.8"`，内置 `BUNDLED_FW_VERSION="5.0"`，未改固件） |
 | 核心架构 | **Android 宿主端 `1280×480` Canvas 全帧渲染 + 仪表 AMT630HV100 硬件 MFC JPEG 解码直推 LCD Layer 0（关闭原厂 Layer 1）**；零盲调 AWTK 像素坐标、零 ROMA/AWTK 资源改动，仅 2 个最小化 ARM Hook |
 | 仪表固件内核 | 纯 C ARMv7 引擎（`firmware/cp_v5_firmware.c` + `firmware/cp_v5_trampoline.s` + `firmware/cp_v5.ld`），经 `analysis/app.asm` 逐一核验 E260S 35 个函数 + 2 个 Hook + 9 个全局地址；默认 `display_allowed=1` 首帧直进 v5，方向盘翻页切换 ClusterPad 信息副卡，3 秒看门狗/App/手机控台/FOTA 自动还原原厂 |
 | 协议与全量信号 | 自研 CPV5 二进制协议：TCP `10004` 控制与 `204 B` 原始车况遥测（`pkt10[112]` + `pkt11[56]` + 心跳），TCP `10006` 零拷贝自适应 20fps `1280×480` JPEG 视频流；完整解码 40+ 故障/状态指示灯、13 路车门/灯具状态、四轮胎压温度、档位/驾驶模式、`+102.0 kW` 功率偏移与时钟（详见 `docs/e260s_signal_map.md`） |
@@ -34,6 +34,37 @@
 ---
 
 ## 2. 版本重点改动与根因记录
+
+### 2.0p v6.8 OTA LocalAdb 静默覆盖安装、车道方向全变直行、`/sd` 满盘清理探针与 U 盘回滚识别修复（2027-01-02）
+- **问题 ①：OTA 走 LocalAdb 不会自动覆盖安装**
+  - **根因**：
+    1. `UpdateChecker.installViaLocalAdb()` 用 `ImagePipeline.atomicCopy()` 把 APK 复制到 `/sdcard/Download/ClusterPad_update.apk`（整包读入 Java 堆），而 `MainActivity.ensureStoragePermission()` 只申请了 `READ_EXTERNAL_STORAGE` 未申请 `WRITE_EXTERNAL_STORAGE`，未手动授权时直接 `EACCES` 失败；
+    2. 后台命令 `nohup sh -c 'sleep 1; cp ... && pm install -r -d ...' >/data/local/tmp/cp_upd.log 2>&1 & echo LAUNCHED` 缺少 `</dev/null` 与 `setsid`，Android 9 `adbd` 关闭 PTY 后子进程易被杀或阻塞超时；且在 `cp` 和 `pm install` 执行前就返回 `null`（假成功），静默失败也不回退系统安装器、不展示真实 `adbErr`；
+    3. 无条件传 `-d`（降级标志）；`LocalAdb.shell()` 超时固定 15s（不足以完成安装/dexopt），且未读取 `CNXN` 的 `maxData`、无 `sync: SEND` 直推；
+    4. `BootAndWakeReceiver` 在 `ACTION_MY_PACKAGE_REPLACED` 后未重新拉起 `MainActivity`。
+  - **修复**：
+    1. `LocalAdb.java`：解析 `CMD_CNXN` `maxData`（`4096..262144`）、新增 `shell(ctx, cmd, timeoutMs)`、新增标准 `sync: SEND` 流式直推 `pushFile()`（十进制模式 `0100644=33188`，无需 `/sdcard` 与存储权限）。
+    2. `UpdateChecker.java`：改为优先 `LocalAdb.pushFile()` 直推 `/data/local/tmp/cp_upd.apk`（回退 `getExternalFilesDir("updates")` / `/sdcard/Download` 流式复制 + 同步 `cp`）并校验 `wc -c` 字节数；仅降级时附 `-d`；优先使用同步 `pm install-create` / `install-write` / `install-commit`（60s 超时，失败精准返回 `Failure [...]` 并清理会话/临时包，兼容回退 `pm install`）；`setsid` + `</dev/null` + `trap '' HUP` 独立重启脚本（带 `cp_upd.cancel` 保护）；`parseAssetUrls`/`parseReleaseJsonPure` 改用 `findMatchingBracket` 括号深度匹配。
+    3. `BootAndWakeReceiver.java`：监听 `ACTION_MY_PACKAGE_REPLACED` 并消费同步 `commit()` 的 `pending_ota_relaunch` 自动重开 `MainActivity`。
+    4. `MainActivity.java`：`ensureStoragePermission()` 补齐 `WRITE_EXTERNAL_STORAGE`；回退系统安装器时展示真实 `adbErr`。
+- **问题 ②：地图车道方向全部显示为直行**
+  - **双根因**：
+    1. `NavController.defaultLaneType(icon)` 与 `CommonWidgetDrawers.laneTypeForIcon(icon)` 仅映射了 `21..25`，对所有标准高德车道图标 `0..20`（直行/左转/右转/掉头/组合）全部返回 `0` → `default: return 1`（直行）；
+    2. `handlePsmapLane` / `applyAmapLanes` 将 `frontLaneType` / `trafficLaneType`（高德车道属性字段，常见值 `1`=普通车道）误当作箭头方向枚举，直接覆盖成 `1`（直行）。同时 `drawLeftUTurnShape` 原弧度 `0°,180°` 画成了倒置半圆。
+  - **修复**：
+    1. `CommonWidgetDrawers.laneTypeForIcon(icon)` 设为 `public` 单源真值，完整覆盖 `0..25`（`255` 返回 `0`）并绘制 14 种矢量车道箭头（直/左/右/直左/直右/左掉头/左右/直左右/右掉头/直左掉头/直右掉头/左+左掉头/右+右掉头/直左+左掉头）；掉头弧线修正为 `start=180°, sweep=180°`（顶部拱弧）。
+    2. `NavController.defaultLaneType(icon)` 直接委托 `CommonWidgetDrawers.laneTypeForIcon(icon)`；`handlePsmapLane` 与 `applyAmapLanes` 始终由图标计算方向（不再被车道属性字段覆盖），`handlePsmapLane` 保留 `0..25` 归一化空间（仅对 `>25` 的原始高德码调 `normalizeLaneIcon`）。
+- **问题 ③：仪表 `/sd` 满盘清理探针加固（`7121` / `7111`）**
+  - **反汇编核验（`analysis/app.asm` `0x2008e4dc..0x2008e684`）**：`cmd=113/1` 直接拼接 `"/sd/" + name + ".md5"` 调 `ff_fopen(..., "wb")`；原探针 `__cp_sd_clean__?.zip` 依赖 FreeRTOS+FAT 对 `?` 的拒绝，未必触发 `FF_Open` 失败。现改为不存在子目录 **`__cp_sd_clean__/x.zip`**（`ff_fopen` 必报 `FF_Open: Path not found` 返回 `7111`，连发 4 次稳定触发 `FF_SDDiskFormatRemount("/sd")` 格式化清空历史残留），等待时间增至 `5s` 并轮询 `cmd=112`（最多 4×2s）确认重挂完成后再恢复握手上传。
+- **问题 ④：下载回滚包 `udisk_rollback_V1.13.zip` 走 U 盘无法识别**
+  - **包本体核验**：仓库与已发布 `v6.7` Release 中的 `udisk_rollback_V1.13.zip` 字节一致（SHA-256 `7de422df94d02728d640427a0496d9e2111ae07232ad70e59673d50e5b723588`，`zip testzip` 无错），内含 `update/{instrument.zip, instrument.zip.md5, instrument_versions.txt, md5.txt, update_config.txt}`，两处 MD5 均为 `029F54FE047354931AB0D77C52033117`，`update.bin` 代码段哈希与 `firmware_manifest.properties` 原厂基准完全匹配（未改动任何固件二进制）。
+  - **App 端根因与修复**：
+    1. `TabFlashController.handleLocalPackage()` 自动识别并解压 U 盘嵌套包 `update/instrument.zip` 到 `files/local_picked_instrument.zip` 后再执行 `SafetyGuard.inspect`。
+    2. `FirmwareRepository.tryProvisionStockBackupFromLocal()` 原 `ls -1 /otadata /data/otadata` 输出裸文件名却校验 `startsWith("/otadata/")`（全部跳过）；现改为 `ls -1d /otadata/* /data/otadata/*`。同时新增动态扫描挂载 U 盘（`/storage/<VOL>`、`/mnt/media_rw/*`、`/mnt/usb*`）及各自 `/update` 子目录、`Download/update`、`ClusterPad/update`，并按 `instrument.zip > rollback > md5 > update.bin` 优先排序。
+    3. `FirmwareRepository.tryProvisionStockBackupFromFile()` 改用文件头魔数（`PK` / `UPDF`）替代扩展名 `.bin` 判断。
+    4. `MainActivity.showFilePicker()` 增加 `📥 下载目录` 与动态 `💾 U 盘` 快捷入口；`AppConfig.USB_ROLLBACK_GUIDE` 与 `README.md` 补充防双层解压（必须是 `U盘/update/`）与同版本号 `SW:V1.13` 跳过提示。
+    5. 注意：默认 `sync-gitee` 不上传 11MB 固件包到 Gitee，云端回滚包由 Cloudflare Worker（`https://cluster.honlam.top/update/download/udisk_rollback_V1.13.zip`）与 GitHub Release 提供。
+- **测试/构建**：`TestSecurityAndProtocol` 新增真实回环 mock `adbd` `sync: SEND`（`maxData=4096` 多分片校验）、OTA 会话/括号匹配测试、全量车道方向（含 `frontLaneType`/`trafficLaneType=1` 回归 & `0..25` 单源一致）、`__cp_sd_clean__/x.zip` `/sd` 清理探针校验、真实 `udisk_rollback_V1.13.zip` 解压+原厂代码哈希校验、USB 挂载目录发现与 `/otadata` 全路径解析测试；`bash android-app/tests/run_tests.sh` 全部通过，`build_apk.sh` 构建 **v6.8 / code 68**。**待实车验证**：车机 OTA LocalAdb 静默覆盖安装并自动重启、v6.8 `/sd` 满盘自动格式化重挂刷写、实车高德/psmap 多方向车道箭头显示。
 
 ### 2.0o v6.7 8 套风格底部铺满 480px、旧布局自动迁移与 Gitee 大附件上传修复（2027-01-02）
 - **仪表盘底部未铺满（硬编码底部留白）**：8 套风格默认布局底部控件原先全部结束于 y=456~464，导致 480px 屏幕底部残留 16~24px 空带。现将每列最下方控件高度延伸至 y=480：Horizon Pro（BATTERY_RANGE 144 / CAR_STAGE 252 / TRIP_TPMS_CARD 210）、Taycan Chrono（102×3）、Aurora Wing（118 / 232 / 182）、Vinyl Stage（NAV_CARD 122 / TRIP_TPMS_CARD 120）、Cyber Track（BATTERY_RANGE 174 / CAR_STAGE 150 / MEDIA_LYRIC 96）、Minimalist Zen（218 / 240 / 240）、Aero HUD（BATTERY_RANGE 242 / NAV_CARD 136 / MEDIA_LYRIC 210）、Retro Pixel（BATTERY_RANGE 126 / CAR_STAGE 266 / TRIP_TPMS_CARD 212）；零重叠/越界校验通过并重生成 `docs/previews/v6/` 19 张预览图。

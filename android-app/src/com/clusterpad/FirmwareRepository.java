@@ -239,6 +239,105 @@ public final class FirmwareRepository {
         return true;
     }
 
+    /** Pure helper: filter mount roots under /storage, /mnt/media_rw, /mnt/usb* (skip emulated/self). */
+    public static List<File> collectUsbRoots(File[] storageChildren, File[] mediaRwChildren, File[] mntChildren) {
+        List<File> out = new ArrayList<>();
+        if (storageChildren != null) {
+            for (File d : storageChildren) {
+                if (d == null || !d.isDirectory() || !d.canRead()) continue;
+                String nm = d.getName();
+                if ("emulated".equals(nm) || "self".equals(nm)) continue;
+                out.add(d);
+            }
+        }
+        if (mediaRwChildren != null) {
+            for (File d : mediaRwChildren) {
+                if (d == null || !d.isDirectory() || !d.canRead()) continue;
+                out.add(d);
+            }
+        }
+        if (mntChildren != null) {
+            for (File d : mntChildren) {
+                if (d == null || !d.isDirectory() || !d.canRead()) continue;
+                String low = d.getName().toLowerCase(Locale.ROOT);
+                if (low.startsWith("usb") || low.startsWith("udisk")) out.add(d);
+            }
+        }
+        return out;
+    }
+
+    /** Enumerate currently readable mounted USB flash drives on Android 9 head units. */
+    public static List<File> listMountedUsbRoots() {
+        return collectUsbRoots(
+                safeListFiles(new File("/storage")),
+                safeListFiles(new File("/mnt/media_rw")),
+                safeListFiles(new File("/mnt")));
+    }
+
+    private static File[] safeListFiles(File dir) {
+        try { return dir != null && dir.isDirectory() ? dir.listFiles() : null; }
+        catch (Throwable ignored) { return null; }
+    }
+
+    /** Pure helper: build prioritized local scan directories including mounted USB roots + update/ subdirs. */
+    public static List<String> buildLocalScanDirs(List<File> usbRoots) {
+        List<String> dirs = new ArrayList<>();
+        String[] base = {
+                "/otadata", "/data/otadata", "/cache", "/cache/recovery",
+                "/data/ota_package", "/data/fota", "/data/update",
+                "/sdcard/update", "/sdcard/Download", "/sdcard/Download/update",
+                "/sdcard/OTA", "/sdcard/ota", "/sdcard/ClusterPad", "/sdcard/ClusterPad/update",
+                "/storage/emulated/0/update", "/storage/emulated/0/Download",
+                "/storage/emulated/0/Download/update", "/storage/emulated/0/ClusterPad",
+                "/storage/emulated/0/ClusterPad/update"
+        };
+        for (String b : base) dirs.add(b);
+        if (usbRoots != null) {
+            for (File root : usbRoots) {
+                if (root == null) continue;
+                String p = root.getAbsolutePath();
+                if (!dirs.contains(p)) dirs.add(p);
+                String up = p + "/update";
+                if (!dirs.contains(up)) dirs.add(up);
+            }
+        }
+        return dirs;
+    }
+
+    /** Pure helper: parse full paths from `ls -1d` output, prepending fallbackDir only if needed. */
+    public static List<String> parseOtadataPaths(String lsOutput) {
+        List<String> out = new ArrayList<>();
+        if (lsOutput == null) return out;
+        for (String line : lsOutput.split("\\r?\\n")) {
+            String path = line.trim();
+            if (path.isEmpty() || path.contains(" ")) continue;
+            if (!path.startsWith("/otadata/") && !path.startsWith("/data/otadata/")) continue;
+            if (!out.contains(path)) out.add(path);
+        }
+        return out;
+    }
+
+    /** Pure helper: prioritize instrument.zip / rollback / md5-named files ahead of arbitrary zips. */
+    private static int candidatePriority(String lowName) {
+        if (lowName.equals("instrument.zip")) return 0;
+        if (lowName.contains("rollback")) return 1;
+        if (lowName.matches("[0-9a-f]{32}")) return 2;
+        if (lowName.equals("update.bin")) return 3;
+        return 4;
+    }
+
+    private static String sniffMagic(File f) {
+        byte[] m = new byte[4];
+        try (FileInputStream in = new FileInputStream(f)) {
+            if (in.read(m) < 4) return "";
+        } catch (Throwable t) {
+            return "";
+        }
+        if (m[0] == 'P' && m[1] == 'K') return "ZIP";
+        if (m[0] == 'U' && m[1] == 'P' && m[2] == 'D' && m[3] == 'F') return "UPDF";
+        return "";
+    }
+
     public static boolean tryProvisionStockBackupFromLocal(Context ctx, Progress cb) {
         if (ctx == null) return false;
         // 1. Previously cached rollback package
@@ -246,47 +345,44 @@ public final class FirmwareRepository {
         if (cached.isFile() && tryProvisionStockBackupFromFile(ctx, cached, BackupManager.ORIGIN_CLOUD_DOWNLOAD)) {
             return true;
         }
-        // 2. Directly readable OTA / download directories (prefer /otadata)
-        String[] dirs = {
-                "/otadata", "/data/otadata", "/cache", "/cache/recovery",
-                "/data/ota_package", "/data/fota", "/data/update",
-                "/sdcard/update", "/sdcard/Download", "/sdcard/OTA", "/sdcard/ota", "/sdcard/ClusterPad",
-                "/storage/emulated/0/update", "/storage/emulated/0/Download"
-        };
+        // 2. Directly readable OTA / download / USB directories (prefer /otadata and update/)
+        List<String> dirs = buildLocalScanDirs(listMountedUsbRoots());
         for (String dir : dirs) {
-            File[] list = null;
-            try { list = new File(dir).listFiles(); } catch (Throwable ignored) {}
+            File[] list = safeListFiles(new File(dir));
             if (list == null) continue;
-            int tried = 0;
+            List<File> cands = new ArrayList<>();
             for (File f : list) {
-                if (f == null || !f.isFile() || tried >= 24) continue;
+                if (f == null || !f.isFile()) continue;
                 String low = f.getName().toLowerCase(Locale.ROOT);
                 boolean cand = low.endsWith(".zip") || low.endsWith(".bin") || low.matches("[0-9a-f]{32}");
                 if (!cand) continue;
                 long len = f.length();
                 if (len < 1024 || len > MAX_ASSET_BYTES) continue;
+                cands.add(f);
+            }
+            java.util.Collections.sort(cands, (a, b) -> Integer.compare(
+                    candidatePriority(a.getName().toLowerCase(Locale.ROOT)),
+                    candidatePriority(b.getName().toLowerCase(Locale.ROOT))));
+            int tried = 0;
+            for (File f : cands) {
+                if (tried >= 32) break;
                 tried++;
                 if (tryProvisionStockBackupFromFile(ctx, f, BackupManager.ORIGIN_LOCAL_OTADATA)) return true;
             }
         }
-        // 3. LocalAdb fallback for root-only /otadata directories
+        // 3. LocalAdb fallback for root-only /otadata directories (`ls -1d` prints full paths!)
         try {
-            String out = LocalAdb.shell(ctx, "ls -1 /otadata /data/otadata 2>/dev/null | head -n 8");
-            if (out != null) {
-                for (String line : out.split("\\r?\\n")) {
-                    String path = line.trim();
-                    if (path.isEmpty() || path.contains(" ")) continue;
-                    if (!path.startsWith("/otadata/") && !path.startsWith("/data/otadata/")) continue;
-                    byte[] data = LocalAdb.shellBinary(ctx, "cat '" + path + "'", 40 * 1024 * 1024);
-                    if (data == null || data.length < 1024) continue;
-                    File tmp = new File(ctx.getCacheDir(), "ota_stock_" + System.nanoTime() + ".bin");
-                    try {
-                        try (FileOutputStream fos = new FileOutputStream(tmp)) { fos.write(data); }
-                        if (tryProvisionStockBackupFromFile(ctx, tmp, BackupManager.ORIGIN_LOCAL_OTADATA)) return true;
-                    } finally {
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                    }
+            String out = LocalAdb.shell(ctx, "ls -1d /otadata/* /data/otadata/* 2>/dev/null | head -n 12");
+            for (String path : parseOtadataPaths(out)) {
+                byte[] data = LocalAdb.shellBinary(ctx, "cat '" + path + "'", 40 * 1024 * 1024);
+                if (data == null || data.length < 1024) continue;
+                File tmp = new File(ctx.getCacheDir(), "ota_stock_" + System.nanoTime() + ".tmp");
+                try {
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) { fos.write(data); }
+                    if (tryProvisionStockBackupFromFile(ctx, tmp, BackupManager.ORIGIN_LOCAL_OTADATA)) return true;
+                } finally {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
                 }
             }
         } catch (Throwable ignored) {}
@@ -296,13 +392,14 @@ public final class FirmwareRepository {
     public static boolean tryProvisionStockBackupFromFile(Context ctx, File f, String origin) {
         if (ctx == null || f == null || !f.isFile() || f.length() < 1024) return false;
         try {
-            String name = f.getName().toLowerCase(Locale.ROOT);
-            if (name.endsWith(".bin")) {
+            String magic = sniffMagic(f);
+            if ("UPDF".equals(magic)) {
                 if (SafetyGuard.validateStockUpdateFile(ctx, f) != null) return false;
                 BackupManager.saveBackupFromUpdateBin(ctx, f, origin);
                 AppLog.log(ctx, "FW", "已复用本地原厂 update.bin 建立回滚备份 (" + f.getAbsolutePath() + ")");
                 return true;
             }
+            if (!"ZIP".equals(magic)) return false;
             if (!isRollbackPackage(f)) {
                 if (SafetyGuard.validateStockZip(ctx, f) != null) return false;
                 try (InputStream in = new FileInputStream(f)) {

@@ -36,6 +36,9 @@ public final class LocalAdb {
     private static final int AUTH_SIGNATURE = 2;
     private static final int AUTH_RSAPUBLICKEY = 3;
     private static final int[] DEFAULT_PORTS = {5555, 5557, 5556, 5558};
+    private static final int DEFAULT_SHELL_TIMEOUT_MS = 15000;
+    private static final int DEFAULT_MAX_DATA = 4096;
+    private static final int MAX_SUPPORTED_DATA = 262144;
     // ASN.1 DigestInfo prefix for SHA-1 (RFC 3447): adbd signs the raw 20-byte token as a SHA-1 digest.
     private static final byte[] SHA1_DIGEST_INFO = new byte[]{
             0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
@@ -66,13 +69,44 @@ public final class LocalAdb {
     }
 
     public static String shell(Context ctx, String command) {
-        byte[] out = execShell(ctx, command, 4 * 1024 * 1024, true);
+        return shell(ctx, command, DEFAULT_SHELL_TIMEOUT_MS);
+    }
+
+    /** Shell execution with an explicit socket read timeout (e.g. 60s for `pm install`). */
+    public static String shell(Context ctx, String command, int timeoutMs) {
+        byte[] out = execShell(ctx, command, 4 * 1024 * 1024, Math.max(1000, timeoutMs), true);
         return out == null ? null : new String(out, StandardCharsets.UTF_8);
     }
 
     /** Binary-safe shell execution (raw `screencap` frames); returns null on failure. */
     public static byte[] shellBinary(Context ctx, String command, int maxBytes) {
-        return execShell(ctx, command, maxBytes, false);
+        return execShell(ctx, command, maxBytes, DEFAULT_SHELL_TIMEOUT_MS, false);
+    }
+
+    /**
+     * Stream a local file directly to adbd via the standard `sync:` SEND protocol
+     * (no /sdcard staging or WRITE_EXTERNAL_STORAGE permission required).
+     */
+    public static boolean pushFile(Context ctx, File local, String remotePath) {
+        if (ctx == null || local == null || !local.isFile() || remotePath == null || remotePath.isEmpty()) {
+            lastDetail = "invalid pushFile args";
+            return false;
+        }
+        StringBuilder errs = new StringBuilder();
+        for (int port : candidatePorts()) {
+            try {
+                String err = pushFileOnPort(ctx.getApplicationContext(), "127.0.0.1", port, local, remotePath, 60000);
+                if (err == null) {
+                    lastDetail = "127.0.0.1:" + port + " PUSH_OK";
+                    return true;
+                }
+                errs.append(port).append(":").append(err).append(" ");
+            } catch (Throwable t) {
+                errs.append(port).append(":").append(t.getClass().getSimpleName()).append(" ");
+            }
+        }
+        lastDetail = errs.toString().trim();
+        return false;
     }
 
     /**
@@ -94,12 +128,12 @@ public final class LocalAdb {
         return -1;
     }
 
-    private static byte[] execShell(Context ctx, String command, int maxBytes, boolean text) {
+    private static byte[] execShell(Context ctx, String command, int maxBytes, int timeoutMs, boolean text) {
         if (ctx == null || command == null || command.isEmpty()) return null;
         StringBuilder errs = new StringBuilder();
         for (int port : candidatePorts()) {
             try {
-                byte[] out = shellOnPort(ctx.getApplicationContext(), port, command, maxBytes);
+                byte[] out = shellOnPort(ctx.getApplicationContext(), port, command, maxBytes, timeoutMs);
                 if (out != null && out.length > 0) {
                     lastDetail = "127.0.0.1:" + port + " OK";
                     return out;
@@ -224,15 +258,16 @@ public final class LocalAdb {
         }
     }
 
-    private static boolean authenticate(Context ctx, Socket socket, OutputStream out, DataInputStream in) throws Exception {
-        send(out, CMD_CNXN, 0x01000000, 262144, "host::\0".getBytes(StandardCharsets.UTF_8));
+    /** Authenticate with adbd and return negotiated maxData (>0) or -1 on failure. */
+    private static int authenticateMaxData(Context ctx, Socket socket, OutputStream out, DataInputStream in) throws Exception {
+        send(out, CMD_CNXN, 0x01000000, MAX_SUPPORTED_DATA, "host::\0".getBytes(StandardCharsets.UTF_8));
         boolean signed = false;
         Pair<RSAPrivateKey, RSAPublicKey> keys = null;
         while (true) {
             Packet p = read(in);
-            if (p == null) return false;
+            if (p == null) return -1;
             if (p.cmd == CMD_AUTH) {
-                if (p.arg0 != 1) return false;
+                if (p.arg0 != 1) return -1;
                 if (keys == null) keys = loadOrCreateKeys(ctx);
                 if (!signed) {
                     send(out, CMD_AUTH, AUTH_SIGNATURE, 0, signAdbToken(keys.first, p.data));
@@ -243,11 +278,143 @@ public final class LocalAdb {
                     socket.setSoTimeout(15000);
                 }
             } else if (p.cmd == CMD_CNXN) {
-                return true;
+                int md = p.arg1 > 0 ? p.arg1 : DEFAULT_MAX_DATA;
+                return Math.max(DEFAULT_MAX_DATA, Math.min(MAX_SUPPORTED_DATA, md));
             } else {
-                return false;
+                return -1;
             }
         }
+    }
+
+    private static boolean authenticate(Context ctx, Socket socket, OutputStream out, DataInputStream in) throws Exception {
+        return authenticateMaxData(ctx, socket, out, in) > 0;
+    }
+
+    /** Pure helper: build ADB sync SEND request (`"SEND" + LE32(len) + "<path>,<decimal-mode>"`). */
+    public static byte[] buildSyncSendPacket(String remotePath, int unixMode) {
+        byte[] spec = (remotePath + "," + unixMode).getBytes(StandardCharsets.UTF_8);
+        byte[] out = new byte[8 + spec.length];
+        out[0] = 'S'; out[1] = 'E'; out[2] = 'N'; out[3] = 'D';
+        put32(out, 4, spec.length);
+        System.arraycopy(spec, 0, out, 8, spec.length);
+        return out;
+    }
+
+    /** Pure helper: build ADB sync DONE packet (`"DONE" + LE32(mtimeSec)`). */
+    public static byte[] buildSyncDonePacket(int mtimeSec) {
+        byte[] out = new byte[8];
+        out[0] = 'D'; out[1] = 'O'; out[2] = 'N'; out[3] = 'E';
+        put32(out, 4, mtimeSec);
+        return out;
+    }
+
+    /** Pure helper: parse final sync response; returns null on OKAY, else error description. */
+    public static String parseSyncResponse(byte[] resp) {
+        if (resp == null || resp.length < 8) return "sync response too short";
+        String id = new String(resp, 0, 4, StandardCharsets.US_ASCII);
+        int len = get32(resp, 4);
+        if ("OKAY".equals(id)) return null;
+        if ("FAIL".equals(id)) {
+            int avail = Math.max(0, Math.min(len, resp.length - 8));
+            return "FAIL: " + new String(resp, 8, avail, StandardCharsets.UTF_8);
+        }
+        return "unexpected sync response: " + id;
+    }
+
+    private static int waitOkay(DataInputStream in, int localId) throws IOException {
+        while (true) {
+            Packet p = read(in);
+            if (p == null) return -1;
+            if (p.arg1 != localId && p.arg1 != 0) continue;
+            if (p.cmd == CMD_OKAY) return p.arg0;
+            if (p.cmd == CMD_CLSE) return -1;
+        }
+    }
+
+    /** Stream a local file to `host:port` using ADB `sync:` SEND. Returns null on success. */
+    static String pushFileOnPort(Context ctx, String host, int port, File local, String remotePath, int timeoutMs) throws Exception {
+        Socket socket = new Socket();
+        try {
+            socket.setTcpNoDelay(true);
+            socket.connect(new InetSocketAddress(host, port), 1500);
+            socket.setSoTimeout(6000);
+            OutputStream out = socket.getOutputStream();
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            int maxData = authenticateMaxData(ctx, socket, out, in);
+            if (maxData <= 0) return "auth_fail";
+            socket.setSoTimeout(Math.max(5000, timeoutMs));
+            int localId = 1;
+            send(out, CMD_OPEN, localId, 0, "sync:\0".getBytes(StandardCharsets.UTF_8));
+            int remoteId = waitOkay(in, localId);
+            if (remoteId <= 0) return "sync_open_fail";
+
+            // Regular file 0644 (0100644 = 33188 in decimal, as expected by adbd file_sync_service).
+            byte[] sendReq = buildSyncSendPacket(remotePath, 0100644);
+            if (!sendSyncBytes(out, in, localId, remoteId, sendReq, sendReq.length, maxData)) {
+                return "sync_send_header_fail";
+            }
+
+            int chunkLimit = Math.max(1024, Math.min(32768, maxData - 8));
+            byte[] frame = new byte[8 + chunkLimit];
+            frame[0] = 'D'; frame[1] = 'A'; frame[2] = 'T'; frame[3] = 'A';
+            try (FileInputStream fis = new FileInputStream(local)) {
+                int n;
+                while ((n = fis.read(frame, 8, chunkLimit)) > 0) {
+                    put32(frame, 4, n);
+                    if (!sendSyncBytes(out, in, localId, remoteId, frame, 8 + n, maxData)) {
+                        return "sync_data_fail";
+                    }
+                }
+            }
+
+            int mtimeSec = (int) (Math.max(0L, local.lastModified()) / 1000L);
+            byte[] done = buildSyncDonePacket(mtimeSec);
+            if (!sendSyncBytes(out, in, localId, remoteId, done, done.length, maxData)) {
+                return "sync_done_fail";
+            }
+
+            ByteArrayOutputStream resp = new ByteArrayOutputStream(64);
+            while (true) {
+                Packet p = read(in);
+                if (p == null) break;
+                if (p.arg1 != localId && p.arg1 != 0) continue;
+                if (p.cmd == CMD_WRTE) {
+                    resp.write(p.data);
+                    try { send(out, CMD_OKAY, localId, p.arg0, new byte[0]); } catch (Throwable ignored) {}
+                    byte[] cur = resp.toByteArray();
+                    if (cur.length >= 8) {
+                        int need = 8 + ("FAIL".equals(new String(cur, 0, 4, StandardCharsets.US_ASCII))
+                                ? Math.max(0, get32(cur, 4)) : 0);
+                        if (cur.length >= need) break;
+                    }
+                } else if (p.cmd == CMD_CLSE) {
+                    break;
+                }
+            }
+            try { send(out, CMD_CLSE, localId, remoteId, new byte[0]); } catch (Throwable ignored) {}
+            return parseSyncResponse(resp.toByteArray());
+        } finally {
+            try { socket.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean sendSyncBytes(OutputStream out, DataInputStream in, int localId, int remoteId,
+                                         byte[] buf, int totalLen, int maxData) throws IOException {
+        int off = 0;
+        while (off < totalLen) {
+            int n = Math.min(maxData, totalLen - off);
+            byte[] slice;
+            if (off == 0 && n == buf.length) {
+                slice = buf;
+            } else {
+                slice = new byte[n];
+                System.arraycopy(buf, off, slice, 0, n);
+            }
+            send(out, CMD_WRTE, localId, remoteId, slice);
+            if (waitOkay(in, localId) < 0) return false;
+            off += n;
+        }
+        return true;
     }
 
     private static int shellOnPortInto(Context ctx, int port, String command, byte[] dst) throws Exception {
@@ -266,6 +433,7 @@ public final class LocalAdb {
             while (true) {
                 Packet p = read(in);
                 if (p == null) return pos > 0 ? pos : -1;
+                if (p.arg1 != 1 && p.arg1 != 0) continue;
                 if (p.cmd == CMD_CLSE) {
                     try { send(out, CMD_CLSE, 1, remoteId, new byte[0]); } catch (Throwable ignored) {}
                     return pos > 0 ? pos : -1;
@@ -283,7 +451,7 @@ public final class LocalAdb {
         }
     }
 
-    private static byte[] shellOnPort(Context ctx, int port, String command, int maxBytes) throws Exception {
+    private static byte[] shellOnPort(Context ctx, int port, String command, int maxBytes, int timeoutMs) throws Exception {
         Socket socket = new Socket();
         try {
             socket.setTcpNoDelay(true);
@@ -292,13 +460,14 @@ public final class LocalAdb {
             OutputStream out = socket.getOutputStream();
             DataInputStream in = new DataInputStream(socket.getInputStream());
             if (!authenticate(ctx, socket, out, in)) return null;
-            socket.setSoTimeout(15000);
+            socket.setSoTimeout(Math.max(1000, timeoutMs));
             send(out, CMD_OPEN, 1, 0, ("shell:" + command + "\0").getBytes(StandardCharsets.UTF_8));
             ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(maxBytes, 65536));
             int remoteId = 0;
             while (true) {
                 Packet p = read(in);
                 if (p == null) return bos.size() > 0 ? bos.toByteArray() : null;
+                if (p.arg1 != 1 && p.arg1 != 0) continue;
                 if (p.cmd == CMD_CLSE) {
                     try { send(out, CMD_CLSE, 1, remoteId, new byte[0]); } catch (Throwable ignored) {}
                     return bos.size() > 0 ? bos.toByteArray() : null;

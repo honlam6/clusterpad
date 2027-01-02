@@ -298,6 +298,13 @@ public final class TabFlashController {
                         FirmwarePacker.writeUpdateZip(src, mc, tmp);
                     }
                     zip = tmp;
+                } else if (FirmwareRepository.isRollbackPackage(src)) {
+                    File extracted = FirmwareRepository.extractInstrumentZipFromRollback(src, host.getFilesDir());
+                    if (extracted == null) throw new Exception("无法从 U 盘包中解压 update/instrument.zip");
+                    File stable = new File(host.getFilesDir(), "local_picked_instrument.zip");
+                    AtomicFiles.moveReplace(extracted, stable);
+                    zip = stable;
+                    AppLog.log(host, "FW", "已自动识别并解压 U 盘包内 instrument.zip: " + src.getName());
                 }
                 SafetyGuard.Report rep = SafetyGuard.inspect(host, zip, "auto", confirmed, false);
                 final File fzip = zip;

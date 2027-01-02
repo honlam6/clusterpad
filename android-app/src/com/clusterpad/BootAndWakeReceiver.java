@@ -34,6 +34,19 @@ public class BootAndWakeReceiver extends BroadcastReceiver {
         try {
             UsageStats.reportAsync(app);
         } catch (Throwable ignored) {}
+        if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(act)
+                && UpdateChecker.consumePendingOtaRelaunch(app)) {
+            try {
+                Intent launch = new Intent(app, MainActivity.class);
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                app.startActivity(launch);
+                AppLog.log(app, "UPDATE", "覆盖安装完成，已自动重新打开 MainActivity");
+            } catch (Throwable t) {
+                AppLog.log(app, "UPDATE", "自动拉起 MainActivity 失败: " + t.getMessage());
+            }
+        }
         AppLog.log(app, "BRIDGE", "开机/更新广播触发：" + act + " · 已拉起服务并请求刷新首帧");
     }
 }

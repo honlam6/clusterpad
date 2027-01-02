@@ -595,74 +595,156 @@ public final class CommonWidgetDrawers {
             int icon = st.laneIcons[i];
             if (icon == 255) continue;
             boolean advised = i == st.laneRecommended;
-            int type = (st.laneTypes != null && i < st.laneTypes.length) ? st.laneTypes[i] : 0;
-            if (type <= 0 || type > 6) type = laneTypeForIcon(icon);
+            // Derive arrow direction strictly from the normalized lane icon (0..25) rather than
+            // Amap's lane attribute field (which is often 1 = normal lane and used to force straight).
+            int type = laneTypeForIcon(icon);
+            if (type <= 0) continue;
             float cx = startX + i * boxW + boxW * 0.5f;
             if (advised) {
                 c.drawRoundRect(cx - boxW * 0.5f + 2f, top - 2f, cx + boxW * 0.5f - 2f, top + h - 2f,
                         7f, 7f, f(ClusterPalette.withAlpha(pal.accent, pal.isNight ? 0.22f : 0.14f)));
             }
             int col = advised ? pal.accent : (pal.isNight ? 0x99CBD5E1 : 0xAA475569);
-            drawLaneArrow(c, cx, top + h * 0.5f, Math.min(boxW - 8f, h - 8f), type, col, advised);
+            drawLaneArrow(c, cx, top + h * 0.5f, Math.min(boxW - 6f, h - 6f), type, col, advised);
         }
     }
 
-    private static int laneTypeForIcon(int icon) {
+    /**
+     * Single source of truth mapping normalized Amap/psmap lane icons (0..25) to arrow shapes:
+     * 1 straight, 2 left, 3 right, 4 straight+left, 5 straight+right, 6 left U-turn,
+     * 7 left+right, 8 straight+left+right, 9 right U-turn, 10 straight+left U-turn,
+     * 11 straight+right U-turn, 12 left+left U-turn, 13 right+right U-turn,
+     * 14 straight+left+left U-turn. Returns 0 for invalid/empty icons (e.g. 255).
+     */
+    public static int laneTypeForIcon(int icon) {
         switch (icon) {
-            case 21: return 1;
-            case 25: return 2;
-            case 23: return 3;
-            case 24: return 5;
-            case 22: return 6;
-            default: return 1;
+            case 0: case 13: case 16: case 21: return 1; // straight
+            case 1: case 17: case 25:          return 2; // left
+            case 3: case 18: case 23:          return 3; // right
+            case 2: case 19:                   return 4; // straight + left
+            case 4: case 20: case 24:          return 5; // straight + right
+            case 5: case 22:                   return 6; // left u-turn
+            case 6:                            return 7; // left + right
+            case 7:                            return 8; // straight + left + right
+            case 8:                            return 9; // right u-turn
+            case 9:                            return 10; // straight + left u-turn
+            case 10:                           return 11; // straight + right u-turn
+            case 11:                           return 12; // left + left u-turn
+            case 12:                           return 13; // right + right u-turn
+            case 14:                           return 14; // straight + left + left u-turn
+            case 255:                          return 0;
+            default:                           return 1;
         }
     }
 
-    /** Minimal lane-direction arrow: 1 straight, 2 left, 3 right, 4 left+straight, 5 right+straight, 6 u-turn. */
+    private void drawArrowHeadUp(ClusterCanvas c, float x, float y, float k, ClusterPaint p) {
+        c.drawLine(x, y, x - 3.5f * k, y + 3.5f * k, p);
+        c.drawLine(x, y, x + 3.5f * k, y + 3.5f * k, p);
+    }
+
+    private void drawLeftBranch(ClusterCanvas c, float sx, float sy, float tx, float k, ClusterPaint p) {
+        c.drawLine(sx, sy, tx, sy, p);
+        c.drawLine(tx, sy, tx + 2.8f * k, sy - 2.8f * k, p);
+        c.drawLine(tx, sy, tx + 2.8f * k, sy + 2.8f * k, p);
+    }
+
+    private void drawRightBranch(ClusterCanvas c, float sx, float sy, float tx, float k, ClusterPaint p) {
+        c.drawLine(sx, sy, tx, sy, p);
+        c.drawLine(tx, sy, tx - 2.8f * k, sy - 2.8f * k, p);
+        c.drawLine(tx, sy, tx - 2.8f * k, sy + 2.8f * k, p);
+    }
+
+    private void drawLeftUTurnShape(ClusterCanvas c, float rx, float cy, float botY, float k, ClusterPaint p) {
+        float lx = rx - 6.5f * k;
+        c.drawLine(rx, botY, rx, cy - 2.5f * k, p);
+        c.drawArc(lx, cy - 7.5f * k, rx, cy + 2.5f * k, 180f, 180f, false, p);
+        c.drawLine(lx, cy - 2.5f * k, lx, cy + 2.5f * k, p);
+        c.drawLine(lx, cy + 2.5f * k, lx - 2.6f * k, cy - 0.3f * k, p);
+        c.drawLine(lx, cy + 2.5f * k, lx + 2.6f * k, cy - 0.3f * k, p);
+    }
+
+    private void drawRightUTurnShape(ClusterCanvas c, float lx, float cy, float botY, float k, ClusterPaint p) {
+        float rx = lx + 6.5f * k;
+        c.drawLine(lx, botY, lx, cy - 2.5f * k, p);
+        c.drawArc(lx, cy - 7.5f * k, rx, cy + 2.5f * k, 180f, 180f, false, p);
+        c.drawLine(rx, cy - 2.5f * k, rx, cy + 2.5f * k, p);
+        c.drawLine(rx, cy + 2.5f * k, rx - 2.6f * k, cy - 0.3f * k, p);
+        c.drawLine(rx, cy + 2.5f * k, rx + 2.6f * k, cy - 0.3f * k, p);
+    }
+
+    /** Crisp vector lane-direction arrow for shapes 1..14. */
     private void drawLaneArrow(ClusterCanvas c, float cx, float cy, float size, int type, int col, boolean advised) {
         float k = size / 16f;
-        ClusterPaint p = s(col, advised ? 2.4f : 1.8f);
-        float topY = cy - 8f * k, botY = cy + 8f * k;
+        ClusterPaint p = s(col, advised ? 2.2f : 1.7f);
+        float topY = cy - 7.5f * k, botY = cy + 7.5f * k;
         switch (type) {
-            case 2: { // left
-                c.drawLine(cx + 3f * k, botY, cx + 3f * k, cy - 1f * k, p);
-                c.drawLine(cx + 3f * k, cy - 1f * k, cx - 4f * k, cy - 1f * k, p);
-                c.drawLine(cx - 4f * k, cy - 1f * k, cx - 0.5f * k, cy - 5f * k, p);
-                c.drawLine(cx - 4f * k, cy - 1f * k, cx - 0.5f * k, cy + 3f * k, p);
+            case 2: // left
+                c.drawLine(cx + 3f * k, botY, cx + 3f * k, cy - 1.5f * k, p);
+                drawLeftBranch(c, cx + 3f * k, cy - 1.5f * k, cx - 4.5f * k, k, p);
                 break;
-            }
-            case 3: { // right
-                c.drawLine(cx - 3f * k, botY, cx - 3f * k, cy - 1f * k, p);
-                c.drawLine(cx - 3f * k, cy - 1f * k, cx + 4f * k, cy - 1f * k, p);
-                c.drawLine(cx + 4f * k, cy - 1f * k, cx + 0.5f * k, cy - 5f * k, p);
-                c.drawLine(cx + 4f * k, cy - 1f * k, cx + 0.5f * k, cy + 3f * k, p);
+            case 3: // right
+                c.drawLine(cx - 3f * k, botY, cx - 3f * k, cy - 1.5f * k, p);
+                drawRightBranch(c, cx - 3f * k, cy - 1.5f * k, cx + 4.5f * k, k, p);
                 break;
-            }
-            case 4: // left + straight
+            case 4: // straight + left
+                c.drawLine(cx + 1.5f * k, botY, cx + 1.5f * k, topY, p);
+                drawArrowHeadUp(c, cx + 1.5f * k, topY, k, p);
+                drawLeftBranch(c, cx + 1.5f * k, cy + 1.5f * k, cx - 5.5f * k, k, p);
+                break;
+            case 5: // straight + right
+                c.drawLine(cx - 1.5f * k, botY, cx - 1.5f * k, topY, p);
+                drawArrowHeadUp(c, cx - 1.5f * k, topY, k, p);
+                drawRightBranch(c, cx - 1.5f * k, cy + 1.5f * k, cx + 5.5f * k, k, p);
+                break;
+            case 6: // left u-turn
+                drawLeftUTurnShape(c, cx + 3.2f * k, cy, botY, k, p);
+                break;
+            case 7: // left + right
+                c.drawLine(cx, botY, cx, cy - 1.5f * k, p);
+                drawLeftBranch(c, cx, cy - 1.5f * k, cx - 6f * k, k, p);
+                drawRightBranch(c, cx, cy - 1.5f * k, cx + 6f * k, k, p);
+                break;
+            case 8: // straight + left + right
                 c.drawLine(cx, botY, cx, topY, p);
-                c.drawLine(cx, topY, cx - 4f * k, topY + 4f * k, p);
-                c.drawLine(cx, topY, cx + 4f * k, topY + 4f * k, p);
-                c.drawLine(cx, cy + 2f * k, cx - 5f * k, cy + 2f * k, p);
-                c.drawLine(cx - 5f * k, cy + 2f * k, cx - 2f * k, cy - 1f * k, p);
+                drawArrowHeadUp(c, cx, topY, k, p);
+                drawLeftBranch(c, cx, cy + 1.5f * k, cx - 6.2f * k, k, p);
+                drawRightBranch(c, cx, cy + 1.5f * k, cx + 6.2f * k, k, p);
                 break;
-            case 5: // right + straight
-                c.drawLine(cx, botY, cx, topY, p);
-                c.drawLine(cx, topY, cx - 4f * k, topY + 4f * k, p);
-                c.drawLine(cx, topY, cx + 4f * k, topY + 4f * k, p);
-                c.drawLine(cx, cy + 2f * k, cx + 5f * k, cy + 2f * k, p);
-                c.drawLine(cx + 5f * k, cy + 2f * k, cx + 2f * k, cy - 1f * k, p);
+            case 9: // right u-turn
+                drawRightUTurnShape(c, cx - 3.2f * k, cy, botY, k, p);
                 break;
-            case 6: { // u-turn
-                c.drawLine(cx + 4f * k, botY, cx + 4f * k, cy - 2f * k, p);
-                c.drawArc(cx - 4f * k, cy - 8f * k, cx + 4f * k, cy + 2f * k, 0f, 180f, false, p);
-                c.drawLine(cx - 4f * k, cy - 2f * k, cx - 4f * k, cy + 2f * k, p);
-                c.drawLine(cx - 4f * k, cy + 2f * k, cx - 7f * k, cy - 1f * k, p);
+            case 10: // straight + left u-turn
+                c.drawLine(cx + 3f * k, botY, cx + 3f * k, topY, p);
+                drawArrowHeadUp(c, cx + 3f * k, topY, k, p);
+                c.drawArc(cx - 3.5f * k, cy - 3.5f * k, cx + 3f * k, cy + 4.5f * k, 180f, 180f, false, p);
+                c.drawLine(cx - 3.5f * k, cy + 0.5f * k, cx - 3.5f * k, cy + 4.5f * k, p);
+                c.drawLine(cx - 3.5f * k, cy + 4.5f * k, cx - 6f * k, cy + 1.8f * k, p);
                 break;
-            }
+            case 11: // straight + right u-turn
+                c.drawLine(cx - 3f * k, botY, cx - 3f * k, topY, p);
+                drawArrowHeadUp(c, cx - 3f * k, topY, k, p);
+                c.drawArc(cx - 3f * k, cy - 3.5f * k, cx + 3.5f * k, cy + 4.5f * k, 180f, 180f, false, p);
+                c.drawLine(cx + 3.5f * k, cy + 0.5f * k, cx + 3.5f * k, cy + 4.5f * k, p);
+                c.drawLine(cx + 3.5f * k, cy + 4.5f * k, cx + 6f * k, cy + 1.8f * k, p);
+                break;
+            case 12: // left + left u-turn
+                drawLeftUTurnShape(c, cx + 3.8f * k, cy, botY, k, p);
+                drawLeftBranch(c, cx + 3.8f * k, cy + 2.5f * k, cx - 6f * k, k * 0.85f, p);
+                break;
+            case 13: // right + right u-turn
+                drawRightUTurnShape(c, cx - 3.8f * k, cy, botY, k, p);
+                drawRightBranch(c, cx - 3.8f * k, cy + 2.5f * k, cx + 6f * k, k * 0.85f, p);
+                break;
+            case 14: // straight + left + left u-turn
+                c.drawLine(cx + 3f * k, botY, cx + 3f * k, topY, p);
+                drawArrowHeadUp(c, cx + 3f * k, topY, k, p);
+                drawLeftBranch(c, cx + 3f * k, cy - 0.5f * k, cx - 6f * k, k * 0.85f, p);
+                c.drawArc(cx - 3.2f * k, cy + 0.5f * k, cx + 3f * k, cy + 6.5f * k, 180f, 180f, false, p);
+                c.drawLine(cx - 3.2f * k, cy + 3.5f * k, cx - 3.2f * k, cy + 6.5f * k, p);
+                break;
             default: // straight
                 c.drawLine(cx, botY, cx, topY, p);
-                c.drawLine(cx, topY, cx - 4f * k, topY + 4f * k, p);
-                c.drawLine(cx, topY, cx + 4f * k, topY + 4f * k, p);
+                drawArrowHeadUp(c, cx, topY, k, p);
                 break;
         }
     }

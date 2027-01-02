@@ -233,8 +233,15 @@ public class MainActivity extends Activity {
 
     private void ensureStoragePermission() {
         try {
+            List<String> need = new ArrayList<>();
             if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE}, 3001);
+                need.add(android.Manifest.permission.READ_EXTERNAL_STORAGE);
+            }
+            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                need.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            }
+            if (!need.isEmpty()) {
+                requestPermissions(need.toArray(new String[0]), 3001);
             }
         } catch (Throwable ignored) {}
     }
@@ -1537,15 +1544,18 @@ public class MainActivity extends Activity {
                 String adbErr = UpdateChecker.installViaLocalAdb(this, apk);
                 ui.post(() -> {
                     if (adbErr == null) {
-                        toast("已触发 LocalAdb 自动覆盖安装，App 即将重启！");
+                        toast("已通过 LocalAdb 提交覆盖安装，App 即将自动重启！");
                         setStatus("正在通过 ADB 覆盖安装 " + info.tag + "…");
                     } else {
                         AppLog.log(this, "UPDATE", adbErr + "，尝试回退系统安装器");
+                        if (consoleTab != null && consoleTab.tvUpdateStatus != null) {
+                            consoleTab.tvUpdateStatus.setText("ADB 安装失败: " + adbErr);
+                        }
                         try {
                             UpdateChecker.launchSystemInstaller(this, apk);
-                            toast("ADB 不可用，已调起系统安装器");
+                            toast("ADB 安装失败(" + adbErr + ")，已调起系统安装器");
                         } catch (Exception ex) {
-                            toast("安装调起失败，可在「④ 手机控台」网页下载 APK: " + ex.getMessage());
+                            toast("ADB 失败(" + adbErr + ")，系统安装器也失败，可在「④ 手机控台」下载 APK: " + ex.getMessage());
                         }
                     }
                     if (consoleTab != null) consoleTab.refresh();

@@ -1313,13 +1313,17 @@ public class NavController {
         int recommended = -1;
         boolean any = false;
         for (int i = 0; i < size; i++) {
-            int icon = JsonLite.toInt(primary.get(i), 255);
-            if (icon < 0 || (icon > 25 && icon != 255)) return;
-            int f = front != null ? JsonLite.toInt(front.get(i), 255) : 255;
-            if (f < 0 || (f > 25 && f != 255)) return;
-            boolean advised = f != 255 && f != 15 && f != 22;
-            int type = types != null && i < types.size() ? JsonLite.toInt(types.get(i), 0) : 0;
-            if (type < 1 || type > 6) type = defaultLaneType(icon);
+            int rawIcon = JsonLite.toInt(primary.get(i), 255);
+            if (rawIcon < 0 || (rawIcon > 89 && rawIcon != 255)) return;
+            // psmap LaneModelWrapper amapBackLane is already in the 0..25 normalized icon space
+            // (e.g. 21=straight, 22=u-turn, 23=right, 24=straight+right, 25=left); only normalize >25.
+            int icon = (rawIcon > 25 && rawIcon != 255) ? normalizeLaneIcon(rawIcon) : rawIcon;
+            int rawF = front != null ? JsonLite.toInt(front.get(i), 255) : 255;
+            if (rawF < 0 || (rawF > 89 && rawF != 255)) return;
+            boolean advised = rawF != 255 && rawF != 15 && rawF != 22;
+            // Always derive arrow direction from the normalized icon; `frontLaneType` is a lane
+            // attribute (e.g. 1 = normal lane, bus, tidal), NOT a direction enum.
+            int type = defaultLaneType(icon);
             icons[i] = icon;
             outTypes[i] = type;
             if (advised && recommended < 0) recommended = i;
@@ -1357,14 +1361,14 @@ public class NavController {
         for (int i = 0; i < n; i++) {
             Map<String, Object> o = JsonLite.asObject(arr.get(i));
             if (o == null) { icons[i] = 255; continue; }
-            int raw = JsonLite.optInt(o, 255, "trafficLaneIcon", "laneIcon", "trafficLaneBackIcon", "icon");
+            int raw = JsonLite.optInt(o, 255, "trafficLaneIcon", "laneIcon", "trafficLaneBackIcon", "icon", "backIcon", "frontIcon");
             int icon = normalizeLaneIcon(raw);
             boolean explicit = JsonLite.has(o, "trafficLaneAdvised", "advised", "isAdvised", "recommend");
             boolean advised = explicit
                     ? JsonLite.optBoolean(o, false, "trafficLaneAdvised", "advised", "isAdvised", "recommend")
-                    : ((raw >= 30 && raw <= 48) || (raw >= 63 && raw <= 70) || (raw >= 71 && raw <= 83));
-            int type = JsonLite.optInt(o, 0, "trafficLaneType", "laneType");
-            if (type < 1 || type > 6) type = defaultLaneType(icon);
+                    : ((raw >= 15 && raw <= 29) || (raw >= 30 && raw <= 48) || (raw >= 56 && raw <= 62) || (raw >= 63 && raw <= 70) || (raw >= 71 && raw <= 83));
+            // Always derive arrow shape from the normalized icon (trafficLaneType is lane attribute, not direction).
+            int type = defaultLaneType(icon);
             icons[i] = icon;
             types[i] = type;
             if (advised && recommended < 0) recommended = i;
@@ -1427,14 +1431,7 @@ public class NavController {
     }
 
     static int defaultLaneType(int icon) {
-        switch (icon) {
-            case 21: return 1; // straight
-            case 25: return 2; // left
-            case 23: return 3; // right
-            case 24: return 5;
-            case 22: return 6; // u-turn
-            default: return 0;
-        }
+        return CommonWidgetDrawers.laneTypeForIcon(icon);
     }
 
     static void applyAmapCamera(JSONObject data, boolean dedicated) {
